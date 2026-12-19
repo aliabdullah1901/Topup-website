@@ -4,6 +4,7 @@ import {
   Copy,
   LogOut,
   MessageSquare,
+  Minus,
   Plus,
   RefreshCw,
   Search,
@@ -95,7 +96,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const [paymentMethod, setPaymentMethod] = useState<'WALLET_BALANCE' | 'DIRECT_PAYMENT_VERIFY'>(
     'WALLET_BALANCE'
   );
-  const [directPaymentRef, setDirectPaymentRef] = useState('');
   const [selectedPaymentMethodId, setSelectedPaymentMethodId] = useState('');
   const [directScreenshotUrl, setDirectScreenshotUrl] = useState('');
   const [uploadingDirectScreenshot, setUploadingDirectScreenshot] = useState(false);
@@ -104,6 +104,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const submittingOrderRef = useRef(false);
   const checkingPlayerRef = useRef(false);
   const [checkoutFocusCart, setCheckoutFocusCart] = useState(false);
+  const [modalQty, setModalQty] = useState(1);
 
   // Cart State (persisted per user in localStorage)
   const cartStorageKey = `topupstore_cart_${user.id}`;
@@ -128,7 +129,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   // Billing (Deposit / Payment Clear) State
   const [amountInput, setAmountInput] = useState('');
-  const [refInput, setRefInput] = useState('');
   const [screenshotUrl, setScreenshotUrl] = useState('');
   const [uploadingScreenshot, setUploadingScreenshot] = useState(false);
   const [submittingBilling, setSubmittingBilling] = useState(false);
@@ -292,11 +292,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     [categoryGroups]
   );
 
-  const allPackages = useMemo(
-    () => categoryGroups.flatMap((g) => g.items),
-    [categoryGroups]
-  );
-
   const totalCartOrders = useMemo(
     () => cart.reduce((sum, item) => sum + item.quantity, 0),
     [cart]
@@ -427,7 +422,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     );
   }, [selectedPkg, playerId, bulkPlayerIds, bulkPasteText]);
 
-  const checkoutTotalPkr = selectedPkg ? selectedPkg.price * Math.max(1, effectiveCheckoutIds.length) : 0;
+  const totalModalOrders = Math.max(1, effectiveCheckoutIds.length) * modalQty;
+  const checkoutTotalPkr = selectedPkg ? selectedPkg.price * totalModalOrders : 0;
   // Skip name check when more than 2 IDs are entered/added (+1 beyond 2)
   const skipModalNameCheck = Boolean(
     selectedPkg?.allowBulkIds && (effectiveCheckoutIds.length > 2 || bulkPlayerIds.length > 2)
@@ -436,12 +432,12 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   function openCheckout(pkg: CustomerPackage, focusCart = false) {
     setSelectedPkg(pkg);
     setCheckoutFocusCart(focusCart);
+    setModalQty(1);
     setPlayerId('');
     setBulkPlayerIds(['']);
     setBulkPasteText('');
     setPlayerCheckNotes({});
     setCheckingPlayerKey(null);
-    setDirectPaymentRef('');
     setDirectScreenshotUrl('');
     setUploadingDirectScreenshot(false);
     setSelectedPaymentMethodId((prev) =>
@@ -472,7 +468,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       return;
     }
 
-    if (totalCartOrders + idsToAdd.length > 50) {
+    const addedOrderCount = idsToAdd.length * modalQty;
+    if (totalCartOrders + addedOrderCount > 50) {
       notify('error', 'Cart supports up to 50 total orders per checkout.');
       return;
     }
@@ -481,13 +478,13 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       idsToAdd.map((pid) => ({
         pkg: selectedPkg,
         playerId: pid,
-        quantity: 1,
+        quantity: modalQty,
       }))
     );
     setSelectedPkg(null);
     notify(
       'success',
-      `Added ${selectedPkg.name} for ${idsToAdd.length} Player ID${idsToAdd.length === 1 ? '' : 's'} to cart.`
+      `Added ${addedOrderCount} order${addedOrderCount === 1 ? '' : 's'} (${selectedPkg.name} × ${modalQty}) to cart.`
     );
   }
 
@@ -555,6 +552,11 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       return;
     }
 
+    if (idsToSend.length * modalQty > 50) {
+      notify('error', 'Maximum 50 total orders per checkout. Lower quantity or Player IDs.');
+      return;
+    }
+
     const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
     if (isDirect && !directScreenshotUrl) {
       notify('error', 'Please upload your payment receipt screenshot before confirming.');
@@ -578,8 +580,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           packageId: selectedPkg.id,
           playerId: idsToSend.length === 1 ? idsToSend[0] : undefined,
           playerIds: idsToSend.length > 1 ? idsToSend : undefined,
+          quantity: modalQty,
           paymentMethod: user.customerType === 'REGULAR' ? 'CREDIT_LEDGER' : paymentMethod,
-          paymentRef: isDirect ? directPaymentRef.trim() : undefined,
           paymentMethodId: isDirect && chosenMethod ? chosenMethod.id : undefined,
           paymentMethodName:
             isDirect && chosenMethod
@@ -688,7 +690,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         method: 'POST',
         body: JSON.stringify({
           amount: minorUnits,
-          paymentRef: refInput.trim(),
           paymentMethodName: chosenMethod
             ? `${chosenMethod.name} — ${chosenMethod.accountTitle}`
             : undefined,
@@ -697,7 +698,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         }),
       });
       setAmountInput('');
-      setRefInput('');
       setScreenshotUrl('');
       billingReqIdRef.current = generateReqId();
       await loadPortalData();
@@ -1009,9 +1009,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           <CartView
             user={user}
             cart={cart}
-            allPackages={allPackages}
             paymentMethods={paymentMethods}
-            onAddItemsToCart={addItemsToCart}
             onUpdateQty={updateCartQty}
             onRemoveItem={removeCartItem}
             onRemovePlayerIdGroup={removeCartPlayerIdGroup}
@@ -1165,8 +1163,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
               </h1>
               <p className="text-[13px] text-[#71717A] mt-0.5">
                 {user.customerType === 'REGULAR'
-                  ? 'Send payment using any account below, then submit your transfer reference to clear your balance.'
-                  : 'Transfer funds using any payment option below, then submit the reference number to add balance.'}
+                  ? 'Send payment using any account below, then upload your payment screenshot to clear your balance.'
+                  : 'Transfer funds using any payment option below, then upload your payment screenshot to add balance.'}
               </p>
             </div>
 
@@ -1233,21 +1231,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                           : 'e.g. 5000'
                       }
                       className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[12px] text-[#A1A1AA] mb-1">
-                      Transaction ID / Reference
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={3}
-                      value={refInput}
-                      onChange={(e) => setRefInput(e.target.value)}
-                      placeholder="e.g. TRX-904821"
-                      className="w-full h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
                     />
                   </div>
 
@@ -1509,9 +1492,9 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                 <p className="text-[13px] text-[#71717A] mt-0.5">
                   {selectedPkg.category} ·{' '}
                   <span className="font-mono text-[#FAFAFA]">{formatPkr(selectedPkg.price)}</span>
-                  {selectedPkg.allowBulkIds && effectiveCheckoutIds.length > 1 && (
+                  {totalModalOrders > 1 && (
                     <span className="ml-1 font-mono text-[#60A5FA]">
-                      × {effectiveCheckoutIds.length} = {formatPkr(checkoutTotalPkr)}
+                      × {totalModalOrders} = {formatPkr(checkoutTotalPkr)}
                     </span>
                   )}
                 </p>
@@ -1690,6 +1673,41 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                 </div>
               )}
 
+              {/* Quantity selector (same stepper style as cart) */}
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div>
+                  <label className="block text-[12px] text-[#A1A1AA]">Quantity</label>
+                  <div className="text-[11px] text-[#71717A] font-mono tabular-nums">
+                    {effectiveCheckoutIds.length > 1
+                      ? `${modalQty} per Player ID (${totalModalOrders} total orders)`
+                      : `${modalQty} ${modalQty === 1 ? 'pack' : 'packs'} · ${formatPkr(checkoutTotalPkr)}`}
+                  </div>
+                </div>
+                <div className="flex items-center h-9 bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px]">
+                  <button
+                    type="button"
+                    disabled={modalQty <= 1}
+                    onClick={() => setModalQty((q) => Math.max(1, q - 1))}
+                    aria-label="Decrease quantity"
+                    className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="w-9 text-center text-[13px] font-mono tabular-nums text-[#FAFAFA]">
+                    {modalQty}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={modalQty >= 25 || Math.max(1, effectiveCheckoutIds.length) * (modalQty + 1) > 50}
+                    onClick={() => setModalQty((q) => Math.min(25, q + 1))}
+                    aria-label="Increase quantity"
+                    className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
               {!checkoutFocusCart && user.customerType === 'NON_REGULAR' && (
                 <div className="space-y-2">
                   <label className="block text-[12px] text-[#A1A1AA]">Payment Option</label>
@@ -1818,21 +1836,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                       </div>
 
                       <div>
-                        <label className="block text-[12px] text-[#A1A1AA] mb-1">
-                          Transfer Reference / TID
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          minLength={3}
-                          value={directPaymentRef}
-                          onChange={(e) => setDirectPaymentRef(e.target.value)}
-                          placeholder="Enter transfer reference / TID"
-                          className="w-full h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                        />
-                      </div>
-
-                      <div>
                         <label className="block text-[12px] text-[#A1A1AA] mb-1.5">
                           Payment Screenshot (Required)
                         </label>
@@ -1930,8 +1933,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                   >
                     {submittingOrder
                       ? 'Placing...'
-                      : effectiveCheckoutIds.length > 1
-                        ? `Confirm ${effectiveCheckoutIds.length} Orders · ${formatPkr(checkoutTotalPkr)}`
+                      : totalModalOrders > 1
+                        ? `Confirm ${totalModalOrders} Orders · ${formatPkr(checkoutTotalPkr)}`
                         : `Confirm Order · ${formatPkr(checkoutTotalPkr)}`}
                   </button>
                 )}

@@ -1258,7 +1258,7 @@ export const store = {
     amount: number;
     amountEnc: string;
     paymentMethodName?: string | null;
-    paymentRefEnc: string;
+    paymentRefEnc?: string | null;
     screenshotUrl?: string | null;
     integrityHmac: string;
     now: string;
@@ -1271,7 +1271,7 @@ export const store = {
       amount: input.amount,
       amountEnc: input.amountEnc,
       paymentMethodName: input.paymentMethodName || null,
-      paymentRefEnc: input.paymentRefEnc,
+      paymentRefEnc: input.paymentRefEnc || null,
       screenshotUrl: input.screenshotUrl || null,
       integrityHmac: input.integrityHmac,
       status: 'PENDING_VERIFICATION',
@@ -1287,7 +1287,7 @@ export const store = {
     amount: number;
     amountEnc: string;
     paymentMethodName?: string | null;
-    paymentRefEnc: string;
+    paymentRefEnc?: string | null;
     screenshotUrl?: string | null;
     integrityHmac: string;
     now: string;
@@ -1300,7 +1300,7 @@ export const store = {
       amount: input.amount,
       amountEnc: input.amountEnc,
       paymentMethodName: input.paymentMethodName || null,
-      paymentRefEnc: input.paymentRefEnc,
+      paymentRefEnc: input.paymentRefEnc || null,
       screenshotUrl: input.screenshotUrl || null,
       integrityHmac: input.integrityHmac,
       status: 'PENDING_VERIFICATION',

@@ -54,7 +54,7 @@ export const imageUploadSchema = z.object({
 export const walletTopupSchema = z.object({
   amount: z.number().int().min(100).max(100_000_000),
   paymentMethodName: z.string().trim().max(120).optional(),
-  paymentRef: z.string().trim().min(3).max(160),
+  paymentRef: z.string().trim().max(160).optional(),
   screenshotUrl: requiredScreenshotSrc,
   clientRequestId: z.string().trim().min(8).max(128),
 });
@@ -62,7 +62,7 @@ export const walletTopupSchema = z.object({
 export const paymentClearSchema = z.object({
   amount: z.number().int().min(100).max(100_000_000),
   paymentMethodName: z.string().trim().max(120).optional(),
-  paymentRef: z.string().trim().min(3).max(160),
+  paymentRef: z.string().trim().max(160).optional(),
   screenshotUrl: requiredScreenshotSrc,
   clientRequestId: z.string().trim().min(8).max(128),
 });
@@ -102,6 +102,7 @@ export const createOrderSchema = z.object({
   packageId: z.string().uuid(),
   playerId: z.string().trim().min(3).max(64).optional(),
   playerIds: z.array(z.string().trim().min(3).max(64)).min(1).max(25).optional(),
+  quantity: z.number().int().min(1).max(25).default(1),
   paymentMethod: z.enum(['CREDIT_LEDGER', 'WALLET_BALANCE', 'DIRECT_PAYMENT_VERIFY']),
   paymentMethodId: z.string().uuid().optional(),
   paymentMethodName: z.string().trim().max(120).optional(),

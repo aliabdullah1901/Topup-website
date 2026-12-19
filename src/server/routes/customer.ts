@@ -194,7 +194,7 @@ customerRouter.post('/wallet/topup', mutationLimiter, async (req, res) => {
   if (!parsed.success) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: 'Valid amount, payment reference, and payment screenshot are required.',
+      message: 'Valid amount and payment screenshot are required.',
     });
     return;
   }
@@ -223,7 +223,7 @@ customerRouter.post('/wallet/topup', mutationLimiter, async (req, res) => {
 
   const txId = uuidv4();
   const now = new Date().toISOString();
-  const encRef = encrypt(paymentRef);
+  const encRef = paymentRef ? encrypt(paymentRef) : null;
   const encAmount = encrypt(String(amount));
   const hmac = computeTransactionHmac(txId, c.id, 'DEPOSIT', amount, 'PENDING_VERIFICATION');
 
@@ -256,7 +256,7 @@ customerRouter.post('/wallet/topup', mutationLimiter, async (req, res) => {
       type: 'DEPOSIT',
       amount,
       paymentMethodName: paymentMethodName || null,
-      paymentRef,
+      paymentRef: paymentRef || null,
       screenshotUrl,
       status: 'PENDING_VERIFICATION',
       createdAt: now,
@@ -278,7 +278,7 @@ customerRouter.post('/wallet/payment-clear', mutationLimiter, async (req, res) =
   if (!parsed.success) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: 'Please enter a valid amount, reference number, and upload a payment screenshot.',
+      message: 'Please enter a valid amount and upload a payment screenshot.',
     });
     return;
   }
@@ -315,7 +315,7 @@ customerRouter.post('/wallet/payment-clear', mutationLimiter, async (req, res) =
     amount,
     amountEnc: encrypt(String(amount)),
     paymentMethodName: paymentMethodName || null,
-    paymentRefEnc: encrypt(paymentRef),
+    paymentRefEnc: paymentRef ? encrypt(paymentRef) : null,
     screenshotUrl,
     integrityHmac: hmac,
     now,
@@ -337,7 +337,7 @@ customerRouter.post('/wallet/payment-clear', mutationLimiter, async (req, res) =
       type: 'PAYMENT_CLEAR',
       amount,
       paymentMethodName: paymentMethodName || null,
-      paymentRef,
+      paymentRef: paymentRef || null,
       screenshotUrl,
       status: 'PENDING_VERIFICATION',
       createdAt: now,
@@ -360,6 +360,7 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     packageId,
     playerId,
     playerIds,
+    quantity = 1,
     paymentMethod,
     paymentMethodId,
     paymentMethodName,
@@ -375,10 +376,26 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please enter at least one valid Player ID.' });
     return;
   }
-  const isBulk = normalizedIds.length > 1;
+
+  const expandedIds: string[] = [];
+  for (const pid of normalizedIds) {
+    for (let q = 0; q < quantity; q++) {
+      expandedIds.push(pid);
+    }
+  }
+  if (expandedIds.length > 50) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Maximum 50 total top-up orders per checkout.',
+    });
+    return;
+  }
+
+  const isBulkIds = normalizedIds.length > 1;
+  const isMultiOrder = expandedIds.length > 1;
   const skipNameCheck = normalizedIds.length > 2;
   const keyForIndex = (idx: number) => {
-    if (!isBulk) return clientRequestId;
+    if (!isMultiOrder) return clientRequestId;
     return skipNameCheck ? `${clientRequestId}:${idx}` : `${clientRequestId}:v${idx}`;
   };
 
@@ -391,8 +408,8 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
       return;
     }
     const existingOrders: any[] = [existingFirst];
-    if (isBulk) {
-      for (let i = 1; i < normalizedIds.length; i++) {
+    if (isMultiOrder) {
+      for (let i = 1; i < expandedIds.length; i++) {
         const nextRow = await store.findOrderByClientRequestId(keyForIndex(i));
         if (nextRow && nextRow.customer_id === c.id) existingOrders.push(nextRow);
       }
@@ -419,13 +436,6 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
 
   let resolvedPaymentMethodName: string | null = paymentMethodName?.trim() || null;
   if (paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
-    if (!paymentRef || paymentRef.trim().length < 3) {
-      res.status(400).json({
-        error: 'PAYMENT_REF_REQUIRED',
-        message: 'Payment reference / TID is required for direct transfer.',
-      });
-      return;
-    }
     if (!screenshotUrl || screenshotUrl.trim().length < 10) {
       res.status(400).json({
         error: 'SCREENSHOT_REQUIRED',
@@ -451,7 +461,7 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
     return;
   }
-  if (isBulk && !pkg.allowBulkIds) {
+  if (isBulkIds && !pkg.allowBulkIds) {
     res.status(400).json({
       error: 'BULK_NOT_ENABLED',
       message: 'This product only accepts one Player ID per order.',
@@ -463,12 +473,13 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
   const now = new Date().toISOString();
   const paymentRefEnc = paymentRef ? encrypt(paymentRef) : null;
   const createdOrders: any[] = [];
+  const nicknameCache = new Map<string, string | null>();
   let anyInsufficientFallback = false;
   let totalShortfallCents = 0;
 
   try {
-    for (let idx = 0; idx < normalizedIds.length; idx++) {
-      const currentPlayerId = normalizedIds[idx];
+    for (let idx = 0; idx < expandedIds.length; idx++) {
+      const currentPlayerId = expandedIds[idx];
       const itemClientReqId = keyForIndex(idx);
 
       // Guard against concurrent duplicate requests for this exact item key
@@ -478,12 +489,16 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
         continue;
       }
 
-      // Verify player name only when 2 or fewer Player IDs are in the order (skip for > 2 IDs)
+      // Verify player name only when 2 or fewer unique Player IDs are in the order (skip for > 2 IDs)
       let playerNicknameEnc: string | null = null;
       if (!skipNameCheck && pkg.enableNameVerification !== false) {
-        const verified = await validatePlayerDirect(currentPlayerId, pkg.id).catch(() => null);
-        if (verified?.nickname) {
-          playerNicknameEnc = encrypt(verified.nickname);
+        if (!nicknameCache.has(currentPlayerId)) {
+          const verified = await validatePlayerDirect(currentPlayerId, pkg.id).catch(() => null);
+          nicknameCache.set(currentPlayerId, verified?.nickname || null);
+        }
+        const nick = nicknameCache.get(currentPlayerId);
+        if (nick) {
+          playerNicknameEnc = encrypt(nick);
         }
       }
 
@@ -545,8 +560,8 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
             paymentMethod,
             routingTarget: result.insufficientFallback ? 'MANUAL_DASHBOARD' : routingTarget,
             shortfallCents: result.shortfallCents,
-            bulkIndex: isBulk ? idx : undefined,
-            bulkTotal: isBulk ? normalizedIds.length : undefined,
+            bulkIndex: isMultiOrder ? idx : undefined,
+            bulkTotal: isMultiOrder ? expandedIds.length : undefined,
             nameVerified: Boolean(playerNicknameEnc),
           },
         });
@@ -673,13 +688,6 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
 
   let resolvedPaymentMethodName: string | null = paymentMethodName?.trim() || null;
   if (paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
-    if (!paymentRef || paymentRef.trim().length < 3) {
-      res.status(400).json({
-        error: 'PAYMENT_REF_REQUIRED',
-        message: 'Payment reference / TID is required for direct transfer.',
-      });
-      return;
-    }
     if (!screenshotUrl || screenshotUrl.trim().length < 10) {
       res.status(400).json({
         error: 'SCREENSHOT_REQUIRED',

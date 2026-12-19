@@ -4,18 +4,15 @@ import {
   Copy,
   Minus,
   Plus,
-  Search,
   ShoppingCart,
   Trash2,
   Upload,
-  UserPlus,
   X,
 } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr } from '../lib/api';
 import type {
   CartItem,
   CustomerOrder,
-  CustomerPackage,
   CustomerSessionUser,
   PaymentMethodRecord,
 } from '../types/portal';
@@ -23,9 +20,7 @@ import type {
 interface CartViewProps {
   user: CustomerSessionUser;
   cart: CartItem[];
-  allPackages: CustomerPackage[];
   paymentMethods: PaymentMethodRecord[];
-  onAddItemsToCart: (entries: Array<{ pkg: CustomerPackage; playerId: string; quantity: number }>) => void;
   onUpdateQty: (itemId: string, nextQty: number) => void;
   onRemoveItem: (itemId: string) => void;
   onRemovePlayerIdGroup: (playerId: string) => void;
@@ -51,23 +46,10 @@ function generateReqId(): string {
   return `cart_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function parsePlayerIds(raw: string): string[] {
-  return Array.from(
-    new Set(
-      raw
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 3)
-    )
-  );
-}
-
 export function CartView({
   user,
   cart,
-  allPackages,
   paymentMethods,
-  onAddItemsToCart,
   onUpdateQty,
   onRemoveItem,
   onRemovePlayerIdGroup,
@@ -81,18 +63,6 @@ export function CartView({
   onNotify,
   onGoToStore,
 }: CartViewProps) {
-  const availablePackages = useMemo(
-    () => allPackages.filter((p) => p.isAvailable),
-    [allPackages]
-  );
-
-  // Manual Direct Add state
-  const [manualPlayerInput, setManualPlayerInput] = useState('');
-  const [manualPackSearch, setManualPackSearch] = useState('');
-  const [manualSelectedPkgIds, setManualSelectedPkgIds] = useState<string[]>([]);
-  const [manualQty, setManualQty] = useState(1);
-  const manualInputRef = useRef<HTMLInputElement>(null);
-
   // View mode
   const [viewMode, setViewMode] = useState<'GROUPED' | 'LIST'>('GROUPED');
 
@@ -107,7 +77,6 @@ export function CartView({
   const [selectedPaymentMethodId, setSelectedPaymentMethodId] = useState<string>(
     paymentMethods[0]?.id || ''
   );
-  const [directPaymentRef, setDirectPaymentRef] = useState('');
   const [directScreenshotUrl, setDirectScreenshotUrl] = useState('');
   const [uploadingScreenshot, setUploadingScreenshot] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -145,71 +114,6 @@ export function CartView({
   );
   const skipNameCheck = uniquePlayerIds.length > 2;
   const availableCredit = Math.max(0, user.creditLimit - user.unpaidLedgerBalance);
-
-  const filteredPackages = useMemo(() => {
-    const q = manualPackSearch.trim().toLowerCase();
-    if (!q) return availablePackages;
-    return availablePackages.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        (p.subtitle || '').toLowerCase().includes(q)
-    );
-  }, [availablePackages, manualPackSearch]);
-
-  const parsedManualIds = useMemo(() => parsePlayerIds(manualPlayerInput), [manualPlayerInput]);
-
-  function toggleManualPkg(pkgId: string) {
-    setManualSelectedPkgIds((prev) =>
-      prev.includes(pkgId) ? prev.filter((id) => id !== pkgId) : [...prev, pkgId]
-    );
-  }
-
-  function handleQuickFocusPlayerId(pid: string) {
-    const existing = parsePlayerIds(manualPlayerInput);
-    if (!existing.includes(pid)) {
-      setManualPlayerInput(pid);
-    }
-    manualInputRef.current?.focus();
-    manualInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }
-
-  function handleManualAdd(e: FormEvent) {
-    e.preventDefault();
-    const ids = parsePlayerIds(manualPlayerInput);
-    if (ids.length === 0) {
-      onNotify('error', 'Enter at least one Player ID (minimum 3 characters).');
-      return;
-    }
-    if (manualSelectedPkgIds.length === 0) {
-      onNotify('error', 'Select at least one package to add.');
-      return;
-    }
-
-    const totalNewOrders = ids.length * manualSelectedPkgIds.length * manualQty;
-    if (totalOrdersCount + totalNewOrders > 50) {
-      onNotify('error', 'Cart supports up to 50 total orders per checkout.');
-      return;
-    }
-
-    const entries: Array<{ pkg: CustomerPackage; playerId: string; quantity: number }> = [];
-    for (const pid of ids) {
-      for (const pkgId of manualSelectedPkgIds) {
-        const pkg = availablePackages.find((p) => p.id === pkgId);
-        if (pkg) {
-          entries.push({ pkg, playerId: pid, quantity: manualQty });
-        }
-      }
-    }
-
-    onAddItemsToCart(entries);
-    setManualSelectedPkgIds([]);
-    setManualQty(1);
-    onNotify(
-      'success',
-      `Added ${totalNewOrders} order${totalNewOrders === 1 ? '' : 's'} across ${ids.length} Player ID${ids.length === 1 ? '' : 's'}.`
-    );
-  }
 
   async function handleVerifyGroup(playerId: string, samplePkgId: string) {
     if (skipNameCheck || checkingId) return;
@@ -252,10 +156,6 @@ export function CartView({
     if (submittingRef.current || cart.length === 0) return;
 
     const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
-    if (isDirect && directPaymentRef.trim().length < 3) {
-      onNotify('error', 'Enter your transfer reference / TID.');
-      return;
-    }
     if (isDirect && !directScreenshotUrl) {
       onNotify('error', 'Please upload your payment receipt screenshot before confirming.');
       return;
@@ -285,7 +185,6 @@ export function CartView({
             quantity: item.quantity,
           })),
           paymentMethod: user.customerType === 'REGULAR' ? 'CREDIT_LEDGER' : paymentMethod,
-          paymentRef: isDirect ? directPaymentRef.trim() : undefined,
           paymentMethodId: isDirect && chosenMethod ? chosenMethod.id : undefined,
           paymentMethodName:
             isDirect && chosenMethod
@@ -298,7 +197,6 @@ export function CartView({
 
       const placedOrders = res.orders && res.orders.length > 0 ? res.orders : [res.order];
       reqIdRef.current = generateReqId();
-      setDirectPaymentRef('');
       setDirectScreenshotUrl('');
       onClearCart();
       await onOrderSuccess(placedOrders, Boolean(res.insufficientFallback));
@@ -316,7 +214,7 @@ export function CartView({
         <div>
           <h1 className="text-[22px] font-semibold tracking-tight">Order Cart</h1>
           <p className="text-[13px] text-[#71717A] mt-1">
-            Add multiple packs to a single Player ID, or spread packs across different IDs in one checkout.
+            Review packs grouped by Player ID or switch to Flat List before checkout.
           </p>
         </div>
         {cart.length > 0 && (
@@ -356,209 +254,13 @@ export function CartView({
         )}
       </div>
 
-      {/* MANUAL DIRECT ADD PANEL */}
-      <form
-        onSubmit={handleManualAdd}
-        className="bg-[#131417] border border-[#22242A] rounded-[6px] p-4 md:p-5 space-y-4"
-      >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h2 className="text-[14px] font-semibold text-[#FAFAFA]">Quick Manual Add</h2>
-            <p className="text-[12px] text-[#71717A] mt-0.5">
-              Enter one or more comma-separated Player IDs, pick any number of packs, and add directly to cart.
-            </p>
-          </div>
-          {manualSelectedPkgIds.length > 0 && parsedManualIds.length > 0 && (
-            <div className="text-[12px] font-mono tabular-nums text-[#60A5FA] whitespace-nowrap">
-              {parsedManualIds.length} ID{parsedManualIds.length === 1 ? '' : 's'} ×{' '}
-              {manualSelectedPkgIds.length} pack{manualSelectedPkgIds.length === 1 ? '' : 's'} ×{' '}
-              {manualQty} = {parsedManualIds.length * manualSelectedPkgIds.length * manualQty} order
-              {parsedManualIds.length * manualSelectedPkgIds.length * manualQty === 1 ? '' : 's'}
-            </div>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-6 space-y-1.5">
-            <label className="block text-[12px] text-[#A1A1AA]">
-              Player ID(s) — single or comma-separated
-            </label>
-            <input
-              ref={manualInputRef}
-              type="text"
-              value={manualPlayerInput}
-              onChange={(e) => setManualPlayerInput(e.target.value)}
-              placeholder="e.g. 5123456789 or 5123456789, 5987654321"
-              className="w-full h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-            />
-            {uniquePlayerIds.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-                <span className="text-[#71717A]">Reuse ID:</span>
-                {uniquePlayerIds.map((pid) => (
-                  <button
-                    key={pid}
-                    type="button"
-                    onClick={() => {
-                      const current = parsePlayerIds(manualPlayerInput);
-                      if (current.includes(pid)) {
-                        setManualPlayerInput(current.filter((x) => x !== pid).join(', '));
-                      } else {
-                        setManualPlayerInput([...current, pid].join(', '));
-                      }
-                    }}
-                    className={`font-mono px-2 py-0.5 rounded-[3px] border transition-colors ${
-                      parsedManualIds.includes(pid)
-                        ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#FAFAFA]'
-                        : 'border-[#2A2D35] text-[#A1A1AA] hover:text-[#FAFAFA]'
-                    }`}
-                  >
-                    {pid}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="md:col-span-3 space-y-1.5">
-            <label className="block text-[12px] text-[#A1A1AA]">Quantity per Pack</label>
-            <div className="flex items-center h-9 bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] overflow-hidden">
-              <button
-                type="button"
-                onClick={() => setManualQty((q) => Math.max(1, q - 1))}
-                aria-label="Decrease quantity"
-                className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] hover:bg-[#191B20]"
-              >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
-              <input
-                type="number"
-                min={1}
-                max={25}
-                value={manualQty}
-                onChange={(e) => {
-                  const n = Math.floor(Number(e.target.value));
-                  setManualQty(Number.isFinite(n) ? Math.min(25, Math.max(1, n)) : 1);
-                }}
-                className="flex-1 h-full bg-transparent text-center text-[13px] font-mono tabular-nums text-[#FAFAFA] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => setManualQty((q) => Math.min(25, q + 1))}
-                aria-label="Increase quantity"
-                className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] hover:bg-[#191B20]"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          <div className="md:col-span-3 flex items-end">
-            <button
-              type="submit"
-              disabled={parsedManualIds.length === 0 || manualSelectedPkgIds.length === 0}
-              className="w-full h-9 px-4 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#22242A] disabled:text-[#52525B] text-white rounded-[4px] inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add to Cart
-            </button>
-          </div>
-        </div>
-
-        {/* Multi-pack selector */}
-        <div className="pt-2 border-t border-[#22242A] space-y-2.5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="text-[12px] text-[#A1A1AA]">
-              Select one or more packs ({manualSelectedPkgIds.length} selected)
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={manualPackSearch}
-                  onChange={(e) => setManualPackSearch(e.target.value)}
-                  placeholder="Filter packs..."
-                  className="h-8 pl-8 pr-7 w-44 text-[12px] bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-                />
-                {manualPackSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setManualPackSearch('')}
-                    aria-label="Clear pack filter"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#71717A] hover:text-[#FAFAFA]"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
-              </div>
-              {manualSelectedPkgIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setManualSelectedPkgIds([])}
-                  className="text-[11px] text-[#A1A1AA] hover:text-[#FAFAFA] whitespace-nowrap"
-                >
-                  Clear selection
-                </button>
-              )}
-            </div>
-          </div>
-
-          {availablePackages.length === 0 ? (
-            <div className="py-5 text-center text-[12px] text-[#71717A] bg-[#0B0C0E] border border-[#22242A] rounded-[4px]">
-              No packages are currently available in the store.
-            </div>
-          ) : filteredPackages.length === 0 ? (
-            <div className="py-4 text-center text-[12px] text-[#71717A] bg-[#0B0C0E] border border-[#22242A] rounded-[4px]">
-              No packs match &ldquo;{manualPackSearch}&rdquo;.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-[210px] overflow-y-auto pr-0.5">
-              {filteredPackages.map((pkg) => {
-                const selected = manualSelectedPkgIds.includes(pkg.id);
-                return (
-                  <button
-                    key={pkg.id}
-                    type="button"
-                    onClick={() => toggleManualPkg(pkg.id)}
-                    className={`p-2.5 text-left rounded-[4px] border flex items-center justify-between gap-2 transition-colors ${
-                      selected
-                        ? 'border-[#2563EB] bg-[#2563EB]/12'
-                        : 'border-[#22242A] bg-[#0B0C0E] hover:border-[#323640]'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[12px] font-medium text-[#FAFAFA] truncate">{pkg.name}</div>
-                      <div className="text-[11px] text-[#71717A] truncate">{pkg.category}</div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-[12px] font-mono tabular-nums text-[#E4E4E7]">
-                        {formatPkr(pkg.price)}
-                      </span>
-                      <span
-                        className={`w-4 h-4 rounded-[3px] border flex items-center justify-center ${
-                          selected
-                            ? 'bg-[#2563EB] border-[#2563EB] text-white'
-                            : 'border-[#3A3E4A] bg-transparent'
-                        }`}
-                      >
-                        {selected && <Check className="w-3 h-3" />}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </form>
-
       {/* CART CONTENTS + CHECKOUT */}
       {cart.length === 0 ? (
         <div className="py-16 text-center bg-[#131417] border border-[#22242A] rounded-[6px] px-4">
           <ShoppingCart className="w-7 h-7 text-[#52525B] mx-auto mb-3" />
           <h2 className="text-[15px] font-medium text-[#FAFAFA]">Your cart is empty</h2>
           <p className="text-[13px] text-[#71717A] mt-1 max-w-md mx-auto">
-            Use Quick Manual Add above to add single or multiple packs to any Player ID, or browse the Store.
+            Browse the Store and use the Cart button on any package to add single or multiple packs to any Player ID.
           </p>
           <button
             type="button"
@@ -624,14 +326,6 @@ export function CartView({
                             {checkingId === group.playerId ? 'Checking...' : 'Check'}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => handleQuickFocusPlayerId(group.playerId)}
-                          className="h-7 px-2.5 text-[11px] font-medium border border-[#2563EB]/40 text-[#60A5FA] hover:bg-[#2563EB]/10 rounded-[4px] inline-flex items-center gap-1 whitespace-nowrap"
-                        >
-                          <UserPlus className="w-3 h-3" />
-                          Add Pack
-                        </button>
                         <button
                           type="button"
                           onClick={() => onRemovePlayerIdGroup(group.playerId)}
@@ -907,21 +601,6 @@ export function CartView({
                           })}
                         </div>
                       )}
-                    </div>
-
-                    <div>
-                      <label className="block text-[12px] text-[#A1A1AA] mb-1">
-                        Transfer Reference / TID
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        minLength={3}
-                        value={directPaymentRef}
-                        onChange={(e) => setDirectPaymentRef(e.target.value)}
-                        placeholder="Enter transfer reference / TID"
-                        className="w-full h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                      />
                     </div>
 
                     <div>
