@@ -1,0 +1,6 @@
+{
+  "name": "TopupDesk — Private Top-Up & Routing Portal",
+  "description": "Private, invite-only digital top-up portal and admin operations console with encrypted ledger and provider order routing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

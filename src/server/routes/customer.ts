@@ -1,0 +1,909 @@
+import crypto from 'node:crypto';
+import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
+import { v4 as uuidv4 } from 'uuid';
+import { store } from '../db/store.ts';
+import { requireActiveCustomer, requireAuth } from '../middleware/auth.ts';
+import { uploadImageToImageKit } from '../services/imagekit.ts';
+import { validatePlayerDirect, validatePlayerForPackage } from '../services/providers.ts';
+import { logAudit } from '../utils/audit.ts';
+import { encrypt, hashSecret, safeDecrypt, verifySecret } from '../utils/crypto.ts';
+import { resolvePackageRouting } from '../utils/routing.ts';
+import { computeTransactionHmac } from '../utils/walletIntegrity.ts';
+import {
+  changePasswordSchema,
+  createCartOrderSchema,
+  createOrderMessageSchema,
+  createOrderSchema,
+  imageUploadSchema,
+  paymentClearSchema,
+  validatePlayerSchema,
+  walletTopupSchema,
+} from '../validation/schemas.ts';
+
+export const customerRouter = Router();
+
+customerRouter.use(requireAuth, requireActiveCustomer);
+
+const mutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many requests. Please slow down.' },
+});
+
+const validateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 12,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Please wait a moment before checking another Player ID.' },
+});
+
+function formatCustomerOrder(row: any) {
+  let deliveryCodes: string[] = [];
+  if (row.delivery_codes_enc) {
+    try {
+      deliveryCodes = JSON.parse(safeDecrypt(row.delivery_codes_enc));
+    } catch {
+      deliveryCodes = [];
+    }
+  }
+  return {
+    id: row.id,
+    orderCode: row.order_code,
+    packageId: row.package_id,
+    packageName: row.package_name,
+    packageCategory: row.package_category,
+    playerId: safeDecrypt(row.player_id_enc),
+    playerNickname: row.player_nickname_enc ? safeDecrypt(row.player_nickname_enc) : null,
+    unitPriceSnapshot: row.unit_price_snapshot,
+    paymentMethod: row.payment_method,
+    paymentMethodName: row.payment_method_name || null,
+    paymentRef: row.payment_ref_enc ? safeDecrypt(row.payment_ref_enc) : null,
+    screenshotUrl: row.screenshot_url || null,
+    paymentStatus: row.payment_status,
+    orderStatus: row.order_status,
+    refundedUsd: row.refunded_usd || 0,
+    deliveryCodes,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+customerRouter.get('/packages', async (_req, res) => {
+  const data = await store.listCustomerPackagesGrouped();
+  res.json(data);
+});
+
+customerRouter.get('/payment-methods', async (_req, res) => {
+  const paymentMethods = await store.listPaymentMethods(true);
+  res.json({ paymentMethods });
+});
+
+customerRouter.post('/upload-screenshot', mutationLimiter, async (req, res) => {
+  const parsed = imageUploadSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Select a valid PNG, JPG, WebP, or GIF screenshot.' });
+    return;
+  }
+  const uploaded = await uploadImageToImageKit(parsed.data.dataUrl, 'payment-proof', '/topupstore/receipts');
+  if (uploaded.uploaded && uploaded.url) {
+    res.json({ ok: true, url: uploaded.url, provider: 'imagekit' });
+    return;
+  }
+  // Fallback: store compact validated data URL so customer receipts still work without ImageKit keys
+  res.json({ ok: true, url: parsed.data.dataUrl, provider: 'inline' });
+});
+
+customerRouter.post('/account/password', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Current password and a new password (at least 6 characters) are required.',
+    });
+    return;
+  }
+
+  const record = await store.findCustomerById(c.id);
+  if (!record) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Account not found.' });
+    return;
+  }
+
+  const valid = await verifySecret(parsed.data.currentAccessCode, record.accessCodeHash);
+  if (!valid) {
+    res.status(401).json({ error: 'INVALID_PASSWORD', message: 'Current password is incorrect.' });
+    return;
+  }
+
+  const nextHash = await hashSecret(parsed.data.newAccessCode);
+  await store.updateCustomerPassword(c.id, nextHash);
+
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: c.id,
+    action: 'CUSTOMER_PASSWORD_UPDATED',
+    entityType: 'Customer',
+    entityId: c.id,
+  });
+
+  res.json({ ok: true, message: 'Password updated successfully.' });
+});
+
+customerRouter.post('/validate-player', validateLimiter, async (req, res) => {
+  const parsed = validatePlayerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Valid packageId and playerId are required.' });
+    return;
+  }
+
+  const result = await validatePlayerForPackage(
+    parsed.data.packageId,
+    parsed.data.playerId,
+    parsed.data.serverId
+  );
+  res.json(result);
+});
+
+customerRouter.get('/wallet', async (req, res) => {
+  const c = req.customerUser!;
+  try {
+    await store.verifyAndReadWalletIntegrity(c.id);
+  } catch {
+    res.status(409).json({ error: 'LEDGER_INTEGRITY_ERROR', message: 'Wallet integrity check failed. Contact operator.' });
+    return;
+  }
+
+  if (c.customerType === 'REGULAR') {
+    res.json({
+      customerType: c.customerType,
+      unpaidLedgerBalance: c.unpaidLedgerBalance,
+      creditLimit: c.creditLimit,
+      availableCredit: Math.max(0, c.creditLimit - c.unpaidLedgerBalance),
+    });
+    return;
+  }
+
+  res.json({
+    customerType: c.customerType,
+    walletBalance: c.walletBalance,
+  });
+});
+
+customerRouter.get('/wallet/transactions', async (req, res) => {
+  const c = req.customerUser!;
+  const transactions = await store.listCustomerTransactions(c.id);
+  res.json({ transactions });
+});
+
+customerRouter.post('/wallet/topup', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  if (c.customerType !== 'NON_REGULAR') {
+    res.status(403).json({
+      error: 'FORBIDDEN_FOR_ACCOUNT_TYPE',
+      message: 'Wallet top-ups are only available for NON_REGULAR accounts.',
+    });
+    return;
+  }
+
+  const parsed = walletTopupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Valid amount, payment reference, and payment screenshot are required.',
+    });
+    return;
+  }
+
+  const { amount, paymentMethodName, paymentRef, screenshotUrl, clientRequestId } = parsed.data;
+  const existing = await store.findTransactionByClientRequestId(clientRequestId);
+
+  if (existing) {
+    if (existing.customerId !== c.id) {
+      res.status(409).json({ error: 'IDEMPOTENCY_CONFLICT', message: 'Duplicate request identifier.' });
+      return;
+    }
+    res.json({
+      idempotentReplay: true,
+      transaction: {
+        id: existing.id,
+        type: existing.type,
+        amount: existing.amount,
+        paymentRef: existing.paymentRefEnc ? safeDecrypt(existing.paymentRefEnc) : null,
+        status: existing.status,
+        createdAt: existing.createdAt,
+      },
+    });
+    return;
+  }
+
+  const txId = uuidv4();
+  const now = new Date().toISOString();
+  const encRef = encrypt(paymentRef);
+  const encAmount = encrypt(String(amount));
+  const hmac = computeTransactionHmac(txId, c.id, 'DEPOSIT', amount, 'PENDING_VERIFICATION');
+
+  await store.createDepositTransaction({
+    id: txId,
+    clientRequestId,
+    customerId: c.id,
+    amount,
+    amountEnc: encAmount,
+    paymentMethodName: paymentMethodName || null,
+    paymentRefEnc: encRef,
+    screenshotUrl,
+    integrityHmac: hmac,
+    now,
+  });
+
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: c.id,
+    action: 'WALLET_TOPUP_REQUESTED',
+    entityType: 'WalletTransaction',
+    entityId: txId,
+    metadata: { amount, paymentMethodName: paymentMethodName || null, hasScreenshot: true },
+  });
+
+  res.status(201).json({
+    idempotentReplay: false,
+    transaction: {
+      id: txId,
+      type: 'DEPOSIT',
+      amount,
+      paymentMethodName: paymentMethodName || null,
+      paymentRef,
+      screenshotUrl,
+      status: 'PENDING_VERIFICATION',
+      createdAt: now,
+    },
+  });
+});
+
+customerRouter.post('/wallet/payment-clear', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  if (c.customerType !== 'REGULAR') {
+    res.status(403).json({
+      error: 'FORBIDDEN_FOR_ACCOUNT_TYPE',
+      message: 'Payment clear requests are only for credit accounts.',
+    });
+    return;
+  }
+
+  const parsed = paymentClearSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Please enter a valid amount, reference number, and upload a payment screenshot.',
+    });
+    return;
+  }
+
+  const { amount, paymentMethodName, paymentRef, screenshotUrl, clientRequestId } = parsed.data;
+  const existing = await store.findTransactionByClientRequestId(clientRequestId);
+  if (existing) {
+    if (existing.customerId !== c.id) {
+      res.status(409).json({ error: 'DUPLICATE_REQUEST', message: 'Duplicate payment request.' });
+      return;
+    }
+    res.json({
+      idempotentReplay: true,
+      transaction: {
+        id: existing.id,
+        type: existing.type,
+        amount: existing.amount,
+        paymentRef: existing.paymentRefEnc ? safeDecrypt(existing.paymentRefEnc) : null,
+        status: existing.status,
+        createdAt: existing.createdAt,
+      },
+    });
+    return;
+  }
+
+  const txId = uuidv4();
+  const now = new Date().toISOString();
+  const hmac = computeTransactionHmac(txId, c.id, 'PAYMENT_CLEAR', amount, 'PENDING_VERIFICATION');
+
+  await store.createPaymentClearTransaction({
+    id: txId,
+    clientRequestId,
+    customerId: c.id,
+    amount,
+    amountEnc: encrypt(String(amount)),
+    paymentMethodName: paymentMethodName || null,
+    paymentRefEnc: encrypt(paymentRef),
+    screenshotUrl,
+    integrityHmac: hmac,
+    now,
+  });
+
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: c.id,
+    action: 'PAYMENT_CLEAR_REQUESTED',
+    entityType: 'WalletTransaction',
+    entityId: txId,
+    metadata: { amount, paymentMethodName: paymentMethodName || null, hasScreenshot: true },
+  });
+
+  res.status(201).json({
+    idempotentReplay: false,
+    transaction: {
+      id: txId,
+      type: 'PAYMENT_CLEAR',
+      amount,
+      paymentMethodName: paymentMethodName || null,
+      paymentRef,
+      screenshotUrl,
+      status: 'PENDING_VERIFICATION',
+      createdAt: now,
+    },
+  });
+});
+
+customerRouter.post('/orders', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  const parsed = createOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Valid packageId, Player ID(s), paymentMethod, and clientRequestId are required.',
+    });
+    return;
+  }
+
+  const {
+    packageId,
+    playerId,
+    playerIds,
+    paymentMethod,
+    paymentMethodId,
+    paymentMethodName,
+    paymentRef,
+    screenshotUrl,
+    clientRequestId,
+  } = parsed.data;
+
+  // Deduplicate & normalize submitted Player IDs
+  const rawList = Array.isArray(playerIds) && playerIds.length > 0 ? playerIds : playerId ? [playerId] : [];
+  const normalizedIds = Array.from(new Set(rawList.map((id) => id.trim()).filter((id) => id.length >= 3)));
+  if (normalizedIds.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please enter at least one valid Player ID.' });
+    return;
+  }
+  const isBulk = normalizedIds.length > 1;
+  const skipNameCheck = normalizedIds.length > 2;
+  const keyForIndex = (idx: number) => {
+    if (!isBulk) return clientRequestId;
+    return skipNameCheck ? `${clientRequestId}:${idx}` : `${clientRequestId}:v${idx}`;
+  };
+
+  // Check idempotency across the whole request (or first item)
+  const firstKey = keyForIndex(0);
+  const existingFirst = await store.findOrderByClientRequestId(firstKey);
+  if (existingFirst) {
+    if (existingFirst.customer_id !== c.id) {
+      res.status(409).json({ error: 'IDEMPOTENCY_CONFLICT', message: 'Duplicate client request ID.' });
+      return;
+    }
+    const existingOrders: any[] = [existingFirst];
+    if (isBulk) {
+      for (let i = 1; i < normalizedIds.length; i++) {
+        const nextRow = await store.findOrderByClientRequestId(keyForIndex(i));
+        if (nextRow && nextRow.customer_id === c.id) existingOrders.push(nextRow);
+      }
+    }
+    const formatted = existingOrders.map(formatCustomerOrder);
+    res.json({ idempotentReplay: true, order: formatted[0], orders: formatted });
+    return;
+  }
+
+  if (c.customerType === 'REGULAR' && paymentMethod !== 'CREDIT_LEDGER') {
+    res.status(400).json({
+      error: 'INVALID_PAYMENT_METHOD',
+      message: 'REGULAR accounts must use CREDIT_LEDGER.',
+    });
+    return;
+  }
+  if (c.customerType === 'NON_REGULAR' && paymentMethod === 'CREDIT_LEDGER') {
+    res.status(400).json({
+      error: 'INVALID_PAYMENT_METHOD',
+      message: 'NON_REGULAR accounts cannot use CREDIT_LEDGER.',
+    });
+    return;
+  }
+
+  let resolvedPaymentMethodName: string | null = paymentMethodName?.trim() || null;
+  if (paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
+    if (!paymentRef || paymentRef.trim().length < 3) {
+      res.status(400).json({
+        error: 'PAYMENT_REF_REQUIRED',
+        message: 'Payment reference / TID is required for direct transfer.',
+      });
+      return;
+    }
+    if (!screenshotUrl || screenshotUrl.trim().length < 10) {
+      res.status(400).json({
+        error: 'SCREENSHOT_REQUIRED',
+        message: 'Please upload your payment screenshot for direct transfer.',
+      });
+      return;
+    }
+    if (paymentMethodId) {
+      const methods = await store.listPaymentMethods(true);
+      const found = methods.find((m) => m.id === paymentMethodId);
+      if (found) {
+        resolvedPaymentMethodName = `${found.name} — ${found.accountTitle}`;
+      }
+    }
+  }
+
+  const pkg = await store.findPackageById(packageId);
+  if (!pkg || !pkg.catActive) {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is inactive.' });
+    return;
+  }
+  if (!pkg.isAvailable) {
+    res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
+    return;
+  }
+  if (isBulk && !pkg.allowBulkIds) {
+    res.status(400).json({
+      error: 'BULK_NOT_ENABLED',
+      message: 'This product only accepts one Player ID per order.',
+    });
+    return;
+  }
+
+  const routingTarget = resolvePackageRouting(pkg.name, pkg.routingMode);
+  const now = new Date().toISOString();
+  const paymentRefEnc = paymentRef ? encrypt(paymentRef) : null;
+  const createdOrders: any[] = [];
+  let anyInsufficientFallback = false;
+  let totalShortfallCents = 0;
+
+  try {
+    for (let idx = 0; idx < normalizedIds.length; idx++) {
+      const currentPlayerId = normalizedIds[idx];
+      const itemClientReqId = keyForIndex(idx);
+
+      // Guard against concurrent duplicate requests for this exact item key
+      const dupCheck = await store.findOrderByClientRequestId(itemClientReqId);
+      if (dupCheck && dupCheck.customer_id === c.id) {
+        createdOrders.push(formatCustomerOrder(dupCheck));
+        continue;
+      }
+
+      // Verify player name only when 2 or fewer Player IDs are in the order (skip for > 2 IDs)
+      let playerNicknameEnc: string | null = null;
+      if (!skipNameCheck && pkg.enableNameVerification !== false) {
+        const verified = await validatePlayerDirect(currentPlayerId, pkg.id).catch(() => null);
+        if (verified?.nickname) {
+          playerNicknameEnc = encrypt(verified.nickname);
+        }
+      }
+
+      const orderId = uuidv4();
+      const orderCode = `ORD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const playerIdEnc = encrypt(currentPlayerId);
+
+      try {
+        const result = await store.createOrderAtomic({
+          orderId,
+          orderCode,
+          clientRequestId: itemClientReqId,
+          customerId: c.id,
+          customerType: c.customerType,
+          packageId: pkg.id,
+          packagePrice: pkg.price,
+          playerIdEnc,
+          playerNicknameEnc,
+          paymentMethod,
+          paymentMethodName: resolvedPaymentMethodName,
+          paymentRefEnc,
+          screenshotUrl: paymentMethod === 'DIRECT_PAYMENT_VERIFY' ? screenshotUrl?.trim() || null : null,
+          routingTarget,
+          allowShortfallFallback: true,
+          now,
+        });
+
+        if (result.insufficientFallback) {
+          anyInsufficientFallback = true;
+          totalShortfallCents += result.shortfallCents;
+          const shortfallLabel = `PKR ${(result.shortfallCents / 100).toLocaleString('en-US', {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 2,
+          })}`;
+          await store.createOrderMessage({
+            id: uuidv4(),
+            orderId,
+            senderRole: 'SYSTEM',
+            senderId: 'SYSTEM',
+            message:
+              c.customerType === 'REGULAR'
+                ? `This order exceeds your available credit by ${shortfallLabel}. It has been sent to our team for manual confirmation — check Billing for payment options or wait for a message here.`
+                : `Your balance is short by ${shortfallLabel}. This order has been placed in manual review — our team will send payment details here shortly.`,
+            requestedAmount: result.shortfallCents > 0 ? result.shortfallCents : pkg.price,
+            now,
+          });
+        }
+
+        await logAudit({
+          actorType: 'CUSTOMER',
+          actorId: c.id,
+          action: result.insufficientFallback ? 'ORDER_CREATED_MANUAL_FALLBACK' : 'ORDER_CREATED',
+          entityType: 'Order',
+          entityId: orderId,
+          metadata: {
+            orderCode,
+            packageId: pkg.id,
+            price: pkg.price,
+            paymentMethod,
+            routingTarget: result.insufficientFallback ? 'MANUAL_DASHBOARD' : routingTarget,
+            shortfallCents: result.shortfallCents,
+            bulkIndex: isBulk ? idx : undefined,
+            bulkTotal: isBulk ? normalizedIds.length : undefined,
+            nameVerified: Boolean(playerNicknameEnc),
+          },
+        });
+
+        createdOrders.push(formatCustomerOrder(result.order));
+      } catch (innerErr: any) {
+        const isDup =
+          innerErr?.code === 11000 || String(innerErr?.message || '').includes('duplicate key');
+        if (isDup) {
+          const existingRow = await store.findOrderByClientRequestId(itemClientReqId);
+          if (existingRow && existingRow.customer_id === c.id) {
+            createdOrders.push(formatCustomerOrder(existingRow));
+            continue;
+          }
+        }
+        throw innerErr;
+      }
+    }
+
+    res.status(201).json({
+      idempotentReplay: false,
+      insufficientFallback: anyInsufficientFallback,
+      shortfallCents: totalShortfallCents,
+      order: createdOrders[0],
+      orders: createdOrders,
+    });
+  } catch (err: any) {
+    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+      res.status(409).json({
+        error: 'ACCOUNT_CHECK_FAILED',
+        message: 'Unable to verify your balance right now. Please contact support.',
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  const parsed = createCartOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Cart requires at least one valid item with Player ID and package.',
+    });
+    return;
+  }
+
+  const {
+    items,
+    paymentMethod,
+    paymentMethodId,
+    paymentMethodName,
+    paymentRef,
+    screenshotUrl,
+    clientRequestId,
+  } = parsed.data;
+
+  // Expand cart items (supports multiple packs on same ID and same pack qty > 1)
+  const expanded: Array<{ packageId: string; playerId: string }> = [];
+  for (const item of items) {
+    const cleanId = item.playerId.trim();
+    if (cleanId.length < 3) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: 'Every cart item must have a Player ID of at least 3 characters.',
+      });
+      return;
+    }
+    for (let q = 0; q < item.quantity; q++) {
+      expanded.push({ packageId: item.packageId, playerId: cleanId });
+    }
+  }
+
+  if (expanded.length === 0) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Your cart is empty.' });
+    return;
+  }
+  if (expanded.length > 50) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Maximum 50 total top-up orders per cart checkout.',
+    });
+    return;
+  }
+
+  const uniquePlayerIds = new Set(expanded.map((e) => e.playerId));
+  // Skip name check when more than 2 unique Player IDs are in the cart
+  const skipNameCheck = uniquePlayerIds.size > 2;
+  const keyForIndex = (idx: number) =>
+    skipNameCheck ? `${clientRequestId}:noname:${idx}` : `${clientRequestId}:v${idx}`;
+
+  const existingFirst = await store.findOrderByClientRequestId(keyForIndex(0));
+  if (existingFirst) {
+    if (existingFirst.customer_id !== c.id) {
+      res.status(409).json({ error: 'IDEMPOTENCY_CONFLICT', message: 'Duplicate client request ID.' });
+      return;
+    }
+    const existingOrders: any[] = [existingFirst];
+    for (let i = 1; i < expanded.length; i++) {
+      const nextRow = await store.findOrderByClientRequestId(keyForIndex(i));
+      if (nextRow && nextRow.customer_id === c.id) existingOrders.push(nextRow);
+    }
+    const formatted = existingOrders.map(formatCustomerOrder);
+    res.json({ idempotentReplay: true, order: formatted[0], orders: formatted });
+    return;
+  }
+
+  if (c.customerType === 'REGULAR' && paymentMethod !== 'CREDIT_LEDGER') {
+    res.status(400).json({
+      error: 'INVALID_PAYMENT_METHOD',
+      message: 'REGULAR accounts must use CREDIT_LEDGER.',
+    });
+    return;
+  }
+  if (c.customerType === 'NON_REGULAR' && paymentMethod === 'CREDIT_LEDGER') {
+    res.status(400).json({
+      error: 'INVALID_PAYMENT_METHOD',
+      message: 'NON_REGULAR accounts cannot use CREDIT_LEDGER.',
+    });
+    return;
+  }
+
+  let resolvedPaymentMethodName: string | null = paymentMethodName?.trim() || null;
+  if (paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
+    if (!paymentRef || paymentRef.trim().length < 3) {
+      res.status(400).json({
+        error: 'PAYMENT_REF_REQUIRED',
+        message: 'Payment reference / TID is required for direct transfer.',
+      });
+      return;
+    }
+    if (!screenshotUrl || screenshotUrl.trim().length < 10) {
+      res.status(400).json({
+        error: 'SCREENSHOT_REQUIRED',
+        message: 'Please upload your payment screenshot for direct transfer.',
+      });
+      return;
+    }
+    if (paymentMethodId) {
+      const methods = await store.listPaymentMethods(true);
+      const found = methods.find((m) => m.id === paymentMethodId);
+      if (found) {
+        resolvedPaymentMethodName = `${found.name} — ${found.accountTitle}`;
+      }
+    }
+  }
+
+  // Load and validate all unique packages referenced by the cart
+  const pkgCache = new Map<string, any>();
+  for (const entry of expanded) {
+    if (pkgCache.has(entry.packageId)) continue;
+    const pkg = await store.findPackageById(entry.packageId);
+    if (!pkg || !pkg.catActive) {
+      res.status(404).json({
+        error: 'PACKAGE_NOT_FOUND',
+        message: 'One of the packages in your cart does not exist or is inactive.',
+      });
+      return;
+    }
+    if (!pkg.isAvailable) {
+      res.status(409).json({
+        error: 'OUT_OF_STOCK',
+        message: `${pkg.name} is currently out of stock. Remove it from your cart to continue.`,
+      });
+      return;
+    }
+    pkgCache.set(entry.packageId, pkg);
+  }
+
+  const now = new Date().toISOString();
+  const paymentRefEnc = paymentRef ? encrypt(paymentRef) : null;
+  const createdOrders: any[] = [];
+  const nicknameCache = new Map<string, string | null>();
+  let anyInsufficientFallback = false;
+  let totalShortfallCents = 0;
+
+  try {
+    for (let idx = 0; idx < expanded.length; idx++) {
+      const entry = expanded[idx];
+      const pkg = pkgCache.get(entry.packageId)!;
+      const routingTarget = resolvePackageRouting(pkg.name, pkg.routingMode);
+      const itemClientReqId = keyForIndex(idx);
+
+      const dupCheck = await store.findOrderByClientRequestId(itemClientReqId);
+      if (dupCheck && dupCheck.customer_id === c.id) {
+        createdOrders.push(formatCustomerOrder(dupCheck));
+        continue;
+      }
+
+      // Verify player name only when unique Player IDs in cart <= 2; cache per ID
+      let playerNicknameEnc: string | null = null;
+      if (!skipNameCheck && pkg.enableNameVerification !== false) {
+        const cacheKey = `${entry.playerId}`;
+        if (!nicknameCache.has(cacheKey)) {
+          const verified = await validatePlayerDirect(entry.playerId, pkg.id).catch(() => null);
+          nicknameCache.set(cacheKey, verified?.nickname || null);
+        }
+        const nick = nicknameCache.get(cacheKey);
+        if (nick) {
+          playerNicknameEnc = encrypt(nick);
+        }
+      }
+
+      const orderId = uuidv4();
+      const orderCode = `ORD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const playerIdEnc = encrypt(entry.playerId);
+
+      try {
+        const result = await store.createOrderAtomic({
+          orderId,
+          orderCode,
+          clientRequestId: itemClientReqId,
+          customerId: c.id,
+          customerType: c.customerType,
+          packageId: pkg.id,
+          packagePrice: pkg.price,
+          playerIdEnc,
+          playerNicknameEnc,
+          paymentMethod,
+          paymentMethodName: resolvedPaymentMethodName,
+          paymentRefEnc,
+          screenshotUrl: paymentMethod === 'DIRECT_PAYMENT_VERIFY' ? screenshotUrl?.trim() || null : null,
+          routingTarget,
+          allowShortfallFallback: true,
+          now,
+        });
+
+        if (result.insufficientFallback) {
+          anyInsufficientFallback = true;
+          totalShortfallCents += result.shortfallCents;
+          const shortfallLabel = `PKR ${(result.shortfallCents / 100).toLocaleString('en-US', {
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 2,
+          })}`;
+          await store.createOrderMessage({
+            id: uuidv4(),
+            orderId,
+            senderRole: 'SYSTEM',
+            senderId: 'SYSTEM',
+            message:
+              c.customerType === 'REGULAR'
+                ? `This order exceeds your available credit by ${shortfallLabel}. It has been sent to our team for manual confirmation — check Billing for payment options or wait for a message here.`
+                : `Your balance is short by ${shortfallLabel}. This order has been placed in manual review — our team will send payment details here shortly.`,
+            requestedAmount: result.shortfallCents > 0 ? result.shortfallCents : pkg.price,
+            now,
+          });
+        }
+
+        await logAudit({
+          actorType: 'CUSTOMER',
+          actorId: c.id,
+          action: result.insufficientFallback ? 'ORDER_CREATED_MANUAL_FALLBACK' : 'ORDER_CREATED',
+          entityType: 'Order',
+          entityId: orderId,
+          metadata: {
+            orderCode,
+            packageId: pkg.id,
+            price: pkg.price,
+            paymentMethod,
+            routingTarget: result.insufficientFallback ? 'MANUAL_DASHBOARD' : routingTarget,
+            shortfallCents: result.shortfallCents,
+            cartIndex: idx,
+            cartTotal: expanded.length,
+            uniqueIds: uniquePlayerIds.size,
+            nameVerified: Boolean(playerNicknameEnc),
+          },
+        });
+
+        createdOrders.push(formatCustomerOrder(result.order));
+      } catch (innerErr: any) {
+        const isDup =
+          innerErr?.code === 11000 || String(innerErr?.message || '').includes('duplicate key');
+        if (isDup) {
+          const existingRow = await store.findOrderByClientRequestId(itemClientReqId);
+          if (existingRow && existingRow.customer_id === c.id) {
+            createdOrders.push(formatCustomerOrder(existingRow));
+            continue;
+          }
+        }
+        throw innerErr;
+      }
+    }
+
+    res.status(201).json({
+      idempotentReplay: false,
+      insufficientFallback: anyInsufficientFallback,
+      shortfallCents: totalShortfallCents,
+      order: createdOrders[0],
+      orders: createdOrders,
+    });
+  } catch (err: any) {
+    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+      res.status(409).json({
+        error: 'ACCOUNT_CHECK_FAILED',
+        message: 'Unable to verify your balance right now. Please contact support.',
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+customerRouter.get('/orders', async (req, res) => {
+  const c = req.customerUser!;
+  const rows = await store.listCustomerOrders(c.id);
+  res.json({ orders: rows.map(formatCustomerOrder) });
+});
+
+customerRouter.get('/orders/:orderCode', async (req, res) => {
+  const c = req.customerUser!;
+  const row = await store.findCustomerOrderByCode(req.params.orderCode, c.id);
+
+  if (!row) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+
+  res.json({ order: formatCustomerOrder(row) });
+});
+
+customerRouter.get('/orders/:orderId/messages', async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || order.customer_id !== c.id) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+  const messages = await store.listOrderMessages(order.id);
+  res.json({ messages });
+});
+
+customerRouter.post('/orders/:orderId/messages', mutationLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || order.customer_id !== c.id) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+
+  const parsed = createOrderMessageSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please enter a valid message.' });
+    return;
+  }
+
+  const msg = await store.createOrderMessage({
+    id: uuidv4(),
+    orderId: order.id,
+    senderRole: 'CUSTOMER',
+    senderId: c.id,
+    message: parsed.data.message,
+    requestedAmount: null,
+    qrImageUrl: parsed.data.qrImageUrl || null,
+    now: new Date().toISOString(),
+  });
+
+  res.status(201).json({ message: msg });
+});

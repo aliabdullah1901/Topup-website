@@ -1,0 +1,85 @@
+Build a production-grade, secure, modular Node.js + Express + TypeScript REST API for a private, invite-only digital top-up and order routing system. It must serve BOTH a private customer portal and an admin dashboard from a single unified backend designed for free-tier hosting.
+
+Do NOT build any browser automation, 3D Secure scripts, or WhatsApp bots. Keep the architecture strictly API + database driven.
+
+1. SECURITY, ENVIRONMENT & ENCRYPTION REQUIREMENTS
+- Store ALL credentials, secrets, DB URLs, JWT secrets, encryption keys, and admin credentials strictly in environment variables (.env) with a .env.example template. Validate required env vars on startup and fail fast if missing.
+- Encryption at Rest (AES-256-GCM):
+  - Create a dedicated crypto utility (src/utils/crypto.ts) using AES-256-GCM with random IV per record and auth tag verification.
+  - Encrypt sensitive customer fields before saving to the database (phone/contact identifier, player IDs, payment proof references, sensitive notes) and decrypt only when authorized in memory.
+  - Use a deterministic HMAC-SHA256 blind index for searchable fields (e.g., phone/username lookup) so encrypted fields remain queryable without storing plaintext.
+- Password / Access Code Hashing:
+  - Hash all admin passwords and customer access codes/PINs using bcrypt or argon2 (never plaintext).
+- Strict Access Control & Privacy:
+  - Separate JWT / HTTP-only cookie auth for ADMIN and CUSTOMER roles.
+  - Every customer endpoint must verify role === CUSTOMER, status === ACTIVE (checked against DB on every request so blocking is instant), and scope queries strictly to the logged-in customer_id.
+  - Every admin endpoint must verify role === ADMIN.
+  - Add Helmet security headers, strict CORS allowlist (from env), rate limiting (especially on login and order endpoints), and strict request body validation (using Zod).
+  - Never trust client-submitted prices, totals, balances, or roles. Always calculate/validate on the server.
+  - Use database transactions (atomic updates) for all wallet/balance deductions, top-ups, and credit ledger updates to prevent race conditions or double spending.
+  - Support Idempotency-Key (client_request_id) on order creation and wallet top-up requests to prevent duplicate records on slow networks.
+
+2. CORE DATABASE MODELS / TABLES
+- AdminUser: id, username_hash, password_hash, role, created_at
+- Customer: id, display_name_enc, contact_enc, contact_blind_index, access_code_hash, customer_type (REGULAR | NON_REGULAR), status (ACTIVE | BLOCKED), wallet_balance (integer/minor units), credit_limit (for REGULAR), unpaid_ledger_balance (for REGULAR), invite_token_hash, invite_expires_at, created_at
+- Package: id, name, slug, category, price (integer/minor units), is_available (boolean for stock up/down), routing_mode (RAGNER_QUEUE | TH_GAMER_QUEUE | PRICE_CHECK_DEFAULT_RAGNER | MANUAL_DASHBOARD), notes, updated_at
+- Order: id, order_code (unique human-readable), client_request_id (unique), customer_id, package_id, player_id_enc, unit_price_snapshot, payment_method (CREDIT_LEDGER | WALLET_BALANCE | DIRECT_PAYMENT_VERIFY), payment_status (APPROVED | PENDING_VERIFICATION | REJECTED), order_status (PENDING_PAYMENT | QUEUED | MANUAL_PROCESSING | COMPLETED | CANCELLED), routing_target, admin_notes_enc, created_at, updated_at
+- WalletTransaction (for NON_REGULAR balance top-ups & deductions): id, client_request_id (unique), customer_id, type (DEPOSIT | ORDER_DEBIT | REFUND | ADMIN_ADJUST), amount, payment_ref_enc, status (PENDING_VERIFICATION | APPROVED | REJECTED), reviewed_by, created_at, updated_at
+- AuditLog (append-only): id, actor_type (ADMIN | CUSTOMER | SYSTEM), actor_id, action, entity_type, entity_id, metadata_json, created_at
+
+3. PACKAGE ROUTING RULES (SERVER-SIDE)
+- Prime 1 Month–1 Year, Prime + Month–1 Year, and Growth Packs -> RAGNER_QUEUE
+- 325–3850 UC -> TH_GAMER_QUEUE
+- 60 UC -> PRICE_CHECK_DEFAULT_RAGNER
+- 380+/780+ UC etc. Offers (Manual) and Manual 325–3850 -> MANUAL_DASHBOARD
+
+4. REQUIRED REST API ENDPOINTS
+
+Health:
+- GET /api/v1/health
+
+Auth:
+- POST /api/v1/auth/admin/login
+- POST /api/v1/auth/customer/login (phone/contact + access code, OR valid one-time/expiring invite token)
+- POST /api/v1/auth/logout
+- GET  /api/v1/auth/me
+
+Customer Portal Endpoints (Requires ACTIVE CUSTOMER token; returns ONLY own data):
+- GET  /api/v1/customer/packages (available packages & server prices)
+- GET  /api/v1/customer/wallet (current wallet_balance for NON_REGULAR, or unpaid_ledger_balance & credit_limit for REGULAR)
+- POST /api/v1/customer/wallet/topup (NON_REGULAR submits balance add request with amount, payment_ref, and idempotency key -> status PENDING_VERIFICATION)
+- GET  /api/v1/customer/wallet/transactions (own deposit/debit history)
+- POST /api/v1/customer/orders (requires package_id, player_id, payment_method, client_request_id):
+  - If REGULAR: check credit_limit atomically, increment unpaid_ledger_balance, set payment_status = APPROVED, assign routing_target, create Order.
+  - If NON_REGULAR & payment_method == WALLET_BALANCE: atomically verify wallet_balance >= package.price, deduct balance, log ORDER_DEBIT in WalletTransaction, set payment_status = APPROVED, assign routing_target.
+  - If NON_REGULAR & payment_method == DIRECT_PAYMENT_VERIFY: require payment_ref, set payment_status = PENDING_VERIFICATION, order_status = PENDING_PAYMENT.
+- GET  /api/v1/customer/orders (list own orders)
+- GET  /api/v1/customer/orders/:orderCode (own order status only)
+
+Admin Dashboard Endpoints (Requires ADMIN token):
+- Payment & Wallet Verification (Non-Regular):
+  - GET  /api/v1/admin/verifications/pending (both pending direct order payments and pending wallet top-up requests)
+  - POST /api/v1/admin/verifications/orders/:orderId/approve (marks payment APPROVED, applies package routing rule)
+  - POST /api/v1/admin/verifications/orders/:orderId/reject
+  - POST /api/v1/admin/verifications/topups/:txId/approve (atomically credits customer wallet_balance and marks tx APPROVED)
+  - POST /api/v1/admin/verifications/topups/:txId/reject
+- Manual Orders & Queues:
+  - GET  /api/v1/admin/orders (filterable by routing_target, order_status, payment_status)
+  - GET  /api/v1/admin/orders/manual (orders with routing_target == MANUAL_DASHBOARD)
+  - PATCH /api/v1/admin/orders/:orderId/status (mark QUEUED, MANUAL_PROCESSING, COMPLETED, CANCELLED with optional notes)
+- Rate & Stock Up/Down:
+  - GET  /api/v1/admin/packages
+  - POST /api/v1/admin/packages
+  - PATCH /api/v1/admin/packages/:packageId (update price, is_available stock toggle, routing_mode)
+- Customers (Regular & Non-Regular Allowlist):
+  - GET  /api/v1/admin/customers
+  - POST /api/v1/admin/customers (add allowed customer, generate access code or expiring invite token)
+  - PATCH /api/v1/admin/customers/:customerId (update type, credit_limit, reset access code)
+  - POST /api/v1/admin/customers/:customerId/toggle-status (instant ACTIVE / BLOCKED switch)
+  - POST /api/v1/admin/customers/:customerId/settle-ledger (settle REGULAR customer unpaid bill)
+  - POST /api/v1/admin/customers/:customerId/invite (generate new one-time/expiring invite token)
+- Audit Logs:
+  - GET  /api/v1/admin/audit-logs (paginated, read-only)
+
+5. OUTPUT FORMAT
+Provide a clean folder structure, .env.example, crypto utility (AES-256-GCM + HMAC blind index), database schema, auth/role middleware, route handlers, Zod validation schemas, and atomic transaction logic for orders and wallet top-ups.

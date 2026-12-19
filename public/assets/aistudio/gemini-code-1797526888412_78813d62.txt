@@ -1,0 +1,42 @@
+Design and build the frontend for a private, invite-only digital top-up portal and admin dashboard connected to my REST API (/api/v1/*). Keep it lightweight, fast, and deployable on free static hosting (Cloudflare Pages, Vercel, or GitHub Pages).
+
+CRITICAL DESIGN RULE — MUST NOT LOOK AI-GENERATED:
+- Do NOT use purple/indigo gradients, glowing neon shadows, oversized rounded-2xl/3xl cards, emojis, marketing hero sections, fake testimonials, or generic fluff copy.
+- Use a crisp, utilitarian, engineered aesthetic inspired by Linear, Stripe Dashboard, or Cloudflare:
+  - Neutral solid palette: clean dark charcoal (#0F0F11 background, #18181B surface, #27272A 1px solid borders) OR clean off-white (#F7F7F8 background, #FFFFFF surface, #E4E4E7 borders).
+  - Exactly ONE restrained accent color for primary buttons and active nav states.
+  - Tight border radius (4px to 6px max). Thin 1px solid borders instead of drop shadows.
+  - Typography: clean sans-serif (IBM Plex Sans or Plus Jakarta Sans) for UI + monospace (JetBrains Mono or tabular-nums) for ALL prices, balances, order codes, and Player IDs.
+  - Compact, data-first density (13px–14px tables and forms). Prefer clean data tables over bulky card grids.
+  - Direct, plain micro-copy (e.g., "Access Code", "Player ID", "Add Balance", "Pending Verify", "Mark Completed"). No emojis or exclamation marks.
+
+1. SECURITY & AUTH UX
+- Unauthenticated visitors see ONLY a minimal, centered login screen (Access Code / Contact login, or Invite Token entry). Zero packages, prices, or dashboard elements render until /api/v1/auth/me confirms an active session.
+- Never store sensitive secrets in localStorage; rely on secure HTTP-only cookies (or in-memory access token if configured).
+- Handle 401/403 responses cleanly by immediately returning the user to the login gate.
+
+2. CUSTOMER PORTAL VIEWS (Private)
+- Top Bar: Customer name/type badge (REGULAR or NON-REGULAR), current balance display (Unpaid Bill / Credit Limit for REGULAR; Wallet Balance for NON_REGULAR), and Logout button.
+- Packages & New Order View:
+  - Compact list/table of available packages with exact server price and In Stock / Out of Stock status.
+  - Clean order form: Selected Package, Player ID input, Payment Method selector (Credit Ledger for REGULAR; Wallet Balance or Direct Payment Verification for NON_REGULAR), optional Payment Reference input, and Submit Order button with client-generated idempotency key to prevent double submit.
+- Wallet / Add Balance View (NON_REGULAR only):
+  - Shows current Wallet Balance.
+  - Simple form to request balance top-up: Amount + Payment Reference/TID -> submits to POST /api/v1/customer/wallet/topup.
+  - Compact table of own wallet transactions (Deposit / Order Debit / Refund) with status badges (Pending, Approved, Rejected).
+- My Orders View:
+  - Compact table showing Order Code, Package, Player ID, Amount, Payment Status, Order Status, and Timestamp.
+
+3. ADMIN DASHBOARD VIEWS (4 Core Sections + Logs)
+Use a clean left sidebar or top tab navigation with compact tables:
+1) Payment & Top-Up Verification (Non-Regular):
+   - Two tabs or clear sections: Pending Direct Order Payments and Pending Wallet Top-Ups.
+   - Row actions: Approve / Reject buttons with confirmation state.
+2) Manual Orders & Routing Queue:
+   - Default view filtered to Manual Dashboard orders (380+/780+ UC offers, Manual 325-3850), with filter tabs for All, Ragner Queue, Th Gamer Queue, and 60 UC Price Check.
+   - Row actions: Mark Processing / Mark Completed / Cancel + optional note.
+3) Rate & Stock Up/Down:
+   - Editable table of all packages: Name, Route Badge, Price (inline edit), Stock toggle (Up/Down switch), and Save button.
+4) Customers & Ledger:
+   - Table of allowed REGULAR and NON_REGULAR customers: Name/Contact, Type, Status (Active/Blocked instant toggle), Wallet Balance or Unpaid Bill / Credit Limit.
+   - Actions: Add Allowed Customer modal, Generate Invite Link button, Settle Bill button (for REGULAR), and Block/Unblock toggle.

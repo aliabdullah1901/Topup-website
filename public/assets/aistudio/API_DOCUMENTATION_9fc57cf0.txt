@@ -1,0 +1,717 @@
+=====================================================================
+ RESELLER API DOCUMENTATION  (3 providers in 1 file)
+=====================================================================
+ Provider A : Ragner Gift Card   -> https://ragnergiftcard.com/api/v1
+ Provider B : TH Gamers Bot API  -> https://api.thgamersbot.cc
+ Provider C : GORIB Shop API     -> https://api.goribucshop.com
+              (docs: https://goribucshop.com/#overview)
+
+ NOTE: These are game top-up / voucher / gift-card reseller APIs
+ (not AI model APIs). All three use API keys, JSON, and HTTPS.
+ Compiled from the public docs pages on the day of writing.
+ Always re-check the live docs - limits, currencies and fields change.
+
+ Support:
+   Ragner Gift Card : Telegram @ragner82
+   TH Gamers Bot    : Telegram @thgamesbot
+   GORIB Shop       : goribucshop.com -> My account (API key is shown there)
+
+ TABLE OF CONTENTS
+   PART 1  - Provider A: Ragner Gift Card
+   PART 2  - Provider B: TH Gamers Bot
+   PART 3  - Provider C: GORIB Shop API
+   PART 4  - Side-by-side comparison
+   PART 5  - Security rules (all providers)
+
+
+#####################################################################
+ PART 1 - PROVIDER A: RAGNER GIFT CARD  (v1)
+#####################################################################
+
+BASE URL
+  https://ragnergiftcard.com/api/v1
+
+AUTHENTICATION
+  Header on EVERY request:
+      X-API-KEY: YOUR_API_KEY
+      Accept: application/json
+  Keep the key on your backend only. Never put it in frontend JS or
+  mobile app code.
+
+IDEMPOTENCY (order creation)
+  Header:  X-Idempotency-Key: <unique UUID, max 128 chars>
+  - Same key + same payload  -> returns the SAME order (HTTP 200),
+    no second charge.
+  - Same key + changed payload -> 409 IDEMPOTENCY_CONFLICT.
+  - New purchase -> new key.
+
+STANDARD RESPONSE SHAPE
+  Success: { "success": true,  "data": ... }
+  Failure: { "success": false, "error": { "code": "...", "message": "..." } }
+
+---------------------------------------------------------------------
+ ENDPOINT LIST (Provider A)
+---------------------------------------------------------------------
+  GET   /getMe                              account + balance
+  GET   /games                              list games
+  GET   /categories?game_id=                categories of one game
+  GET   /products                           product catalog (filters)
+  POST  /validate-player                    check player before top-up
+  POST  /order                              create voucher/top-up/QR order
+  GET   /order/{id}                         order status
+  GET   /orders                             recent orders
+  GET   /steam-topup                        Steam wallet options
+  POST  /steam-topup/quote                  get a 120s price quote
+  POST  /steam-topup/order                  buy using quote_id
+  GET   /order/{id}/qr-login/status         QR login session status
+  GET   /order/{id}/qr-login/preview?v=N    QR image (JPEG)
+  POST  /order/{id}/qr-login/scanned        customer scanned QR
+  POST  /order/{id}/qr-login/new-qr         ask for a fresh QR
+  POST  /order/{id}/qr-login/otp            submit OTP (4-10 digits)
+
+---------------------------------------------------------------------
+ A1. GET /getMe  - Account details
+---------------------------------------------------------------------
+USE: verify your API key, read wallet balance and currency, check if a
+webhook secret exists (the secret itself is NOT returned; get it from
+the Telegram Public API menu or your administrator).
+
+  curl -s "https://ragnergiftcard.com/api/v1/getMe" \
+    -H "X-API-KEY: YOUR_API_KEY" -H "Accept: application/json"
+
+  Response:
+  { "success": true,
+    "data": { "user_id": 579365494, "username": "reseller_pro",
+              "balance": "1250.5000", "webhook_secret_exists": true,
+              "currency": "USD" } }
+
+---------------------------------------------------------------------
+ A2. GET /games
+---------------------------------------------------------------------
+USE: list games (to group/filter top-up products).
+  Response data[]: id, name, type (e.g. TOPUP), image,
+  categories[] {id, name, image, per_page_count}
+
+---------------------------------------------------------------------
+ A3. GET /categories?game_id=1
+---------------------------------------------------------------------
+USE: active categories for one game.
+  Query: game_id (integer, REQUIRED)
+  Response data[]: id, name, image, per_page_count
+
+---------------------------------------------------------------------
+ A4. GET /products
+---------------------------------------------------------------------
+USE: build your store catalog. Returns active products.
+  Query (all optional):
+    type         voucher | topup
+    game         search by game name
+    category     search by category name
+    game_id      integer
+    category_id  integer
+    page         integer
+    per_page     max 100
+  Example:
+    curl -s "https://ragnergiftcard.com/api/v1/products?type=voucher&per_page=10" \
+      -H "X-API-KEY: YOUR_API_KEY"
+
+  Product fields: id, name, game_id, game, category_id, category,
+    type (VOUCHER|TOPUP), fulfillment_type (STANDARD|QR_LOGIN),
+    price, currency, stock_status (FINITE|INFINITE), stock_count,
+    regional_pricing, regional_profile, regional_price,
+    fallback_price, max_price, fields[] {key,label,required}
+  Response also has meta: total, per_page, current_page, last_page.
+
+  Special product kinds:
+    * QR_LOGIN          -> send first field value in player_id, then
+                           follow the QR Login flow (A10).
+    * Smart Regional    -> regional_pricing = true (see A6).
+
+---------------------------------------------------------------------
+ A5. POST /validate-player
+---------------------------------------------------------------------
+USE: verify the player/nickname BEFORE ordering a top-up.
+  Body (JSON):
+    product_id  integer  REQUIRED
+    player_id   string   REQUIRED
+    server_id   string   optional
+    input_2 ... input_8  optional extra mapped fields
+  Response: { success, data: { nickname, nickname_verified,
+              validation_optional } }
+  Notes:
+    - QR_LOGIN products: validation optional; first field accepted as-is.
+    - Smart Regional products: returns 403 VALIDATION_NOT_AVAILABLE
+      (region lookup is purchase-only; do NOT use this to probe IDs).
+
+---------------------------------------------------------------------
+ A6. SMART REGIONAL ORDERS
+---------------------------------------------------------------------
+Identify: product has regional_pricing = true.
+Flow:
+  1. GET /products - read regional_price, fallback_price, max_price.
+  2. Do NOT call /validate-player.
+  3. POST /order with the real player_id (qty must be 1).
+  4. Use the order response "price" as the FINAL charged amount.
+     pricing_source = INSTANT | REGIONAL | FALLBACK
+     regional_fallback = true -> Global fallback stock was used.
+Stock routing: Instant stock first -> Region C stock -> Global stock.
+Safety pricing: use max_price as your cost ceiling in your own shop.
+Rules: wallet must cover the highest possible route price; new
+  uncached lookups are rate limited (429 SMART_REGION_RATE_LIMITED
+  with retry_after). Do not send random IDs to discover regions.
+
+---------------------------------------------------------------------
+ A7. POST /order  - Create order
+---------------------------------------------------------------------
+Headers: X-API-KEY, X-Idempotency-Key, Content-Type: application/json
+Body:
+    product_id     integer  REQUIRED
+    qty            integer  vouchers only; top-ups must be 1
+    player_id      string   REQUIRED for top-up (QR_LOGIN: first field)
+    server_id      string   optional
+    input_2..input_8 string optional
+    callback_url   string   optional, public HTTPS (port 443)
+    callback_mode  string   "legacy" (default) | "events"
+
+Examples:
+  Voucher : {"product_id":55,"qty":2,"callback_url":"https://yourdomain.com/webhooks/ragner","callback_mode":"legacy"}
+  Top-up  : {"product_id":91,"qty":1,"player_id":"5123456789","server_id":"2001","callback_mode":"events"}
+  QR login: {"product_id":1450,"qty":1,"player_id":"PlayerName","callback_mode":"events"}
+
+Response: { success:true, data:{ order_id, status:"PENDING",
+            price, fulfillment_type } }
+
+---------------------------------------------------------------------
+ A8. STEAM TOP UP (wallet balance)
+---------------------------------------------------------------------
+Flow: GET /steam-topup -> POST /steam-topup/quote ->
+      POST /steam-topup/order -> GET /order/{id} (or webhook)
+
+  1) GET /steam-topup
+     Returns currencies with live min / max / decimals.
+     Never hard-code limits. amount must be a whole positive integer.
+
+  2) POST /steam-topup/quote
+     Body: { "steam_login":"examplelogin", "currency":"RUB", "amount":1000 }
+     (steam_login = account login, NOT display name or profile URL)
+     Returns: quote_id, price, price_currency, expires_at
+     Quote lifetime ~120 seconds, single use.
+
+  3) POST /steam-topup/order
+     Headers: X-API-KEY + X-Idempotency-Key (REQUIRED)
+     Body: { "quote_id":"stq_...", "callback_url":"https://...",
+             "callback_mode":"events" }
+     Returns: order_id, client_order_id, status (PROCESSING), price...
+
+  Statuses: PENDING, PROCESSING, COMPLETED, PARTIAL, FAILED
+  Steam error codes:
+    INVALID_STEAM_LOGIN, INVALID_AMOUNT, UNSUPPORTED_CURRENCY,
+    STEAM_LIMIT_REACHED, QUOTE_NOT_FOUND, QUOTE_EXPIRED,
+    QUOTE_ALREADY_USED, QUOTE_PRICE_CHANGED, IDEMPOTENCY_KEY_REQUIRED,
+    IDEMPOTENCY_CONFLICT, INSUFFICIENT_BALANCE, STEAM_SERVICE_UNAVAILABLE
+
+---------------------------------------------------------------------
+ A9. GET /order/{id}  and  GET /orders
+---------------------------------------------------------------------
+  GET /order/{id}: order_id, client_order_id, product_name,
+    product_type, fulfillment_type, status, price,
+    delivery (array of codes for vouchers), qr_login, created_at
+  GET /orders: recent list (order_id, client_order_id, product_id,
+    product_name, fulfillment_type, status, qr_login_status, price,
+    created_at)
+
+---------------------------------------------------------------------
+ A10. QR LOGIN FLOW
+---------------------------------------------------------------------
+Flow: POST /order -> worker prepares QR -> QR_READY event or status
+      polling -> show QR to customer -> scanned / new-qr / OTP ->
+      final COMPLETED or FAILED.
+
+  GET  /order/{id}/qr-login/status
+       -> session_status, qr_version, has_qr, qr_image_url,
+          can_mark_scanned, can_request_new_qr, can_submit_otp
+  GET  /order/{id}/qr-login/preview?v={qr_version}
+       -> image/jpeg. Needs X-API-KEY, so PROXY it through your own
+          backend; never expose the key to the browser.
+  POST /order/{id}/qr-login/scanned    (no body)
+  POST /order/{id}/qr-login/new-qr     (no body; old QR dies)
+  POST /order/{id}/qr-login/otp        body {"otp":"572941"} (4-10 digits,
+                                       only after worker requests it)
+
+  Session statuses: AWAITING_WORKER, AWAITING_WORKER_QR, QR_SENT,
+    CUSTOMER_SCANNED, AWAITING_NEW_QR, AWAITING_OTP, COMPLETED, CANCELED
+
+---------------------------------------------------------------------
+ A11. WEBHOOKS (Provider A)
+---------------------------------------------------------------------
+Send callback_url (public HTTPS, port 443, no redirects) on the order.
+
+  callback_mode "legacy": one final webhook (COMPLETED or CANCELED).
+  callback_mode "events": signed webhook on each status change
+                          (PENDING, PROCESSING, COMPLETED, FAILED).
+
+Request headers sent to you:
+  X-GAMEX-Signature : sha256=<HMAC-SHA256 of raw body using webhook_secret>
+  X-GAMEX-Event     : order.status_changed | qr_login.qr_ready |
+                      qr_login.otp_required | ...
+  X-GAMEX-Event-Id  : stable id across retries (use for de-duplication)
+  Content-Type      : application/json
+
+Verify (PHP):
+  $secret   = 'YOUR_WEBHOOK_SECRET';
+  $payload  = file_get_contents('php://input');
+  $sig      = $_SERVER['HTTP_X_GAMEX_SIGNATURE'] ?? '';
+  $computed = 'sha256=' . hash_hmac('sha256', $payload, $secret);
+  if (!hash_equals($computed, $sig)) { http_response_code(401); exit; }
+  http_response_code(204);
+
+Retry rules: connection failures, DNS failures, 408/425/429/5xx get up
+to 4 more attempts (about 1, 5, 15, 60 min; 24h window). Redirects and
+400/401/403/404 are NOT retried. Answer 2xx fast and tolerate duplicates.
+
+QR event names: qr_login.waiting_worker, worker_assigned, qr_ready,
+  customer_scanned, new_qr_requested, otp_required, otp_submitted.
+
+---------------------------------------------------------------------
+ A12. ORDER STATUS LIFECYCLE (Provider A)
+---------------------------------------------------------------------
+  PENDING     created, waiting for provisioning (events mode)
+  PROCESSING  provisioning started
+  COMPLETED   delivered
+  CANCELED    final failure (legacy / order views)
+  FAILED      final failure name in events-mode webhooks
+
+---------------------------------------------------------------------
+ A13. ERROR CODES (Provider A)
+---------------------------------------------------------------------
+  VALIDATION_ERROR            bad input / qty / field
+  INSUFFICIENT_FUNDS          wallet too low
+  VALIDATION_REQUIRED         validate player before ordering
+  VALIDATION_NOT_AVAILABLE    validation disabled (Smart Regional)
+  SMART_REGION_RATE_LIMITED   obey Retry-After / retry_after
+  REGION_LOOKUP_FAILED        retry same order later, same idempotency key
+  REGION_NOT_AVAILABLE        route not available for product
+  OUT_OF_STOCK                no usable stock
+  QR_LOGIN_ORDER_NOT_FOUND    wrong id or not your order
+  QR_NOT_READY                worker has no QR yet
+  QR_VERSION_EXPIRED          QR replaced by newer one
+  QR_ACTION_NOT_AVAILABLE     action not allowed in current state
+  IDEMPOTENCY_CONFLICT        key reused with different payload (409)
+  SECURITY_ERROR              callback URL unsafe / rejected (SSRF)
+  SERVICE_ERROR               provider temporarily unavailable
+  (+ all Steam codes in A8)
+
+
+#####################################################################
+ PART 2 - PROVIDER B: TH GAMERS BOT API
+#####################################################################
+
+BASE URL
+  https://api.thgamersbot.cc
+
+AUTHENTICATION (either one, on EVERY request)
+  X-API-Key: YOUR_API_KEY
+  or
+  Authorization: Bearer YOUR_API_KEY
+  Keys are issued in Telegram (@thgamesbot). Some accounts must add
+  their server's IPv4 to an allowlist (Telegram: Profile -> API access
+  -> IP address config).
+
+RATE LIMITS (per account, rolling)
+  40 requests / second and 200 requests / minute.
+  Over limit -> 429 {"code":"RATE_LIMIT","error":"TOO MANY REQUESTS"},
+  may include Retry-After. Rarely 503 RATE_LIMIT_UNAVAILABLE.
+
+---------------------------------------------------------------------
+ ENDPOINT LIST (Provider B)
+---------------------------------------------------------------------
+  GET   /services          games + required fields per game
+  GET   /products          catalog with pid (THPID), price, stock
+  GET   /catalog           alias of /products (same payload)
+  GET   /my-ip             public IP the API sees (for allowlist)
+  GET   /balance           USD balance (read only)
+  POST  /orders            create order
+  GET   /orders/:orderId   check one order
+  GET   /history           recent orders (limit or paginated)
+
+---------------------------------------------------------------------
+ B1. GET /services
+---------------------------------------------------------------------
+USE: learn which fields each game needs (userId, zoneId, serverId...).
+  Response: { success:true, services:[ { productName, slug, gameName,
+    required:[{field,label}], status, serverIdOptions?, regionOptions? } ] }
+  Unavailable games are hidden.
+
+---------------------------------------------------------------------
+ B2. GET /products  (= /catalog)
+---------------------------------------------------------------------
+USE: product database. products[i].id is the "pid" for POST /orders.
+  Fields: id, slug, gameName, serviceName, category, price, status.
+  For gamekey / giftcard (and PUBG stock packs) also: quantity (live
+  stock), inStock, quantityMin, quantityMax (max 500 per order).
+
+---------------------------------------------------------------------
+ B3. GET /my-ip   ->  { "success":true, "ip":"203.0.113.4" }
+---------------------------------------------------------------------
+ B4. GET /balance ->  { "success":true, "balanceUsd":12.5, "currency":"USD" }
+     Balance is read-only. Top up inside Telegram (no add-balance API).
+
+---------------------------------------------------------------------
+ B5. POST /orders  - Create order
+---------------------------------------------------------------------
+Headers: Content-Type: application/json + auth header.
+Body fields:
+    pid / PID        REQUIRED  THPID from /products -> id
+    trxid            your own order id (aliases: trxId, idtrx, idTrx).
+                     NEW purchase = NEW trxid. Same trxid = replay.
+    userId / userID  player id / uid / Riot ID / username (most games)
+    zoneId           Mobile Legends style lines (numeric zone)
+    serverId         Wuthering Waves, Identity V, etc.
+    region + moreId  Once Human (region name + server id)
+    quantity         ONLY gamekey / giftcard lines (1-500)
+    idempotencyKey   optional (trxid is used if omitted)
+
+Order shapes:
+    Player ID    : pid + userId + trxid              (PUBG, Free Fire...)
+    ML-style     : pid + userId + zoneId + trxid
+    UID + server : pid + userId + serverId + trxid   (WuWa, Identity V)
+    Once Human   : pid + userId + region + moreId + trxid
+    Valorant     : pid + userId("Name#TAG") + trxid
+    Keys / cards : pid + quantity + trxid
+
+Example:
+  curl -X POST "https://api.thgamersbot.cc/orders" \
+    -H "Content-Type: application/json" -H "X-API-Key: YOUR_API_KEY" \
+    -d '{"pid":"THP60","userId":"51234567890","trxid":"ORD-1001"}'
+
+Success (200):
+  { "orderCreated":true, "orderId":"TH-API-PBG-...", "status":"processing",
+    "game":"pubg", "packName":"60 UC", "amountUsd":0.99,
+    "durationSec":1, "userId":"51234567890" }
+Gamekey/giftcard completed also includes: "codes":["XXXX-...","YYYY-..."]
+Idempotent replay (same trxid): same body + "idempotentReplay":true.
+
+Rejected (400): { "orderCreated":false, "status":"cancelled",
+                  "game":"pubg", "error":"INSUFFICIENT BALANCE" }
+
+---------------------------------------------------------------------
+ B6. GET /orders/:orderId
+---------------------------------------------------------------------
+USE: poll one order. Same fields as the create response.
+  If cancelled after placement: includes "error" and "refunded".
+  404 { "error":"ORDER NOT FOUND" } if unknown or not yours.
+Polling rule: while status = "processing", poll every 3-10 seconds;
+stop at "completed" or "cancelled".
+
+---------------------------------------------------------------------
+ B7. GET /history
+---------------------------------------------------------------------
+  Simple : /history?limit=25     (default 30, min 1, max 200)
+           -> { success, count, orders:[...] }
+  Paged  : /history?page=1&pageSize=20  (default 20, max 50)
+           -> adds total and hasMore
+
+---------------------------------------------------------------------
+ B8. STATUS TABLE (Provider B)
+---------------------------------------------------------------------
+  orderCreated=true  status=processing  accepted, in progress (poll)
+  orderCreated=true  status=completed   delivered
+  orderCreated=true  status=cancelled   failed after placement (often refunded)
+  orderCreated=false status=cancelled   rejected at submit
+  (pending is mapped to processing). No webhooks - polling only.
+
+---------------------------------------------------------------------
+ B9. KNOWN PIDs (from public docs; always verify with GET /products)
+---------------------------------------------------------------------
+  PUBG UC          THP60 (60 UC example)
+  Free Fire        THF1100, THFFBD100 (examples)
+  Valorant         THVAL475, THVALMY475
+  Mobile Legends   THM86
+  Wuthering Waves  THW60
+  Once Human       THOH62
+  PUBG game key    THPK60
+
+  PUBG Subscription:
+    THPSP1/3/6/12 (PRIME 1/3/6/12 mo)    THPPS1/3/6/12 (PRIMEPLUS)
+    THPSFP first purchase pack   THPSMP material pack
+    THPSMYTH mythic emblem pack  THWEMBLM weekly emblem
+  PUBG UC CN WEB: THPCN60, THPCN325, THPCN660, THPCN1800, THPCN3850, THPCN8100
+  PUBG UC CARD  : THPCD60, THPCD325, THPCD660, THPCD1800, THPCD3850,
+                  THPCD8100, THPCD16200, THPCD24300, THPCD32400, THPCD40500
+  Service slugs: pubg, pubgsubscription, pubgucspecial, pubgcncn,
+    ffmena, ffcis, ffbd, fflatam (userId 5-20 digits), wutheringwaves,
+    identityv, oncehuman, gamekeypubg
+
+---------------------------------------------------------------------
+ B10. ERROR CODES (Provider B)
+---------------------------------------------------------------------
+ Auth / access
+  401 MISSING_API_KEY | INVALID_API_KEY_FORMAT | INVALID_API_KEY
+  403 API_DISABLED | API_DISABLED_BY_ADMIN | API_NOT_ELIGIBLE
+  403 ACCOUNT_BANNED | ACCOUNT_RESTRICTED
+  403 IP_ALLOWLIST_REQUIRED | IP_NOT_ALLOWED
+ Orders
+  400 INVALID BODY | INVALID REQUEST | UNKNOWN PID | GAME DISABLED
+  400 INVALID_PRODUCT / PRODUCT_DISABLED
+  400 QUANTITY ONLY FOR GAMEKEY OR GIFTCARD
+  400 QUANTITY EXCEEDS MAX (over 500, rejected entirely)
+  400 INSUFFICIENT BALANCE
+  403 FORBIDDEN (trxid belongs to another account)
+  404 ORDER NOT FOUND
+  429 DUPLICATE_IN_FLIGHT (same trxid still processing) | RATE_LIMIT
+  501 NOT IMPLEMENTED
+ Service-wide
+  503 MAINTENANCE | API_ORDER_DISABLED (GET calls may still work)
+
+
+#####################################################################
+ PART 3 - PROVIDER C: GORIB SHOP API  (v2)
+#####################################################################
+
+BASE URL
+  https://api.goribucshop.com
+  Docs page: https://goribucshop.com/#overview   (EN / RU / AR)
+
+AUTHENTICATION
+  Header on EVERY request:
+      X-API-Key: YOUR_API_KEY
+  - Key is 48 alphanumeric characters, shown under "My account" until
+    you regenerate it (see C6).
+  - Keep it on your backend only. Never put it in frontend JS, mobile
+    apps or public repositories.
+
+IDEMPOTENCY (order creation)
+  Header:  Idempotency-Key: <unique value, 8-100 letters/numbers/hyphens>
+  - REQUIRED on POST /api/v2/orders.
+  - Timeout or uncertain result -> retry the IDENTICAL request with the
+    SAME key; the API returns the existing order, no duplicate charge.
+  - New key only for a genuinely new order, after the previous one is
+    resolved.
+
+NO WEBHOOKS
+  No webhooks are described in the public docs. Use the status_url
+  returned by POST /orders and poll (see C4).
+
+RATE LIMITS
+  Not published in the public docs. Set request timeouts (docs example
+  uses 15 s) and back off on errors.
+
+---------------------------------------------------------------------
+ ENDPOINT LIST (Provider C)
+---------------------------------------------------------------------
+  GET   /api/v2/catalog              products, prices, availability
+  GET   /api/v2/profile              account + balance
+  POST  /api/v2/orders               create one protected order
+  GET   /api/v2/orders/{order_id}    order result, items, codes
+  POST  /api/v2/api-key/rotate       invalidate key, issue a new one
+
+---------------------------------------------------------------------
+ C1. GET /api/v2/catalog
+---------------------------------------------------------------------
+USE: build your store catalog. Returns currently listed products,
+prices and availability from the shop's latest catalog data.
+
+  curl "https://api.goribucshop.com/api/v2/catalog" \
+    -H "X-API-Key: YOUR_API_KEY"
+
+  Response: array of products. Fields:
+    sku                    string   stable GORIB product code
+    name                   string
+    category               string   e.g. games/mobile-legends/global
+    fulfillment            string   instant_code | automatic | assisted
+    recipient_type         string   which recipient value the order needs
+    required_fields        array    exact keys needed in "fields":
+                                    player_id, server_id, server_region,
+                                    riot_id
+    supports_player_check  boolean  nickname can be verified before checkout
+    price_usd              string   unit price, 3 decimals
+    available              boolean  ordering enabled (latest catalog data)
+    stock                  int|null finite code stock, null = non-stock
+    min_quantity           integer  lower order limit
+    max_quantity           integer  upper order limit
+
+  Example item:
+  { "sku": "GORIB-MOBILE-LEGENDS-GLOBAL-86-DIAMONDS",
+    "name": "GORIB Mobile Legends Global 86 Diamonds",
+    "category": "games/mobile-legends/global",
+    "fulfillment": "automatic",
+    "recipient_type": "mobile_legends_player_server",
+    "required_fields": ["player_id", "server_id"],
+    "supports_player_check": true,
+    "price_usd": "1.250", "available": true, "stock": null,
+    "min_quantity": 1, "max_quantity": 20 }
+
+---------------------------------------------------------------------
+ C2. GET /api/v2/profile
+---------------------------------------------------------------------
+USE: show current balance, confirm account identity, read the masked
+API key hint.
+
+  Response:
+  { "telegram_id": 123456789, "username": "username", "language": "en",
+    "balance_usd": "250.000", "api_key_hint": "Ab12....Xy90" }
+
+---------------------------------------------------------------------
+ C3. POST /api/v2/orders  - Create order
+---------------------------------------------------------------------
+Creates one protected order for any SKU in the unified catalog.
+
+Headers:
+    X-API-Key         required
+    Idempotency-Key   required  (8-100 letters, numbers or hyphens)
+    Content-Type: application/json
+Body (JSON):
+    sku        required     public GORIB SKU from the catalog
+    quantity   required     must be inside min_quantity..max_quantity
+    fields     conditional  object with EVERY key in the product's
+                            required_fields
+    recipient  legacy       backward-compatible shortcut for products
+                            needing only ONE recipient field
+
+Example:
+  curl -X POST "https://api.goribucshop.com/api/v2/orders" \
+    -H "X-API-Key: YOUR_API_KEY" \
+    -H "Idempotency-Key: checkout-8f31a2c4" \
+    -H "Content-Type: application/json" \
+    -d '{"sku":"GORIB-MOBILE-LEGENDS-GLOBAL-86-DIAMONDS","quantity":1,"fields":{"player_id":"123456789","server_id":"1234"}}'
+
+Response (200):
+  { "order_id": "GORIB-DIGITAL-550e8400-e29b-41d4-a716-446655440000",
+    "sku": "GORIB-MOBILE-LEGENDS-GLOBAL-86-DIAMONDS",
+    "status": "processing", "quantity": 1,
+    "unit_price_usd": "1.250", "total_price_usd": "1.250",
+    "balance_usd": "248.750", "codes": [],
+    "status_url": "/api/v2/orders/GORIB-DIGITAL-550e8400-..." }
+
+  Instant-code products can return status "completed" directly here.
+  Poll only when the returned status is "processing".
+
+---------------------------------------------------------------------
+ C4. GET /api/v2/orders/{order_id}  - Order status
+---------------------------------------------------------------------
+USE: read the current result, item statuses and delivered codes.
+An API key can read ONLY orders created by the same account
+(404 otherwise). Internal processing details are never included.
+
+Flow: create order -> poll status_url -> receive final result.
+
+Important result fields:
+    status             overall order status (source of truth)
+    items[].status     result of each item
+    refunded_usd       exact amount auto-returned to your API balance
+                       (for "partial": covers only the failed items)
+    completed_at       null while processing; ISO 8601 after final status
+    codes              delivered customer codes (successful code item),
+                       otherwise empty array
+    recipient_fields   recipient values you sent, e.g. {"player_id": ".."}
+    balance_before_usd / balance_after_usd, created_at, items[] {sku,
+    name, status, quantity, unit_price_usd, total_price_usd, codes[]}
+
+Final "partial" example (trimmed):
+  { "order_id": "GORIB-AUTO-550e8400-...", "status": "partial",
+    "recipient_fields": {"player_id": "52460279202"},
+    "total_price_usd": "1.750", "refunded_usd": "0.875",
+    "balance_before_usd": "10.000", "balance_after_usd": "9.125",
+    "completed_at": "2026-10-14T09:31:50.032958+00:00",
+    "items": [ { "sku": "GORIB-PUBG-AUTO-60", "status": "done",  ... },
+               { "sku": "GORIB-PUBG-AUTO-60", "status": "error", ... } ] }
+
+Polling rule (the docs example polls every 3 s):
+    while status == "processing": wait ~3 s, GET status_url
+    stop when status is completed, partial or failed.
+
+---------------------------------------------------------------------
+ C5. STATUS TABLE (Provider C) - all values lowercase, case-sensitive
+---------------------------------------------------------------------
+  ORDER STATUS
+    processing  not final  accepted, still being fulfilled -> keep
+                           polling; do NOT mark delivered
+    completed   FINAL      every item delivered -> mark successful
+    partial     FINAL      some items ok, some failed -> deliver the
+                           successful items, read refunded_usd
+    failed      FINAL      nothing delivered -> read refunded_usd,
+                           show order as failed
+  ITEM STATUS
+    processing  still being fulfilled -> wait for the final order status
+    done        delivered -> use codes[] if not empty
+    error       not delivered -> do NOT retry automatically; check final
+                order status and refunded_usd
+
+  HTTP 200 only means the API request succeeded - always read the JSON
+  "status". Failed/partial amounts are refunded automatically to your
+  API balance.
+
+---------------------------------------------------------------------
+ C6. POST /api/v2/api-key/rotate
+---------------------------------------------------------------------
+Invalidates the CURRENT key and issues a new one. The previous key
+stops working IMMEDIATELY; the new key is available under My account.
+Update .env / secret manager right away. Rotate at once if the key may
+have been exposed.
+
+---------------------------------------------------------------------
+ C7. ERROR CODES (Provider C)
+---------------------------------------------------------------------
+  400  invalid parameters or recipient -> check SKU, quantity, fields
+  401  missing/invalid API key -> verify X-API-Key header
+  402  insufficient balance -> add funds, retry
+  404  order not found or not accessible -> check order id / account
+  405  wrong HTTP method -> GET to read, POST to create orders
+  409  product unavailable, out of stock, ordering closed, idempotency
+       conflict, or order rejected -> refresh catalog; check whether
+       this Idempotency-Key already created an order
+  422  invalid body or schema -> fix JSON, required fields, value types
+  503  recipient validation temporarily unavailable -> wait, retry the
+       same checkout with the SAME Idempotency-Key
+
+  (The public docs do not specify the JSON shape of error bodies; log
+  the full response body for support tickets.)
+
+
+#####################################################################
+ PART 4 - SIDE-BY-SIDE COMPARISON
+#####################################################################
+                      Ragner Gift Card       TH Gamers Bot          GORIB Shop
+  Base URL            ragnergiftcard.com/    api.thgamersbot.cc     api.goribucshop.com
+                      api/v1
+  Auth header         X-API-KEY              X-API-Key or Bearer    X-API-Key
+  Idempotency         X-Idempotency-Key      trxid in body          Idempotency-Key header
+                      header                                        (required)
+  Order id returned   order_id (int)         orderId (string)       order_id (string)
+  Statuses            PENDING/PROCESSING/    processing/completed/  processing/completed/
+                      COMPLETED/FAILED/      cancelled              partial/failed
+                      CANCELED
+  Webhooks            Yes (HMAC signed)      No (poll)              No (poll status_url)
+  Catalog             /games /categories     /services /products    /api/v2/catalog
+                      /products
+  Player validation   POST /validate-player  (no separate endpoint) (supports_player_check
+                                                                    flag in catalog)
+  Special flows       Steam top-up, QR       Once Human, keys/      Partial orders with
+                      login, Smart Regional  cards, PUBG subs       auto refund, key rotate
+  Balance             in /getMe              GET /balance           GET /api/v2/profile
+  Currency            USD                    USD                    USD (3 decimals)
+  Rate limit          not published          40/s, 200/min          not published
+
+
+#####################################################################
+ PART 5 - SECURITY RULES (ALL PROVIDERS)
+#####################################################################
+  1. Keep API keys and webhook secrets in .env / secret manager.
+     Never commit them to Git or ship them in React/JS bundles.
+  2. Call these APIs from your backend only; your frontend talks to
+     your backend.
+  3. Always generate a new idempotency key / trxid per new purchase and
+     store it in your DB BEFORE calling the API, so retries are safe.
+  4. Verify webhook signatures with hash_equals / timing-safe compare.
+  5. Do not hard-code prices, stock, currency limits or PIDs - read them
+     from the catalog endpoints and cache for a short time.
+  6. Use a safety margin: Ragner Smart Regional -> max_price.
+  7. Treat COMPLETED / completed as the only full-success state. For
+     GORIB, "partial" means deliver only the items with status "done"
+     and use refunded_usd for the rest; HTTP 200 alone is not delivery.
+  8. Log order_id + your own id for every call to help support tickets.
+  9. GORIB: rotating the key invalidates the old one at once - update
+     your secrets first/at the same moment, and never log delivered codes.
+=====================================================================
+ END OF API DOCUMENTATION
+=====================================================================
