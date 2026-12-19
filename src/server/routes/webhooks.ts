@@ -19,8 +19,12 @@ webhooksRouter.post('/ragner', express.raw({ type: 'application/json' }), async 
     return;
   }
 
-  const eventId = req.get('X-GAMEX-Event-Id') || '';
-  if (eventId && (await store.hasWebhookEvent(eventId))) {
+  const eventId = (req.get('X-GAMEX-Event-Id') || '').trim();
+  if (!eventId) {
+    res.status(400).send('Missing X-GAMEX-Event-Id');
+    return;
+  }
+  if (await store.hasWebhookEvent(eventId)) {
     res.sendStatus(204);
     return;
   }

@@ -296,6 +296,12 @@ export const settleLedgerSchema = z.object({
   notes: z.string().trim().max(300).optional(),
 });
 
+export const adjustCustomerBalanceSchema = z.object({
+  action: z.enum(['ADD', 'REMOVE']),
+  amount: z.number().int().min(1).max(500_000_000),
+  reason: z.string().trim().min(2).max(200),
+});
+
 export const generateInviteSchema = z.object({
   expiresInHours: z.number().int().min(1).max(720).default(48),
 });

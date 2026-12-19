@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Copy, KeyRound, Link2, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Copy, KeyRound, Link2, Plus, RefreshCw, Search, Wallet, X } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../../lib/api';
 import type { CustomerRecord, CustomerType } from '../../types/portal';
 import { StatusTag } from '../StatusTag';
@@ -43,6 +43,14 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
     creditLimitPkr: string;
     newPassword: string;
     autoResetPassword: boolean;
+  } | null>(null);
+
+  // Edit / Add / Remove Balance Modal
+  const [balanceModal, setBalanceModal] = useState<{
+    customer: CustomerRecord;
+    action: 'ADD' | 'REMOVE';
+    amountPkr: string;
+    reason: string;
   } | null>(null);
 
   const loadCustomers = useCallback(async () => {
@@ -154,6 +162,45 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
       await loadCustomers();
     } catch (err) {
       onNotify('error', err instanceof ApiError ? err.message : 'Failed to settle ledger.');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleAdjustBalance(e: FormEvent) {
+    e.preventDefault();
+    if (!balanceModal) return;
+    const amountMinor = Math.round((Number(balanceModal.amountPkr) || 0) * 100);
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      onNotify('error', 'Enter a valid amount greater than 0.');
+      return;
+    }
+    const cleanReason = balanceModal.reason.trim();
+    if (cleanReason.length < 2) {
+      onNotify('error', 'Please enter a short reason for this balance change.');
+      return;
+    }
+
+    setBusyId(balanceModal.customer.id);
+    try {
+      await apiFetch(`/api/v1/admin/customers/${balanceModal.customer.id}/adjust-balance`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: balanceModal.action,
+          amount: amountMinor,
+          reason: cleanReason,
+        }),
+      });
+      onNotify(
+        'success',
+        `${balanceModal.action === 'ADD' ? 'Added' : 'Removed'} ${formatPkr(amountMinor)} ${
+          balanceModal.action === 'ADD' ? 'for' : 'from'
+        } ${balanceModal.customer.displayName}.`
+      );
+      setBalanceModal(null);
+      await loadCustomers();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Failed to update balance.');
     } finally {
       setBusyId(null);
     }
@@ -390,6 +437,21 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                         <KeyRound className="w-3 h-3" />
                         Reset / Edit
                       </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setBalanceModal({
+                            customer: c,
+                            action: 'ADD',
+                            amountPkr: '',
+                            reason: '',
+                          })
+                        }
+                        className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10 inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Wallet className="w-3 h-3" />
+                        Balance
+                      </button>
                       {c.customerType === 'REGULAR' && c.unpaidLedgerBalance > 0 && (
                         <button
                           type="button"
@@ -605,6 +667,102 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                   className="h-8 px-4 text-[12px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px]"
                 >
                   Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Adjust Balance Modal */}
+      {balanceModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-[420px] bg-[#131417] border border-[#22242A] rounded-[6px] p-5">
+            <div className="flex items-center justify-between mb-1">
+              <h3 className="text-[14px] font-semibold text-[#F4F4F5]">Edit / Adjust Balance</h3>
+              <button
+                type="button"
+                onClick={() => setBalanceModal(null)}
+                className="text-[#8E929E] hover:text-[#F4F4F5]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[12px] text-[#8E929E] mb-4">
+              {balanceModal.customer.displayName} · Current{' '}
+              {balanceModal.customer.customerType === 'REGULAR'
+                ? `Unpaid: ${formatPkr(balanceModal.customer.unpaidLedgerBalance)}`
+                : `Wallet: ${formatPkr(balanceModal.customer.walletBalance)}`}
+            </p>
+            <form onSubmit={handleAdjustBalance} className="space-y-3">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBalanceModal({ ...balanceModal, action: 'ADD' })}
+                  className={`h-9 rounded-[4px] text-[12px] font-medium border ${
+                    balanceModal.action === 'ADD'
+                      ? 'border-[#22C55E] bg-[#22C55E]/15 text-[#4ADE80]'
+                      : 'border-[#22242A] bg-[#0B0C0E] text-[#8E929E]'
+                  }`}
+                >
+                  Add {balanceModal.customer.customerType === 'REGULAR' ? 'to Unpaid' : 'Balance'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBalanceModal({ ...balanceModal, action: 'REMOVE' })}
+                  className={`h-9 rounded-[4px] text-[12px] font-medium border ${
+                    balanceModal.action === 'REMOVE'
+                      ? 'border-[#EF4444] bg-[#EF4444]/15 text-[#F87171]'
+                      : 'border-[#22242A] bg-[#0B0C0E] text-[#8E929E]'
+                  }`}
+                >
+                  Remove {balanceModal.customer.customerType === 'REGULAR' ? 'from Unpaid' : 'Balance'}
+                </button>
+              </div>
+              <div>
+                <label className="block text-[12px] text-[#A1A5B0] mb-1">Amount (PKR)</label>
+                <input
+                  type="number"
+                  required
+                  min="1"
+                  step="0.01"
+                  value={balanceModal.amountPkr}
+                  onChange={(e) => setBalanceModal({ ...balanceModal, amountPkr: e.target.value })}
+                  placeholder="Enter amount in PKR"
+                  className="w-full h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
+                />
+              </div>
+              <div>
+                <label className="block text-[12px] text-[#A1A5B0] mb-1">Reason (logged in ledger & audit)</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={200}
+                  value={balanceModal.reason}
+                  onChange={(e) => setBalanceModal({ ...balanceModal, reason: e.target.value })}
+                  placeholder="e.g. Manual payment correction or refund adjustment"
+                  className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
+                />
+              </div>
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBalanceModal(null)}
+                  className="h-8 px-3 text-[12px] text-[#A1A5B0] border border-[#22242A] rounded-[4px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyId === balanceModal.customer.id}
+                  className={`h-8 px-4 text-[12px] font-medium text-white rounded-[4px] ${
+                    balanceModal.action === 'ADD'
+                      ? 'bg-[#16A34A] hover:bg-[#15803D]'
+                      : 'bg-[#DC2626] hover:bg-[#B91C1C]'
+                  }`}
+                >
+                  {balanceModal.action === 'ADD' ? 'Add Balance' : 'Remove Balance'}
                 </button>
               </div>
             </form>

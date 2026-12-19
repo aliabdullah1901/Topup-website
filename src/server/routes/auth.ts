@@ -29,7 +29,15 @@ const loginRateLimiter = rateLimit({
   message: { error: 'RATE_LIMITED', message: 'Too many login attempts. Please try again later.' },
 });
 
-authRouter.post('/admin/login', loginRateLimiter, async (req, res) => {
+const adminLoginRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many admin login attempts. Please try again later.' },
+});
+
+authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
   const parsed = adminLoginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Username and password are required.' });

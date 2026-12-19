@@ -499,6 +499,83 @@ export const store = {
     return { settledAmount: settleAmount, remainingUnpaid: updated.unpaidLedgerBalance };
   },
 
+  async adjustCustomerBalanceAtomic(
+    customerId: string,
+    input: { action: 'ADD' | 'REMOVE'; amount: number; reason: string; adminId: string }
+  ) {
+    const c = await this.findCustomerById(customerId);
+    if (!c) throw new Error('NOT_FOUND');
+    await this.verifyAndReadWalletIntegrity(customerId);
+
+    const now = new Date().toISOString();
+    const txId = uuidv4();
+    const signedDelta = input.action === 'ADD' ? input.amount : -input.amount;
+    let updated: any;
+    let targetField: 'walletBalance' | 'unpaidLedgerBalance';
+
+    if (c.customerType === 'NON_REGULAR') {
+      targetField = 'walletBalance';
+      if (input.action === 'REMOVE') {
+        updated = await CustomerModel.findOneAndUpdate(
+          { _id: customerId, walletBalance: { $gte: input.amount } },
+          { $inc: { walletBalance: -input.amount } },
+          { new: true }
+        ).lean();
+        if (!updated) throw new Error('INSUFFICIENT_BALANCE');
+      } else {
+        updated = await CustomerModel.findOneAndUpdate(
+          { _id: customerId },
+          { $inc: { walletBalance: input.amount } },
+          { new: true }
+        ).lean();
+      }
+    } else {
+      targetField = 'unpaidLedgerBalance';
+      if (input.action === 'REMOVE') {
+        updated = await CustomerModel.findOneAndUpdate(
+          { _id: customerId, unpaidLedgerBalance: { $gte: input.amount } },
+          { $inc: { unpaidLedgerBalance: -input.amount } },
+          { new: true }
+        ).lean();
+        if (!updated) throw new Error('INSUFFICIENT_BALANCE');
+      } else {
+        updated = await CustomerModel.findOneAndUpdate(
+          { _id: customerId },
+          { $inc: { unpaidLedgerBalance: input.amount } },
+          { new: true }
+        ).lean();
+      }
+    }
+
+    const hmac = computeTransactionHmac(txId, customerId, 'ADMIN_ADJUST', input.amount, 'APPROVED');
+    await WalletTransactionModel.create({
+      _id: txId,
+      clientRequestId: `admin_adj_${txId}`,
+      customerId,
+      type: 'ADMIN_ADJUST',
+      amount: input.amount,
+      amountEnc: encrypt(String(signedDelta)),
+      paymentRefEnc: encrypt(`${input.action}: ${input.reason}`),
+      integrityHmac: hmac,
+      status: 'APPROVED',
+      reviewedBy: input.adminId,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await this.syncWalletIntegrityFromDb(customerId);
+    return {
+      customerId,
+      customerType: c.customerType,
+      field: targetField,
+      action: input.action,
+      amount: input.amount,
+      walletBalance: updated.walletBalance,
+      unpaidLedgerBalance: updated.unpaidLedgerBalance,
+      txId,
+    };
+  },
+
   // -------------------------------------------------------------------------
   // CATEGORIES
   // -------------------------------------------------------------------------
@@ -1319,19 +1396,29 @@ export const store = {
     if (tx.status !== 'PENDING_VERIFICATION') throw new Error('ALREADY_REVIEWED');
     await this.verifyAndReadWalletIntegrity(tx.customerId);
     const newHmac = computeTransactionHmac(tx._id, tx.customerId, tx.type, tx.amount, 'APPROVED');
+    const prevHmac = tx.integrityHmac ?? computeTransactionHmac(tx._id, tx.customerId, tx.type, tx.amount, 'PENDING_VERIFICATION');
     const upd = await WalletTransactionModel.findOneAndUpdate(
       { _id: tx._id, status: 'PENDING_VERIFICATION' },
       { $set: { status: 'APPROVED', integrityHmac: newHmac, reviewedBy: adminId, updatedAt: now } }
     );
     if (!upd) throw new Error('ALREADY_REVIEWED');
-    if (tx.type === 'PAYMENT_CLEAR') {
-      const cust = (await CustomerModel.findById(tx.customerId).lean()) as any;
-      const nextUnpaid = Math.max(0, (cust?.unpaidLedgerBalance ?? 0) - tx.amount);
-      await CustomerModel.updateOne({ _id: tx.customerId }, { $set: { unpaidLedgerBalance: nextUnpaid } });
-    } else {
-      await CustomerModel.updateOne({ _id: tx.customerId }, { $inc: { walletBalance: tx.amount } });
+    try {
+      if (tx.type === 'PAYMENT_CLEAR') {
+        await CustomerModel.updateOne(
+          { _id: tx.customerId },
+          [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', tx.amount] }] } } }]
+        );
+      } else {
+        await CustomerModel.updateOne({ _id: tx.customerId }, { $inc: { walletBalance: tx.amount } });
+      }
+      await this.syncWalletIntegrityFromDb(tx.customerId);
+    } catch (err) {
+      await WalletTransactionModel.updateOne(
+        { _id: tx._id },
+        { $set: { status: 'PENDING_VERIFICATION', integrityHmac: prevHmac, reviewedBy: null, updatedAt: new Date().toISOString() } }
+      );
+      throw err;
     }
-    await this.syncWalletIntegrityFromDb(tx.customerId);
     return { customerId: tx.customerId, amount: tx.amount, type: tx.type as 'DEPOSIT' | 'PAYMENT_CLEAR' };
   },
 
@@ -1452,6 +1539,10 @@ export const store = {
     let insufficientFallback = false;
     let shortfallCents = 0;
 
+    let debitedLedger = false;
+    let debitedWallet = false;
+    let debitTxId: string | null = null;
+
     if (input.customerType === 'REGULAR') {
       const upd = await CustomerModel.findOneAndUpdate(
         {
@@ -1469,6 +1560,8 @@ export const store = {
         paymentStatus = 'PENDING_VERIFICATION';
         orderStatus = 'MANUAL_PROCESSING';
         routingTarget = 'MANUAL_DASHBOARD';
+      } else {
+        debitedLedger = true;
       }
     } else if (input.paymentMethod === 'WALLET_BALANCE') {
       const upd = await CustomerModel.findOneAndUpdate(
@@ -1483,47 +1576,80 @@ export const store = {
         orderStatus = 'MANUAL_PROCESSING';
         routingTarget = 'MANUAL_DASHBOARD';
       } else {
-        const debitTxId = uuidv4();
+        debitedWallet = true;
+        debitTxId = uuidv4();
         const debitHmac = computeTransactionHmac(debitTxId, input.customerId, 'ORDER_DEBIT', input.packagePrice, 'APPROVED');
-        await WalletTransactionModel.create({
-          _id: debitTxId,
-          clientRequestId: `debit_${input.clientRequestId}`,
-          customerId: input.customerId,
-          type: 'ORDER_DEBIT',
-          amount: input.packagePrice,
-          amountEnc: encrypt(String(input.packagePrice)),
-          paymentRefEnc: encrypt(input.orderCode),
-          integrityHmac: debitHmac,
-          status: 'APPROVED',
-          createdAt: input.now,
-          updatedAt: input.now,
-        });
+        try {
+          await WalletTransactionModel.create({
+            _id: debitTxId,
+            clientRequestId: `debit_${input.clientRequestId}`,
+            customerId: input.customerId,
+            type: 'ORDER_DEBIT',
+            amount: input.packagePrice,
+            amountEnc: encrypt(String(input.packagePrice)),
+            paymentRefEnc: encrypt(input.orderCode),
+            integrityHmac: debitHmac,
+            status: 'APPROVED',
+            createdAt: input.now,
+            updatedAt: input.now,
+          });
+        } catch (txErr) {
+          // Roll back wallet debit if the idempotency debit record already exists or fails
+          await CustomerModel.updateOne(
+            { _id: input.customerId },
+            { $inc: { walletBalance: input.packagePrice } }
+          );
+          await this.syncWalletIntegrityFromDb(input.customerId);
+          throw txErr;
+        }
       }
     } else {
       paymentStatus = 'PENDING_VERIFICATION';
       orderStatus = 'PENDING_PAYMENT';
     }
 
-    await this.syncWalletIntegrityFromDb(input.customerId);
-    const doc = await OrderModel.create({
-      _id: input.orderId,
-      orderCode: input.orderCode,
-      clientRequestId: input.clientRequestId,
-      customerId: input.customerId,
-      packageId: input.packageId,
-      playerIdEnc: input.playerIdEnc,
-      playerNicknameEnc: input.playerNicknameEnc || null,
-      unitPriceSnapshot: input.packagePrice,
-      paymentMethod: input.paymentMethod,
-      paymentMethodName: input.paymentMethodName || null,
-      paymentRefEnc: input.paymentRefEnc,
-      screenshotUrl: input.screenshotUrl || null,
-      paymentStatus,
-      orderStatus,
-      routingTarget,
-      createdAt: input.now,
-      updatedAt: input.now,
-    });
+    let doc: any;
+    try {
+      await this.syncWalletIntegrityFromDb(input.customerId);
+      doc = await OrderModel.create({
+        _id: input.orderId,
+        orderCode: input.orderCode,
+        clientRequestId: input.clientRequestId,
+        customerId: input.customerId,
+        packageId: input.packageId,
+        playerIdEnc: input.playerIdEnc,
+        playerNicknameEnc: input.playerNicknameEnc || null,
+        unitPriceSnapshot: input.packagePrice,
+        paymentMethod: input.paymentMethod,
+        paymentMethodName: input.paymentMethodName || null,
+        paymentRefEnc: input.paymentRefEnc,
+        screenshotUrl: input.screenshotUrl || null,
+        paymentStatus,
+        orderStatus,
+        routingTarget,
+        createdAt: input.now,
+        updatedAt: input.now,
+      });
+    } catch (createErr) {
+      // Compensating rollback so concurrent duplicate clientRequestId or DB error never double-debits
+      if (debitedWallet) {
+        await CustomerModel.updateOne(
+          { _id: input.customerId },
+          { $inc: { walletBalance: input.packagePrice } }
+        );
+        if (debitTxId) {
+          await WalletTransactionModel.deleteOne({ _id: debitTxId });
+        }
+        await this.syncWalletIntegrityFromDb(input.customerId);
+      } else if (debitedLedger) {
+        await CustomerModel.updateOne(
+          { _id: input.customerId },
+          [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', input.packagePrice] }] } } }]
+        );
+        await this.syncWalletIntegrityFromDb(input.customerId);
+      }
+      throw createErr;
+    }
     const [hydrated] = await this._hydrateMongoOrders([doc.toObject()]);
     return { order: hydrated, insufficientFallback, shortfallCents };
   },
@@ -1608,6 +1734,27 @@ export const store = {
     return this._hydrateMongoOrders(docs);
   },
 
+  async claimOrderForDispatch(orderId: string): Promise<boolean> {
+    const claimed = await OrderModel.findOneAndUpdate(
+      {
+        _id: orderId,
+        paymentStatus: 'APPROVED',
+        orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] },
+        providerOrderId: null,
+        providerStatus: { $ne: 'DISPATCHING' },
+      },
+      { $set: { providerStatus: 'DISPATCHING', updatedAt: new Date().toISOString() } }
+    );
+    return Boolean(claimed);
+  },
+
+  async releaseOrderDispatchClaim(orderId: string): Promise<void> {
+    await OrderModel.updateOne(
+      { _id: orderId, providerOrderId: null, providerStatus: 'DISPATCHING' },
+      { $set: { providerStatus: null, updatedAt: new Date().toISOString() } }
+    );
+  },
+
   async updateOrderStatusAtomic(
     orderId: string,
     orderStatus: string,
@@ -1620,43 +1767,102 @@ export const store = {
     if (orderStatus === 'COMPLETED' && order.paymentStatus !== 'APPROVED') {
       throw new Error('PAYMENT_NOT_APPROVED');
     }
-    if (orderStatus === 'CANCELLED' && order.orderStatus !== 'CANCELLED' && order.paymentStatus === 'APPROVED') {
-      await this.verifyAndReadWalletIntegrity(order.customerId);
-      if (order.paymentMethod === 'WALLET_BALANCE') {
-        await CustomerModel.updateOne({ _id: order.customerId }, { $inc: { walletBalance: order.unitPriceSnapshot } });
-        const txId = uuidv4();
-        const hmac = computeTransactionHmac(txId, order.customerId, 'REFUND', order.unitPriceSnapshot, 'APPROVED');
-        await WalletTransactionModel.findOneAndUpdate(
-          { clientRequestId: `refund_${order._id}` },
-          {
-            $setOnInsert: {
+    if (order.orderStatus === 'CANCELLED' && orderStatus !== 'CANCELLED') {
+      throw new Error('ORDER_ALREADY_CANCELLED');
+    }
+
+    const notesEnc = notes !== undefined ? encrypt(notes) : order.adminNotesEnc;
+
+    if (orderStatus === 'CANCELLED') {
+      // Claim the CANCELLED transition atomically FIRST so concurrent cancel requests cannot double-refund
+      const claimed = (await OrderModel.findOneAndUpdate(
+        { _id: orderId, orderStatus: { $ne: 'CANCELLED' } },
+        { $set: { orderStatus: 'CANCELLED', adminNotesEnc: notesEnc, updatedAt: now } },
+        { new: true }
+      ).lean()) as any;
+
+      if (!claimed) {
+        // Already cancelled by another request — return current order without refunding again
+        const current = (await OrderModel.findById(orderId).lean()) as any;
+        const [hydrated] = await this._hydrateMongoOrders([current || order]);
+        return hydrated;
+      }
+
+      if (claimed.paymentStatus === 'APPROVED') {
+        const refundAmount = Math.max(0, claimed.unitPriceSnapshot - (claimed.refundedUsd || 0));
+        if (refundAmount > 0) {
+          await this.verifyAndReadWalletIntegrity(claimed.customerId);
+          const txId = uuidv4();
+          const refundKey = `refund_${claimed._id}`;
+          const hmac = computeTransactionHmac(txId, claimed.customerId, 'REFUND', refundAmount, 'APPROVED');
+
+          let refundClaimed = false;
+          try {
+            await WalletTransactionModel.create({
               _id: txId,
-              clientRequestId: `refund_${order._id}`,
-              customerId: order.customerId,
+              clientRequestId: refundKey,
+              customerId: claimed.customerId,
               type: 'REFUND',
-              amount: order.unitPriceSnapshot,
-              amountEnc: encrypt(String(order.unitPriceSnapshot)),
-              paymentRefEnc: encrypt(order.orderCode),
+              amount: refundAmount,
+              amountEnc: encrypt(String(refundAmount)),
+              paymentRefEnc: encrypt(
+                claimed.paymentMethod === 'DIRECT_PAYMENT_VERIFY'
+                  ? `${claimed.orderCode} (manual refund due)`
+                  : `${claimed.orderCode} (${claimed.paymentMethod})`
+              ),
               integrityHmac: hmac,
               status: 'APPROVED',
               reviewedBy: adminId,
               createdAt: now,
               updatedAt: now,
-            },
-          },
-          { upsert: true }
-        );
-      } else if (order.paymentMethod === 'CREDIT_LEDGER') {
-        const cust = (await CustomerModel.findById(order.customerId).lean()) as any;
-        if (cust) {
-          const nextUnpaid = Math.max(0, cust.unpaidLedgerBalance - order.unitPriceSnapshot);
-          await CustomerModel.updateOne({ _id: order.customerId }, { $set: { unpaidLedgerBalance: nextUnpaid } });
+            });
+            refundClaimed = true;
+          } catch (err) {
+            if (!isUniqueConstraintError(err)) throw err;
+          }
+
+          if (refundClaimed) {
+            if (claimed.paymentMethod === 'WALLET_BALANCE') {
+              await CustomerModel.updateOne(
+                { _id: claimed.customerId },
+                { $inc: { walletBalance: refundAmount } }
+              );
+            } else if (claimed.paymentMethod === 'CREDIT_LEDGER') {
+              await CustomerModel.updateOne(
+                { _id: claimed.customerId },
+                [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', refundAmount] }] } } }]
+              );
+            }
+            await OrderModel.updateOne(
+              { _id: claimed._id },
+              { $set: { refundedUsd: (claimed.refundedUsd || 0) + refundAmount, updatedAt: now } }
+            );
+            await this.syncWalletIntegrityFromDb(claimed.customerId);
+
+            await OrderMessageModel.create({
+              _id: uuidv4(),
+              orderId: claimed._id,
+              senderRole: 'SYSTEM',
+              senderId: 'SYSTEM',
+              message:
+                claimed.paymentMethod === 'WALLET_BALANCE'
+                  ? `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been refunded to your wallet.`
+                  : claimed.paymentMethod === 'CREDIT_LEDGER'
+                    ? `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been removed from your unpaid balance.`
+                    : `Order could not be processed. A refund record of Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been created — our team will send it back shortly.`,
+              requestedAmount: null,
+              qrImageUrl: null,
+              createdAt: now,
+            });
+          }
         }
       }
-      await this.syncWalletIntegrityFromDb(order.customerId);
+
+      const finalDoc = (await OrderModel.findById(orderId).lean()) as any;
+      const [hydrated] = await this._hydrateMongoOrders([finalDoc]);
+      return hydrated;
     }
 
-    const notesEnc = notes !== undefined ? encrypt(notes) : order.adminNotesEnc;
     const updatedDoc = (await OrderModel.findByIdAndUpdate(
       orderId,
       { $set: { orderStatus, adminNotesEnc: notesEnc, updatedAt: now } },
@@ -1738,39 +1944,41 @@ export const store = {
     const now = new Date().toISOString();
     await this.verifyAndReadWalletIntegrity(order.customer_id);
 
+    // Claim the unique partial refund transaction FIRST to prevent concurrent double-credits
+    const txId = uuidv4();
+    const hmac = computeTransactionHmac(txId, order.customer_id, 'REFUND', cappedRefund, 'APPROVED');
+    try {
+      await WalletTransactionModel.create({
+        _id: txId,
+        clientRequestId: `partial_refund_${order.id}`,
+        customerId: order.customer_id,
+        type: 'REFUND',
+        amount: cappedRefund,
+        amountEnc: encrypt(String(cappedRefund)),
+        paymentRefEnc: encrypt(`${order.order_code} partial (${order.payment_method})`),
+        integrityHmac: hmac,
+        status: 'APPROVED',
+        reviewedBy: actorId,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) return;
+      throw err;
+    }
+
     if (order.payment_method === 'WALLET_BALANCE') {
       await CustomerModel.updateOne({ _id: order.customer_id }, { $inc: { walletBalance: cappedRefund } });
-      const txId = uuidv4();
-      const hmac = computeTransactionHmac(txId, order.customer_id, 'REFUND', cappedRefund, 'APPROVED');
-      await WalletTransactionModel.findOneAndUpdate(
-        { clientRequestId: `partial_refund_${order.id}` },
-        {
-          $setOnInsert: {
-            _id: txId,
-            clientRequestId: `partial_refund_${order.id}`,
-            customerId: order.customer_id,
-            type: 'REFUND',
-            amount: cappedRefund,
-            amountEnc: encrypt(String(cappedRefund)),
-            paymentRefEnc: encrypt(`${order.order_code} partial`),
-            integrityHmac: hmac,
-            status: 'APPROVED',
-            reviewedBy: actorId,
-            createdAt: now,
-            updatedAt: now,
-          },
-        },
-        { upsert: true }
-      );
     } else if (order.payment_method === 'CREDIT_LEDGER') {
-      const cust = (await CustomerModel.findById(order.customer_id).lean()) as any;
-      if (cust) {
-        await CustomerModel.updateOne(
-          { _id: order.customer_id },
-          { $set: { unpaidLedgerBalance: Math.max(0, cust.unpaidLedgerBalance - cappedRefund) } }
-        );
-      }
+      await CustomerModel.updateOne(
+        { _id: order.customer_id },
+        [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', cappedRefund] }] } } }]
+      );
     }
+    await OrderModel.updateOne(
+      { _id: order.id },
+      { $set: { refundedUsd: cappedRefund, updatedAt: now } }
+    );
     await this.syncWalletIntegrityFromDb(order.customer_id);
   },
 
@@ -1792,14 +2000,24 @@ export const store = {
     rawStatus: string;
     deliveryEnc: string | null;
     now: string;
-  }): Promise<void> {
-    if (input.eventId) {
-      await WebhookEventModel.findByIdAndUpdate(
-        input.eventId,
-        { $setOnInsert: { provider: 'RAGNER', processedAt: input.now } },
-        { upsert: true }
-      );
+  }): Promise<{ duplicate: boolean }> {
+    if (!input.eventId) {
+      throw new Error('MISSING_EVENT_ID');
     }
+    // Atomic deduplication: insert eventId first; if duplicate key, abort immediately
+    try {
+      await WebhookEventModel.create({
+        _id: input.eventId,
+        provider: 'RAGNER',
+        processedAt: input.now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        return { duplicate: true };
+      }
+      throw err;
+    }
+
     if (input.providerOrderId) {
       const order = (await OrderModel.findOne({
         providerOrderId: input.providerOrderId,
@@ -1809,19 +2027,38 @@ export const store = {
         ],
       }).lean()) as any;
       if (order) {
+        // Do not let stale webhooks regress already-terminal orders
+        if (order.orderStatus === 'COMPLETED' || order.orderStatus === 'CANCELLED') {
+          return { duplicate: false };
+        }
         const nextStatus =
           input.rawStatus === 'COMPLETED'
             ? 'COMPLETED'
             : input.rawStatus === 'FAILED' || input.rawStatus === 'CANCELED'
               ? 'CANCELLED'
               : order.orderStatus;
-        const setObj: any = {
-          providerStatus: input.rawStatus || null,
-          orderStatus: nextStatus,
-          updatedAt: input.now,
-        };
-        if (input.deliveryEnc) setObj.deliveryCodesEnc = input.deliveryEnc;
-        await OrderModel.updateOne({ _id: order._id }, { $set: setObj });
+
+        if (nextStatus === 'CANCELLED') {
+          await OrderModel.updateOne(
+            { _id: order._id },
+            { $set: { providerStatus: input.rawStatus || null, updatedAt: input.now } }
+          );
+          await this.updateOrderStatusAtomic(
+            order._id,
+            'CANCELLED',
+            `Cancelled by supplier webhook (${input.rawStatus})`,
+            'RAGNER_WEBHOOK'
+          );
+        } else {
+          const setObj: any = {
+            providerStatus: input.rawStatus || null,
+            orderStatus: nextStatus,
+            updatedAt: input.now,
+          };
+          if (input.deliveryEnc) setObj.deliveryCodesEnc = input.deliveryEnc;
+          await OrderModel.updateOne({ _id: order._id }, { $set: setObj });
+        }
+
         await this.logAudit({
           actorType: 'SYSTEM',
           actorId: 'RAGNER_WEBHOOK',
@@ -1837,6 +2074,7 @@ export const store = {
         });
       }
     }
+    return { duplicate: false };
   },
 
   // -------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.ts';
 import { store } from '../db/store.ts';
@@ -24,6 +25,7 @@ import {
 import { resolvePackageRouting } from '../utils/routing.ts';
 import {
   addProviderMappingSchema,
+  adjustCustomerBalanceSchema,
   adminDecisionSchema,
   adminDispatchOrderSchema,
   adminUpdateOrderStatusSchema,
@@ -47,7 +49,15 @@ import {
 
 export const adminRouter = Router();
 
-adminRouter.use(requireAuth, requireAdmin);
+const adminRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many admin requests. Please slow down.' },
+});
+
+adminRouter.use(adminRateLimiter, requireAuth, requireAdmin);
 
 function maskSensitive(val: string): string {
   if (!val) return '';
@@ -727,6 +737,10 @@ adminRouter.patch('/orders/:orderId/status', async (req, res) => {
       res.status(409).json({ error: 'PAYMENT_NOT_APPROVED', message: 'Approve payment before completing order.' });
       return;
     }
+    if (err?.message === 'ORDER_ALREADY_CANCELLED') {
+      res.status(409).json({ error: 'ORDER_ALREADY_CANCELLED', message: 'Cancelled orders cannot be reopened.' });
+      return;
+    }
     if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
       res.status(409).json({ error: 'LEDGER_INTEGRITY_MISMATCH', message: 'Wallet integrity check failed.' });
       return;
@@ -1354,6 +1368,49 @@ adminRouter.post('/customers/:customerId/settle-ledger', async (req, res) => {
     }
     if (err?.message === 'NOTHING_TO_SETTLE') {
       res.status(400).json({ error: 'NOTHING_TO_SETTLE', message: 'Unpaid ledger balance is already zero.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/customers/:customerId/adjust-balance', async (req, res) => {
+  const parsed = adjustCustomerBalanceSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Valid action (ADD/REMOVE), positive amount, and reason (min 2 chars) are required.',
+    });
+    return;
+  }
+
+  try {
+    const result = await store.adjustCustomerBalanceAtomic(req.params.customerId, {
+      action: parsed.data.action,
+      amount: parsed.data.amount,
+      reason: parsed.data.reason,
+      adminId: req.adminUser!.id,
+    });
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: req.adminUser!.id,
+      action: parsed.data.action === 'ADD' ? 'ADMIN_BALANCE_ADDED' : 'ADMIN_BALANCE_REMOVED',
+      entityType: 'Customer',
+      entityId: req.params.customerId,
+      metadata: { ...result, reason: parsed.data.reason },
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    if (err?.message === 'NOT_FOUND') {
+      res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+      return;
+    }
+    if (err?.message === 'INSUFFICIENT_BALANCE') {
+      res.status(409).json({ error: 'INSUFFICIENT_BALANCE', message: 'Cannot remove more than the current balance.' });
+      return;
+    }
+    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+      res.status(409).json({ error: 'LEDGER_INTEGRITY_MISMATCH', message: 'Wallet integrity check failed.' });
       return;
     }
     throw err;

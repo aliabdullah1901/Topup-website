@@ -1124,6 +1124,18 @@ async function _dispatchOrderToProviderUnlocked(
     };
   }
 
+  // Atomically claim this order before calling any upstream supplier API so concurrent clicks cannot double-dispatch
+  const claimed = await store.claimOrderForDispatch(order.id);
+  if (!claimed) {
+    return {
+      ok: false,
+      message: 'This order is already being dispatched or is no longer eligible for dispatch.',
+    };
+  }
+
+  let recordedProviderOrder = false;
+  try {
+
   // Verify and save player nickname before processing if enabled and not skipped for >2 IDs bulk batch
   const isBulkOrder =
     typeof order.client_request_id === 'string' &&
@@ -1245,6 +1257,7 @@ async function _dispatchOrderToProviderUnlocked(
         failoverAttemptsJson: attempts.length > 0 ? JSON.stringify(attempts) : null,
         now,
       });
+      recordedProviderOrder = true;
 
       if (refunded > 0) {
         await store.applyPartialRefund(order, refunded, adminId);
@@ -1332,6 +1345,11 @@ async function _dispatchOrderToProviderUnlocked(
     priceLocked: sawPriceLock,
     message: `Moved to Manual Processing: ${reason}`,
   };
+  } finally {
+    if (!recordedProviderOrder) {
+      await store.releaseOrderDispatchClaim(order.id).catch(() => undefined);
+    }
+  }
 }
 
 export async function syncProviderOrderStatus(orderId: string, adminId: string): Promise<{
@@ -1362,13 +1380,24 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       const nextOrderStatus = pStatus === 'completed' ? 'COMPLETED' : pStatus === 'cancelled' ? 'CANCELLED' : 'QUEUED';
       const deliveryEnc =
         Array.isArray(r.data.codes) && r.data.codes.length > 0 ? encrypt(JSON.stringify(r.data.codes)) : null;
-      await store.recordOrderSyncUpdate({
-        orderId: order.id,
-        providerStatus: pStatus,
-        orderStatus: nextOrderStatus,
-        deliveryCodesEnc: deliveryEnc,
-        now,
-      });
+      if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
+        await store.recordOrderSyncUpdate({
+          orderId: order.id,
+          providerStatus: pStatus,
+          orderStatus: order.order_status,
+          deliveryCodesEnc: deliveryEnc,
+          now,
+        });
+        await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by TH Gamers sync (${pStatus})`, adminId);
+      } else {
+        await store.recordOrderSyncUpdate({
+          orderId: order.id,
+          providerStatus: pStatus,
+          orderStatus: nextOrderStatus,
+          deliveryCodesEnc: deliveryEnc,
+          now,
+        });
+      }
 
       await logAudit({
         actorType: 'ADMIN',
@@ -1413,17 +1442,28 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       const refunded = toCents(d.refunded_usd || 0);
       const deliveryEnc = codes.length > 0 ? encrypt(JSON.stringify(codes)) : null;
 
-      await store.recordOrderSyncUpdate({
-        orderId: order.id,
-        providerStatus: gStatus,
-        orderStatus: nextOrderStatus,
-        refundedUsd: refunded,
-        deliveryCodesEnc: deliveryEnc,
-        now,
-      });
+      if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
+        await store.recordOrderSyncUpdate({
+          orderId: order.id,
+          providerStatus: gStatus,
+          orderStatus: order.order_status,
+          deliveryCodesEnc: deliveryEnc,
+          now,
+        });
+        await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by GORIB sync (${gStatus})`, adminId);
+      } else {
+        await store.recordOrderSyncUpdate({
+          orderId: order.id,
+          providerStatus: gStatus,
+          orderStatus: nextOrderStatus,
+          refundedUsd: refunded,
+          deliveryCodesEnc: deliveryEnc,
+          now,
+        });
 
-      if (refunded > 0 && order.refunded_usd === 0) {
-        await store.applyPartialRefund(order, refunded, adminId);
+        if (refunded > 0 && order.refunded_usd === 0) {
+          await store.applyPartialRefund(order, refunded, adminId);
+        }
       }
 
       await logAudit({
@@ -1454,13 +1494,24 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       Array.isArray(r.data.data?.delivery) && r.data.data.delivery.length > 0
         ? encrypt(JSON.stringify(r.data.data.delivery))
         : null;
-    await store.recordOrderSyncUpdate({
-      orderId: order.id,
-      providerStatus: pStatus,
-      orderStatus: nextOrderStatus,
-      deliveryCodesEnc: deliveryEnc,
-      now,
-    });
+    if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
+      await store.recordOrderSyncUpdate({
+        orderId: order.id,
+        providerStatus: pStatus,
+        orderStatus: order.order_status,
+        deliveryCodesEnc: deliveryEnc,
+        now,
+      });
+      await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by Ragner sync (${pStatus})`, adminId);
+    } else {
+      await store.recordOrderSyncUpdate({
+        orderId: order.id,
+        providerStatus: pStatus,
+        orderStatus: nextOrderStatus,
+        deliveryCodesEnc: deliveryEnc,
+        now,
+      });
+    }
 
     await logAudit({
       actorType: 'ADMIN',
