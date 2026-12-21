@@ -5,7 +5,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { store } from '../db/store.ts';
 import { requireActiveCustomer, requireAuth } from '../middleware/auth.ts';
 import { uploadImageToImageKit } from '../services/imagekit.ts';
-import { validatePlayerDirect, validatePlayerForPackage } from '../services/providers.ts';
+import { dispatchOrderToProvider, validatePlayerForPackage } from '../services/providers.ts';
 import { logAudit } from '../utils/audit.ts';
 import { encrypt, hashSecret, safeDecrypt, verifySecret } from '../utils/crypto.ts';
 import { resolvePackageRouting } from '../utils/routing.ts';
@@ -369,12 +369,28 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     clientRequestId,
   } = parsed.data;
 
-  // Deduplicate & normalize submitted Player IDs
-  const rawList = Array.isArray(playerIds) && playerIds.length > 0 ? playerIds : playerId ? [playerId] : [];
-  const normalizedIds = Array.from(new Set(rawList.map((id) => id.trim()).filter((id) => id.length >= 3)));
-  if (normalizedIds.length === 0) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please enter at least one valid Player ID.' });
+  const pkg = await store.findPackageById(packageId);
+  if (!pkg || !pkg.catActive) {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is inactive.' });
     return;
+  }
+  if (!pkg.isAvailable) {
+    res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
+    return;
+  }
+
+  const isRedeemProduct = pkg.requiresPlayerId === false;
+  let normalizedIds: string[];
+  if (isRedeemProduct) {
+    normalizedIds = ['REDEEM_CODE'];
+  } else {
+    // Deduplicate & normalize submitted Player IDs
+    const rawList = Array.isArray(playerIds) && playerIds.length > 0 ? playerIds : playerId ? [playerId] : [];
+    normalizedIds = Array.from(new Set(rawList.map((id) => id.trim()).filter((id) => id.length >= 3)));
+    if (normalizedIds.length === 0) {
+      res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Please enter at least one valid Player ID.' });
+      return;
+    }
   }
 
   const expandedIds: string[] = [];
@@ -391,9 +407,17 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     return;
   }
 
-  const isBulkIds = normalizedIds.length > 1;
+  const isBulkIds = !isRedeemProduct && normalizedIds.length > 1;
+  if (isBulkIds && !pkg.allowBulkIds) {
+    res.status(400).json({
+      error: 'BULK_NOT_ENABLED',
+      message: 'This product only accepts one Player ID per order.',
+    });
+    return;
+  }
+
   const isMultiOrder = expandedIds.length > 1;
-  const skipNameCheck = normalizedIds.length > 2;
+  const skipNameCheck = isRedeemProduct || normalizedIds.length > 2;
   const keyForIndex = (idx: number) => {
     if (!isMultiOrder) return clientRequestId;
     return skipNameCheck ? `${clientRequestId}:${idx}` : `${clientRequestId}:v${idx}`;
@@ -452,28 +476,10 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     }
   }
 
-  const pkg = await store.findPackageById(packageId);
-  if (!pkg || !pkg.catActive) {
-    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is inactive.' });
-    return;
-  }
-  if (!pkg.isAvailable) {
-    res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
-    return;
-  }
-  if (isBulkIds && !pkg.allowBulkIds) {
-    res.status(400).json({
-      error: 'BULK_NOT_ENABLED',
-      message: 'This product only accepts one Player ID per order.',
-    });
-    return;
-  }
-
   const routingTarget = resolvePackageRouting(pkg.name, pkg.routingMode);
   const now = new Date().toISOString();
   const paymentRefEnc = paymentRef ? encrypt(paymentRef) : null;
   const createdOrders: any[] = [];
-  const nicknameCache = new Map<string, string | null>();
   let anyInsufficientFallback = false;
   let totalShortfallCents = 0;
 
@@ -489,18 +495,8 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
         continue;
       }
 
-      // Verify player name only when 2 or fewer unique Player IDs are in the order (skip for > 2 IDs)
-      let playerNicknameEnc: string | null = null;
-      if (!skipNameCheck && pkg.enableNameVerification !== false) {
-        if (!nicknameCache.has(currentPlayerId)) {
-          const verified = await validatePlayerDirect(currentPlayerId, pkg.id).catch(() => null);
-          nicknameCache.set(currentPlayerId, verified?.nickname || null);
-        }
-        const nick = nicknameCache.get(currentPlayerId);
-        if (nick) {
-          playerNicknameEnc = encrypt(nick);
-        }
-      }
+      // Do not call Ragner name verification API after the order is submitted
+      const playerNicknameEnc: string | null = null;
 
       const orderId = uuidv4();
       const orderCode = `ORD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -566,7 +562,22 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
           },
         });
 
-        createdOrders.push(formatCustomerOrder(result.order));
+        let finalOrderRow = result.order;
+        if (
+          !result.insufficientFallback &&
+          result.order.payment_status === 'APPROVED' &&
+          result.order.order_status === 'QUEUED' &&
+          result.order.routing_target !== 'MANUAL_DASHBOARD'
+        ) {
+          try {
+            await dispatchOrderToProvider(orderId, 'SYSTEM_AUTO', false);
+            finalOrderRow = (await store.findOrderById(orderId)) || result.order;
+          } catch (dispatchErr: any) {
+            console.warn('[auto-dispatch] order creation dispatch error:', dispatchErr?.message || dispatchErr);
+          }
+        }
+
+        createdOrders.push(formatCustomerOrder(finalOrderRow));
       } catch (innerErr: any) {
         const isDup =
           innerErr?.code === 11000 || String(innerErr?.message || '').includes('duplicate key');
@@ -621,14 +632,38 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
     clientRequestId,
   } = parsed.data;
 
-  // Expand cart items (supports multiple packs on same ID and same pack qty > 1)
+  // Load and validate all unique packages referenced by the cart BEFORE checking Player IDs
+  const pkgCache = new Map<string, any>();
+  for (const item of items) {
+    if (pkgCache.has(item.packageId)) continue;
+    const pkg = await store.findPackageById(item.packageId);
+    if (!pkg || !pkg.catActive) {
+      res.status(404).json({
+        error: 'PACKAGE_NOT_FOUND',
+        message: 'One of the packages in your cart does not exist or is inactive.',
+      });
+      return;
+    }
+    if (!pkg.isAvailable) {
+      res.status(409).json({
+        error: 'OUT_OF_STOCK',
+        message: `${pkg.name} is currently out of stock. Remove it from your cart to continue.`,
+      });
+      return;
+    }
+    pkgCache.set(item.packageId, pkg);
+  }
+
+  // Expand cart items (supports multiple packs on same ID, redeem-code products without UID, and qty > 1)
   const expanded: Array<{ packageId: string; playerId: string }> = [];
   for (const item of items) {
-    const cleanId = item.playerId.trim();
-    if (cleanId.length < 3) {
+    const pkg = pkgCache.get(item.packageId)!;
+    const isRedeem = pkg.requiresPlayerId === false;
+    const cleanId = isRedeem ? 'REDEEM_CODE' : (item.playerId || '').trim();
+    if (!isRedeem && cleanId.length < 3) {
       res.status(400).json({
         error: 'VALIDATION_ERROR',
-        message: 'Every cart item must have a Player ID of at least 3 characters.',
+        message: `Please enter a valid Player ID (minimum 3 characters) for ${pkg.name}.`,
       });
       return;
     }
@@ -649,7 +684,7 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
     return;
   }
 
-  const uniquePlayerIds = new Set(expanded.map((e) => e.playerId));
+  const uniquePlayerIds = new Set(expanded.map((e) => e.playerId).filter((id) => id !== 'REDEEM_CODE'));
   // Skip name check when more than 2 unique Player IDs are in the cart
   const skipNameCheck = uniquePlayerIds.size > 2;
   const keyForIndex = (idx: number) =>
@@ -704,32 +739,9 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
     }
   }
 
-  // Load and validate all unique packages referenced by the cart
-  const pkgCache = new Map<string, any>();
-  for (const entry of expanded) {
-    if (pkgCache.has(entry.packageId)) continue;
-    const pkg = await store.findPackageById(entry.packageId);
-    if (!pkg || !pkg.catActive) {
-      res.status(404).json({
-        error: 'PACKAGE_NOT_FOUND',
-        message: 'One of the packages in your cart does not exist or is inactive.',
-      });
-      return;
-    }
-    if (!pkg.isAvailable) {
-      res.status(409).json({
-        error: 'OUT_OF_STOCK',
-        message: `${pkg.name} is currently out of stock. Remove it from your cart to continue.`,
-      });
-      return;
-    }
-    pkgCache.set(entry.packageId, pkg);
-  }
-
   const now = new Date().toISOString();
   const paymentRefEnc = paymentRef ? encrypt(paymentRef) : null;
   const createdOrders: any[] = [];
-  const nicknameCache = new Map<string, string | null>();
   let anyInsufficientFallback = false;
   let totalShortfallCents = 0;
 
@@ -746,19 +758,8 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
         continue;
       }
 
-      // Verify player name only when unique Player IDs in cart <= 2; cache per ID
-      let playerNicknameEnc: string | null = null;
-      if (!skipNameCheck && pkg.enableNameVerification !== false) {
-        const cacheKey = `${entry.playerId}`;
-        if (!nicknameCache.has(cacheKey)) {
-          const verified = await validatePlayerDirect(entry.playerId, pkg.id).catch(() => null);
-          nicknameCache.set(cacheKey, verified?.nickname || null);
-        }
-        const nick = nicknameCache.get(cacheKey);
-        if (nick) {
-          playerNicknameEnc = encrypt(nick);
-        }
-      }
+      // Do not call Ragner name verification API after the order is submitted
+      const playerNicknameEnc: string | null = null;
 
       const orderId = uuidv4();
       const orderCode = `ORD-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -825,7 +826,22 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
           },
         });
 
-        createdOrders.push(formatCustomerOrder(result.order));
+        let finalOrderRow = result.order;
+        if (
+          !result.insufficientFallback &&
+          result.order.payment_status === 'APPROVED' &&
+          result.order.order_status === 'QUEUED' &&
+          result.order.routing_target !== 'MANUAL_DASHBOARD'
+        ) {
+          try {
+            await dispatchOrderToProvider(orderId, 'SYSTEM_AUTO', false);
+            finalOrderRow = (await store.findOrderById(orderId)) || result.order;
+          } catch (dispatchErr: any) {
+            console.warn('[auto-dispatch] cart order dispatch error:', dispatchErr?.message || dispatchErr);
+          }
+        }
+
+        createdOrders.push(formatCustomerOrder(finalOrderRow));
       } catch (innerErr: any) {
         const isDup =
           innerErr?.code === 11000 || String(innerErr?.message || '').includes('duplicate key');

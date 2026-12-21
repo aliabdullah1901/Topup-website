@@ -1,45 +1,61 @@
 import { useState, type FormEvent } from 'react';
-import { apiFetch, ApiError, apiUrl } from '../lib/api';
+import { ShieldCheck } from 'lucide-react';
+import { apiFetch, ApiError, apiUrl, clearAuthToken, setAuthToken } from '../lib/api';
+import { getDeviceLabel, getOrCreateDeviceId } from '../lib/device';
+import { ensureBackendAwake } from '../lib/wakeBackend';
 import type { AuthSession } from '../types/portal';
 
 interface LoginGateProps {
   initialInviteToken: string | null;
+  pendingDeviceSession?: { role: 'CUSTOMER'; user: AuthSession['user'] } | null;
   onAuthenticated: (session: AuthSession) => void;
+  onSignOutPending?: () => void;
 }
 
-export function LoginGate({ initialInviteToken, onAuthenticated }: LoginGateProps) {
+export function LoginGate({
+  initialInviteToken,
+  pendingDeviceSession,
+  onAuthenticated,
+  onSignOutPending,
+}: LoginGateProps) {
   const [contact, setContact] = useState('');
   const [accessCode, setAccessCode] = useState('');
-  const [inviteToken, setInviteToken] = useState(initialInviteToken || '');
-  const [inviteRequired, setInviteRequired] = useState(false);
-  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [inviteCode, setInviteCode] = useState(initialInviteToken || '');
+  const [deviceStep, setDeviceStep] = useState<boolean>(Boolean(pendingDeviceSession));
+  const [infoMessage, setInfoMessage] = useState<string | null>(
+    pendingDeviceSession ? 'Enter your one-time invitation code to activate this device.' : null
+  );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  async function handleSubmit(e: FormEvent) {
+  const inDeviceActivation = Boolean(pendingDeviceSession) || deviceStep;
+
+  async function handleLogin(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setInfoMessage(null);
     setSubmitting(true);
 
     try {
-      const payload: { contact: string; accessCode: string; inviteToken?: string } = {
-        contact: contact.trim(),
-        accessCode,
-      };
-      const cleanInvite = inviteToken.trim();
-      if (cleanInvite) {
-        payload.inviteToken = cleanInvite;
+      const awake = await ensureBackendAwake();
+      if (!awake) {
+        setError('Server is still waking up. Please tap Retry in the banner above.');
+        return;
       }
 
+      const deviceId = getOrCreateDeviceId();
       const res = await fetch(apiUrl('/api/v1/auth/customer/login'), {
         method: 'POST',
         credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           'X-Requested-With': 'XMLHttpRequest',
+          'X-Device-Id': deviceId,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          contact: contact.trim(),
+          accessCode,
+        }),
       });
 
       const text = await res.text();
@@ -51,9 +67,6 @@ export function LoginGate({ initialInviteToken, onAuthenticated }: LoginGateProp
       }
 
       if (!res.ok) {
-        if (data?.requiresInvite) {
-          setInviteRequired(true);
-        }
         throw new ApiError(
           res.status,
           data?.error || `HTTP_${res.status}`,
@@ -61,16 +74,20 @@ export function LoginGate({ initialInviteToken, onAuthenticated }: LoginGateProp
         );
       }
 
-      if (data?.requiresInvite) {
-        setInviteRequired(true);
+      if (data?.token) {
+        setAuthToken(data.token);
+      }
+
+      if (data?.requiresDeviceRegistration) {
+        setDeviceStep(true);
         setInfoMessage(
-          data.message || 'First-time sign in: enter the invitation code given by the store owner.'
+          data.message || 'First-time login on this device: enter an invitation code to activate it.'
         );
         return;
       }
 
       if (data?.role === 'CUSTOMER' && data?.user) {
-        onAuthenticated({ role: 'CUSTOMER', user: data.user });
+        onAuthenticated({ role: 'CUSTOMER', user: data.user, requiresDeviceRegistration: false });
         return;
       }
 
@@ -82,90 +99,171 @@ export function LoginGate({ initialInviteToken, onAuthenticated }: LoginGateProp
     }
   }
 
+  async function handleActivateDevice(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setInfoMessage(null);
+    setSubmitting(true);
+
+    try {
+      const awake = await ensureBackendAwake();
+      if (!awake) {
+        setError('Server is still waking up. Please tap Retry in the banner above.');
+        return;
+      }
+
+      const deviceId = getOrCreateDeviceId();
+      const deviceLabel = getDeviceLabel();
+      const res = await apiFetch<{
+        ok: boolean;
+        role: 'CUSTOMER';
+        token?: string;
+        user: any;
+      }>('/api/v1/auth/device/register', {
+        method: 'POST',
+        skipAuthReset: true,
+        body: JSON.stringify({
+          inviteCode: inviteCode.trim(),
+          deviceId,
+          deviceLabel,
+        }),
+      });
+
+      if (res?.token) {
+        setAuthToken(res.token);
+      }
+
+      if (res?.role === 'CUSTOMER' && res?.user) {
+        onAuthenticated({ role: 'CUSTOMER', user: res.user, requiresDeviceRegistration: false });
+        return;
+      }
+
+      throw new ApiError(500, 'INVALID_RESPONSE', 'Device activation failed.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not activate device. Check your code.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <div className="min-h-screen bg-[#0B0C0E] text-[#FAFAFA] flex flex-col justify-center px-4 py-12">
       <div className="w-full max-w-[390px] mx-auto">
         <div className="mb-7">
-          <div className="text-[19px] font-semibold tracking-tight text-[#FAFAFA]">TopUpStore</div>
+          <div className="text-[19px] font-semibold tracking-tight text-[#FAFAFA]">Candy E Store</div>
           <p className="text-[13px] text-[#71717A] mt-1">
             Private digital top-up store. Sign in with your account details.
           </p>
         </div>
 
         <div className="bg-[#131417] border border-[#22242A] rounded-[6px] p-6">
-          <h1 className="text-[14px] font-semibold text-[#F4F4F5] mb-4">Customer Sign In</h1>
+          {!inDeviceActivation ? (
+            <>
+              <h1 className="text-[14px] font-semibold text-[#F4F4F5] mb-4">Customer Sign In</h1>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="block text-[12px] font-medium text-[#A1A1AA] mb-1.5">
-                Phone or Email
-              </label>
-              <input
-                type="text"
-                required
-                value={contact}
-                onChange={(e) => setContact(e.target.value)}
-                placeholder="Enter your phone or email"
-                autoComplete="username"
-                className="w-full h-10 px-3 text-[14px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-              />
-            </div>
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label className="block text-[12px] font-medium text-[#A1A1AA] mb-1.5">
+                    Phone or Email
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={contact}
+                    onChange={(e) => setContact(e.target.value)}
+                    placeholder="Enter your phone or email"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    className="w-full h-10 px-3 text-[14px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
 
-            <div>
-              <label className="block text-[12px] font-medium text-[#A1A1AA] mb-1.5">
-                Password
-              </label>
-              <input
-                type="password"
-                required
-                value={accessCode}
-                onChange={(e) => setAccessCode(e.target.value)}
-                placeholder="Enter your password"
-                autoComplete="current-password"
-                className="w-full h-10 px-3 text-[14px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-              />
-            </div>
+                <div>
+                  <label className="block text-[12px] font-medium text-[#A1A1AA] mb-1.5">
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={accessCode}
+                    onChange={(e) => setAccessCode(e.target.value)}
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    className="w-full h-10 px-3 text-[14px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
 
-            {inviteRequired && (
-              <div className="pt-1 border-t border-[#22242A]">
-                <label className="block text-[12px] font-medium text-[#FBBF24] mb-1.5 mt-3">
-                  One-Time Invitation Code
-                </label>
-                <input
-                  type="text"
-                  required
-                  autoFocus
-                  value={inviteToken}
-                  onChange={(e) => setInviteToken(e.target.value)}
-                  placeholder="Enter your invitation code"
-                  className="w-full h-10 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#F59E0B]/50 rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#F59E0B]"
-                />
-                <p className="text-[11px] text-[#8E929E] mt-1.5">
-                  Required only on your first sign-in. Future logins will only need your phone/email and password.
-                </p>
+                {error && <p className="text-[12px] text-[#F87171]">{error}</p>}
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full h-10 text-[14px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[4px] transition-colors"
+                >
+                  {submitting ? 'Signing in...' : 'Sign In'}
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 mb-3">
+                <ShieldCheck className="w-4 h-4 text-[#FBBF24]" />
+                <h1 className="text-[14px] font-semibold text-[#F4F4F5]">Activate This Device</h1>
               </div>
-            )}
 
-            {infoMessage && (
-              <p className="text-[12px] text-[#FBBF24]">{infoMessage}</p>
-            )}
+              <p className="text-[12px] text-[#8E929E] mb-4">
+                New device detected (<span className="text-[#D4D6DC]">{getDeviceLabel()}</span>). Enter a valid invitation code once to authorize this browser.
+              </p>
 
-            {error && (
-              <p className="text-[12px] text-[#F87171]">{error}</p>
-            )}
+              <form onSubmit={handleActivateDevice} className="space-y-4">
+                <div>
+                  <label className="block text-[12px] font-medium text-[#FBBF24] mb-1.5">
+                    Device Invitation Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="one-time-code"
+                    value={inviteCode}
+                    onChange={(e) => setInviteCode(e.target.value)}
+                    placeholder="Enter invitation code"
+                    className="w-full h-10 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#F59E0B]/50 rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#F59E0B]"
+                  />
+                </div>
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="w-full h-10 text-[14px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[4px] transition-colors"
-            >
-              {submitting
-                ? 'Checking...'
-                : inviteRequired
-                  ? 'Verify & Sign In'
-                  : 'Sign In'}
-            </button>
-          </form>
+                {infoMessage && <p className="text-[12px] text-[#FBBF24]">{infoMessage}</p>}
+                {error && <p className="text-[12px] text-[#F87171]">{error}</p>}
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full h-10 text-[14px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[4px] transition-colors"
+                >
+                  {submitting ? 'Activating...' : 'Activate Device'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearAuthToken();
+                    setDeviceStep(false);
+                    setError(null);
+                    setInfoMessage(null);
+                    if (onSignOutPending) onSignOutPending();
+                  }}
+                  className="w-full h-9 text-[12px] text-[#A1A1AA] hover:text-[#FAFAFA] bg-transparent border border-[#22242A] rounded-[4px] transition-colors"
+                >
+                  Use another account
+                </button>
+              </form>
+            </>
+          )}
         </div>
       </div>
     </div>

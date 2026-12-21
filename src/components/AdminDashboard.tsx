@@ -8,6 +8,7 @@ import {
   Layers,
   LogOut,
   SlidersHorizontal,
+  Smartphone,
   Users,
   Wallet,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import { AdminAuditLogs } from './admin/AdminAuditLogs';
 import { AdminCatalogSync } from './admin/AdminCatalogSync';
 import { AdminCategories } from './admin/AdminCategories';
 import { AdminCustomers } from './admin/AdminCustomers';
+import { AdminDevices } from './admin/AdminDevices';
 import { AdminOrdersQueue } from './admin/AdminOrdersQueue';
 import { AdminPackages } from './admin/AdminPackages';
 import { AdminPaymentMethods } from './admin/AdminPaymentMethods';
@@ -40,6 +42,7 @@ type AdminSection =
   | 'packages'
   | 'categories'
   | 'customers'
+  | 'devices'
   | 'payments'
   | 'providers'
   | 'audit';
@@ -51,6 +54,7 @@ const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: typeof CheckSqu
   { key: 'packages', label: 'Products & Prices', icon: SlidersHorizontal },
   { key: 'categories', label: 'Categories', icon: FolderTree },
   { key: 'customers', label: 'Customers', icon: Users },
+  { key: 'devices', label: 'Devices', icon: Smartphone },
   { key: 'payments', label: 'Payment Details', icon: CreditCard },
   { key: 'providers', label: 'Balances', icon: Wallet },
   { key: 'audit', label: 'Audit Logs', icon: FileText },
@@ -115,7 +119,7 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
     <div className="min-h-screen bg-[#0B0C0E] text-[#F4F4F5] flex flex-col lg:flex-row">
       <aside className="hidden lg:flex lg:w-[236px] lg:shrink-0 flex-col bg-[#131417] border-r border-[#22242A]">
         <div className="h-14 px-5 border-b border-[#22242A] flex items-center justify-between">
-          <span className="text-[15px] font-semibold tracking-tight text-[#F4F4F5]">TopupDesk</span>
+          <span className="text-[15px] font-semibold tracking-tight text-[#F4F4F5]">Candy E Store</span>
           <span className="text-[11px] font-mono text-[#8E929E]">{user.username}</span>
         </div>
 
@@ -278,6 +282,8 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
           {section === 'categories' && <AdminCategories onNotify={notify} />}
 
           {section === 'customers' && <AdminCustomers onNotify={notify} />}
+
+          {section === 'devices' && <AdminDevices onNotify={notify} />}
 
           {section === 'payments' && <AdminPaymentMethods onNotify={notify} />}
 

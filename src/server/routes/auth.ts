@@ -2,10 +2,14 @@ import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { store } from '../db/store.ts';
 import {
+  clearDeviceCache,
   clearSessionCookie,
+  extractDeviceId,
+  markJtiRevokedInCache,
   requireAuth,
   setSessionCookie,
   signSessionToken,
+  verifyActiveDevice,
 } from '../middleware/auth.ts';
 import { logAudit } from '../utils/audit.ts';
 import {
@@ -17,6 +21,7 @@ import {
 import {
   adminLoginSchema,
   customerLoginSchema,
+  registerDeviceSchema,
 } from '../validation/schemas.ts';
 
 export const authRouter = Router();
@@ -29,12 +34,38 @@ const loginRateLimiter = rateLimit({
   message: { error: 'RATE_LIMITED', message: 'Too many login attempts. Please try again later.' },
 });
 
+const deviceRegisterLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many device activation attempts. Please try again later.' },
+});
+
 const adminLoginRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'RATE_LIMITED', message: 'Too many admin login attempts. Please try again later.' },
+});
+
+function formatCustomerUser(row: any) {
+  return {
+    id: row.id,
+    displayName: safeDecrypt(row.displayNameEnc),
+    contact: safeDecrypt(row.contactEnc),
+    customerType: row.customerType,
+    status: row.status,
+    walletBalance: row.walletBalance,
+    creditLimit: row.creditLimit,
+    unpaidLedgerBalance: row.unpaidLedgerBalance,
+  };
+}
+
+authRouter.get('/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, status: 'up', timestamp: new Date().toISOString() });
 });
 
 authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
@@ -65,6 +96,7 @@ authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
   setSessionCookie(req, res, token);
   res.json({
     role: 'ADMIN',
+    token,
     user: {
       id: admin.id,
       username: safeDecrypt(admin.usernameEnc),
@@ -72,6 +104,7 @@ authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
   });
 });
 
+// Invitation code gate moved from login -> first-time device registration
 authRouter.post('/customer/login', loginRateLimiter, async (req, res) => {
   const parsed = customerLoginSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -79,7 +112,7 @@ authRouter.post('/customer/login', loginRateLimiter, async (req, res) => {
     return;
   }
 
-  const { contact, accessCode, inviteToken } = parsed.data;
+  const { contact, accessCode } = parsed.data;
   const cIndex = blindIndex(contact);
   const row = await store.findCustomerByBlindIndex(cIndex);
 
@@ -93,80 +126,113 @@ authRouter.post('/customer/login', loginRateLimiter, async (req, res) => {
     return;
   }
 
-  if (!row.inviteVerified) {
-    const cleanInvite = (inviteToken || '').trim();
-    if (!cleanInvite) {
-      res.status(200).json({
-        requiresInvite: true,
-        message: 'First-time sign in: please enter the invitation code given by the store owner.',
-      });
-      return;
-    }
+  const deviceId = extractDeviceId(req);
+  const existingDevice = deviceId ? await store.findDeviceForUser(row.id, deviceId) : null;
 
-    const tHash = hashToken(cleanInvite);
-    const nowIso = new Date().toISOString();
-    if (!row.inviteTokenHash || row.inviteTokenHash !== tHash) {
-      res.status(401).json({
-        error: 'INVALID_INVITE',
-        requiresInvite: true,
-        message: 'Invalid invitation code. Please double-check and try again.',
-      });
-      return;
-    }
-    if (!row.inviteExpiresAt || row.inviteExpiresAt < nowIso) {
-      res.status(401).json({
-        error: 'INVITE_EXPIRED',
-        requiresInvite: true,
-        message: 'This invitation code has expired. Ask the store owner for a new code.',
-      });
-      return;
-    }
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: row.id,
+    action: 'CUSTOMER_LOGIN',
+    entityType: 'Customer',
+    entityId: row.id,
+    metadata: {
+      deviceRegistered: Boolean(existingDevice && existingDevice.status === 'ACTIVE'),
+    },
+  });
 
-    const consumed = await store.consumeCustomerInvite(row.id, tHash);
-    if (!consumed) {
-      res.status(401).json({
-        error: 'INVALID_INVITE',
-        requiresInvite: true,
-        message: 'Invitation code could not be verified.',
-      });
-      return;
-    }
-
-    await logAudit({
-      actorType: 'CUSTOMER',
-      actorId: row.id,
-      action: 'CUSTOMER_FIRST_SIGNIN_INVITE_VERIFIED',
-      entityType: 'Customer',
-      entityId: row.id,
+  if (existingDevice && existingDevice.status === 'ACTIVE') {
+    await store.touchDeviceLastSeen(row.id, existingDevice.deviceId);
+    const token = signSessionToken(row.id, 'CUSTOMER', {
+      did: existingDevice.deviceId,
+      dtv: existingDevice.tokenVersion,
     });
-  } else {
-    await logAudit({
-      actorType: 'CUSTOMER',
-      actorId: row.id,
-      action: 'CUSTOMER_LOGIN',
-      entityType: 'Customer',
-      entityId: row.id,
+    setSessionCookie(req, res, token);
+    res.json({
+      role: 'CUSTOMER',
+      token,
+      requiresDeviceRegistration: false,
+      user: formatCustomerUser(row),
     });
+    return;
   }
 
-  const token = signSessionToken(row.id, 'CUSTOMER');
-  setSessionCookie(req, res, token);
+  // User authenticated normally; now issue a short-lived pending-device session requiring one-time device invite code
+  const pendingToken = signSessionToken(row.id, 'CUSTOMER', { pendingDevice: true });
+  setSessionCookie(req, res, pendingToken, 30 * 60 * 1000);
   res.json({
     role: 'CUSTOMER',
-    user: {
-      id: row.id,
-      displayName: safeDecrypt(row.displayNameEnc),
-      contact: safeDecrypt(row.contactEnc),
-      customerType: row.customerType,
-      status: row.status,
-      walletBalance: row.walletBalance,
-      creditLimit: row.creditLimit,
-      unpaidLedgerBalance: row.unpaidLedgerBalance,
-    },
+    token: pendingToken,
+    requiresDeviceRegistration: true,
+    message: 'Enter your one-time invitation code to activate this device.',
+    user: formatCustomerUser(row),
   });
 });
 
-authRouter.post('/logout', (req, res) => {
+// First-time device registration gated by invitation code
+authRouter.post('/device/register', deviceRegisterLimiter, requireAuth, async (req, res) => {
+  const session = req.authSession!;
+  if (session.role !== 'CUSTOMER') {
+    res.status(403).json({ error: 'FORBIDDEN', message: 'Only customer accounts can register a device.' });
+    return;
+  }
+
+  const parsed = registerDeviceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Valid invitation code and device identifier are required.',
+    });
+    return;
+  }
+
+  const customer = await store.findCustomerById(session.sub);
+  if (!customer || customer.status !== 'ACTIVE') {
+    clearSessionCookie(req, res);
+    res.status(403).json({ error: 'ACCOUNT_BLOCKED', message: 'Account is unavailable or suspended.' });
+    return;
+  }
+
+  const { inviteCode, deviceId, deviceLabel } = parsed.data;
+  const codeHash = hashToken(inviteCode.trim());
+  const result = await store.registerDeviceWithInvite({
+    userId: customer.id,
+    deviceId,
+    deviceLabel: deviceLabel || 'Browser Device',
+    codeHash,
+  });
+
+  if (!result.ok) {
+    res.status(403).json({
+      error: result.code,
+      message: result.message,
+    });
+    return;
+  }
+
+  clearDeviceCache(customer.id, result.device.deviceId);
+
+  const token = signSessionToken(customer.id, 'CUSTOMER', {
+    did: result.device.deviceId,
+    dtv: result.device.tokenVersion,
+  });
+  setSessionCookie(req, res, token);
+
+  res.json({
+    ok: true,
+    alreadyRegistered: result.alreadyRegistered,
+    role: 'CUSTOMER',
+    token,
+    requiresDeviceRegistration: false,
+    user: formatCustomerUser(customer),
+  });
+});
+
+authRouter.post('/logout', requireAuth, async (req, res) => {
+  const session = req.authSession;
+  if (session?.jti) {
+    markJtiRevokedInCache(session.jti);
+    await store.revokeSessionJti(session.jti, session.sub, session.did || null, 'LOGOUT').catch(() => null);
+  }
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
@@ -204,17 +270,28 @@ authRouter.get('/me', requireAuth, async (req, res) => {
     return;
   }
 
+  if (session.pendingDevice || !session.did) {
+    res.json({
+      role: 'CUSTOMER',
+      requiresDeviceRegistration: true,
+      user: formatCustomerUser(customer),
+    });
+    return;
+  }
+
+  const deviceActive = await verifyActiveDevice(customer.id, session.did, session.dtv);
+  if (!deviceActive) {
+    clearSessionCookie(req, res);
+    res.status(403).json({
+      error: 'DEVICE_NOT_REGISTERED',
+      message: 'This device is not registered or has been removed by admin.',
+    });
+    return;
+  }
+
   res.json({
     role: 'CUSTOMER',
-    user: {
-      id: customer.id,
-      displayName: safeDecrypt(customer.displayNameEnc),
-      contact: safeDecrypt(customer.contactEnc),
-      customerType: customer.customerType,
-      status: customer.status,
-      walletBalance: customer.walletBalance,
-      creditLimit: customer.creditLimit,
-      unpaidLedgerBalance: customer.unpaidLedgerBalance,
-    },
+    requiresDeviceRegistration: false,
+    user: formatCustomerUser(customer),
   });
 });

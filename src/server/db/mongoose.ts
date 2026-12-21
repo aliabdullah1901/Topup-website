@@ -77,6 +77,7 @@ const packageSchema = new Schema(
     subtitle: { type: String, default: '' },
     allowBulkIds: { type: Boolean, default: false },
     enableNameVerification: { type: Boolean, default: true },
+    requiresPlayerId: { type: Boolean, default: true },
     priceGroupId: { type: String, default: null },
     notes: { type: String, default: '' },
     updatedAt: { type: String, required: true },
@@ -140,6 +141,8 @@ const orderSchema = new Schema(
     clientRequestId: { type: String, required: true, unique: true, index: true },
     customerId: { type: String, required: true, index: true },
     packageId: { type: String, required: true, index: true },
+    packageNameSnapshot: { type: String, default: null },
+    packageCategorySnapshot: { type: String, default: null },
     playerIdEnc: { type: String, required: true },
     playerNicknameEnc: { type: String, default: null },
     unitPriceSnapshot: { type: Number, required: true },
@@ -271,6 +274,132 @@ const priceGroupSchema = new Schema(
   { versionKey: false, _id: false }
 );
 
+const thProxyHistoryItemSchema = new Schema(
+  {
+    ip: { type: String, required: true },
+    rotatedAt: { type: String, required: true },
+    reason: { type: String, default: '' },
+  },
+  { _id: false, versionKey: false }
+);
+
+const thProxyStateSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // 'TH_GAMER'
+    status: {
+      type: String,
+      enum: ['PENDING_PROXY', 'ACTIVE', 'NEEDS_WHITELIST', 'DEGRADED_NO_PROXY'],
+      default: 'PENDING_PROXY',
+      index: true,
+    },
+    ip: { type: String, default: null },
+    whitelistedIp: { type: String, default: null },
+    detectedIp: { type: String, default: null },
+    encryptedCreds: { type: String, default: null }, // AES-256-GCM encrypted { ip, port, username, password }
+    failCount: { type: Number, default: 0 },
+    ipRejectCount: { type: Number, default: 0 },
+    firstIpRejectAt: { type: String, default: null },
+    lastRotatedAt: { type: String, default: null },
+    lastProbedAt: { type: String, default: null },
+    lastWhitelistUpdatedAt: { type: String, default: null },
+    lastErrorCode: { type: String, default: null },
+    alertMessage: { type: String, default: null },
+    rotationLockUntil: { type: Number, default: 0 },
+    history: { type: [thProxyHistoryItemSchema], default: [] }, // Capped to last 10 rotated IPs
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const invitationCodeSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    codeHash: { type: String, required: true, unique: true, index: true },
+    codeHint: { type: String, default: '' }, // Non-secret last 4 chars for admin identification
+    label: { type: String, default: '' },
+    maxDevices: { type: Number, default: 1, min: 1 },
+    usedCount: { type: Number, default: 0, min: 0 },
+    isActive: { type: Boolean, default: true, index: true },
+    expiresAt: { type: String, default: null, index: true },
+    createdBy: { type: String, required: true },
+    createdAt: { type: String, required: true, index: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const registeredDeviceSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    userId: { type: String, required: true, index: true },
+    deviceId: { type: String, required: true, index: true },
+    deviceLabel: { type: String, default: 'Browser Device' },
+    inviteCodeId: { type: String, default: null, index: true },
+    status: { type: String, enum: ['ACTIVE', 'REVOKED'], default: 'ACTIVE', index: true },
+    tokenVersion: { type: Number, default: 1 },
+    lastSeenAt: { type: String, required: true },
+    revokedAt: { type: String, default: null },
+    revokedBy: { type: String, default: null },
+    revokeReason: { type: String, default: null },
+    createdAt: { type: String, required: true, index: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+registeredDeviceSchema.index({ userId: 1, deviceId: 1 }, { unique: true });
+
+const deviceAuditLogSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    action: { type: String, required: true, index: true },
+    userId: { type: String, default: null, index: true },
+    adminId: { type: String, default: null },
+    deviceId: { type: String, default: null, index: true },
+    inviteCodeId: { type: String, default: null },
+    reason: { type: String, default: '' },
+    createdAt: { type: String, required: true, index: true },
+    expiresAt: { type: Date, required: true }, // TTL 60 days
+  },
+  { versionKey: false, _id: false }
+);
+deviceAuditLogSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+const manualOrderQueueSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    orderId: { type: String, required: true, index: true },
+    orderCode: { type: String, required: true },
+    idempotencyKey: { type: String, required: true, unique: true, index: true },
+    provider: { type: String, default: 'TH_GAMER' },
+    reasonCode: { type: String, required: true },
+    attemptedProxyIps: { type: [String], default: [] }, // Max 10 IPs
+    status: {
+      type: String,
+      enum: ['pending_manual_processing', 'resolved'],
+      default: 'pending_manual_processing',
+      index: true,
+    },
+    createdAt: { type: String, required: true, index: true },
+    resolvedAt: { type: String, default: null },
+    expiresAt: { type: Date, default: null }, // Set to +21 days when resolved
+  },
+  { versionKey: false, _id: false }
+);
+manualOrderQueueSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+const revokedSessionSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // JWT jti
+    userId: { type: String, required: true, index: true },
+    deviceId: { type: String, default: null, index: true },
+    reason: { type: String, default: 'REVOKED' },
+    createdAt: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+revokedSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
 export const AdminUserModel = mongoose.models.AdminUser || mongoose.model('AdminUser', adminUserSchema);
 export const CustomerModel = mongoose.models.Customer || mongoose.model('Customer', customerSchema);
 export const WalletBalanceIntegrityModel =
@@ -296,6 +425,18 @@ export const WebhookEventModel =
   mongoose.models.WebhookEvent || mongoose.model('WebhookEvent', webhookEventSchema);
 export const PriceGroupModel =
   mongoose.models.PriceGroup || mongoose.model('PriceGroup', priceGroupSchema);
+export const ThProxyStateModel =
+  mongoose.models.ThProxyState || mongoose.model('ThProxyState', thProxyStateSchema);
+export const InvitationCodeModel =
+  mongoose.models.InvitationCode || mongoose.model('InvitationCode', invitationCodeSchema);
+export const RegisteredDeviceModel =
+  mongoose.models.RegisteredDevice || mongoose.model('RegisteredDevice', registeredDeviceSchema);
+export const DeviceAuditLogModel =
+  mongoose.models.DeviceAuditLog || mongoose.model('DeviceAuditLog', deviceAuditLogSchema);
+export const ManualOrderQueueModel =
+  mongoose.models.ManualOrderQueue || mongoose.model('ManualOrderQueue', manualOrderQueueSchema);
+export const RevokedSessionModel =
+  mongoose.models.RevokedSession || mongoose.model('RevokedSession', revokedSessionSchema);
 
 export async function connectMongoose(uri: string): Promise<void> {
   if (mongoose.connection.readyState === 1) return;

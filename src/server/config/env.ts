@@ -205,7 +205,26 @@ export function getImageKitConfig() {
   };
 }
 
+export function getWebshareConfig() {
+  const fileEnv = readEnvFileFresh();
+  const retryRaw = Number(lookupEnv(['TH_PROXY_RETRY_ATTEMPTS'], fileEnv) || '2');
+  const ttlRaw = Number(lookupEnv(['TH_PROXY_PROBE_TTL_MS'], fileEnv) || '15000');
+  return {
+    apiKey: lookupEnv(['WEBSHARE_API_KEY'], fileEnv),
+    apiUrl:
+      lookupEnv(['WEBSHARE_API_URL'], fileEnv) ||
+      'https://proxy.webshare.io/api/v2/proxy/list/?mode=direct&page=1&page_size=25',
+    retryAttempts: Number.isFinite(retryRaw) ? Math.min(Math.max(Math.floor(retryRaw), 1), 2) : 2,
+    ipProbeUrl:
+      lookupEnv(['TH_PROXY_IP_PROBE_URL'], fileEnv) || 'https://api.ipify.org?format=json',
+    probeTtlMs: Number.isFinite(ttlRaw) && ttlRaw >= 2000 ? Math.floor(ttlRaw) : 15000,
+  };
+}
+
 const initialKeys = getProviderKeys();
+const maxConcurrentRaw = Number(lookupEnv(['MAX_CONCURRENT_JOBS'], initialFileEnv) || '6');
+const dbStorageLimitRaw = Number(lookupEnv(['DB_STORAGE_LIMIT_MB'], initialFileEnv) || '512');
+const maxMemoryRaw = Number(lookupEnv(['MAX_MEMORY_MB'], initialFileEnv) || '460');
 
 export const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -228,6 +247,9 @@ export const env = {
   syncIntervalMinutes: Number.isFinite(syncMinutesRaw) && syncMinutesRaw >= 1 ? syncMinutesRaw : 10,
   lowBalanceWarnCents:
     Number.isFinite(lowBalanceWarnUsd) && lowBalanceWarnUsd >= 0 ? Math.round(lowBalanceWarnUsd * 100) : 1000,
+  maxConcurrentJobs: Number.isFinite(maxConcurrentRaw) && maxConcurrentRaw >= 1 ? Math.floor(maxConcurrentRaw) : 6,
+  dbStorageLimitMb: Number.isFinite(dbStorageLimitRaw) && dbStorageLimitRaw >= 64 ? Math.floor(dbStorageLimitRaw) : 512,
+  maxMemoryMb: Number.isFinite(maxMemoryRaw) && maxMemoryRaw >= 128 ? Math.floor(maxMemoryRaw) : 460,
   appUrl: (process.env.APP_URL || `http://localhost:${portRaw}`).replace(/\/+$/, ''),
 };
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Copy, KeyRound, Link2, Plus, RefreshCw, Search, Wallet, X } from 'lucide-react';
+import { Copy, KeyRound, Plus, RefreshCw, Search, Wallet, X } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../../lib/api';
 import type { CustomerRecord, CustomerType } from '../../types/portal';
 import { StatusTag } from '../StatusTag';
@@ -15,14 +15,12 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'ALL' | CustomerType>('ALL');
-  const [inviteFilter, setInviteFilter] = useState<'ALL' | 'VERIFIED' | 'PENDING'>('ALL');
 
   // Add Customer Modal
   const [showAdd, setShowAdd] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [contact, setContact] = useState('');
   const [initialPassword, setInitialPassword] = useState('');
-  const [requireInvite, setRequireInvite] = useState(true);
   const [customerType, setCustomerType] = useState<CustomerType>('NON_REGULAR');
   const [creditLimitPkr, setCreditLimitPkr] = useState('50000');
   const [initialWalletPkr, setInitialWalletPkr] = useState('0');
@@ -32,8 +30,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
   const [credentialsModal, setCredentialsModal] = useState<{
     title: string;
     accessCode?: string;
-    inviteToken?: string | null;
-    inviteUrl?: string | null;
   } | null>(null);
 
   // Edit / Reset Password Modal
@@ -81,7 +77,7 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
     try {
       const res = await apiFetch<{
         customer: CustomerRecord;
-        oneTimeCredentials: { accessCode: string; inviteToken: string | null; inviteUrl: string | null };
+        oneTimeCredentials: { accessCode: string };
       }>('/api/v1/admin/customers', {
         method: 'POST',
         body: JSON.stringify({
@@ -91,20 +87,15 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
           creditLimit: customerType === 'REGULAR' ? Math.round((Number(creditLimitPkr) || 0) * 100) : 0,
           walletBalance: customerType === 'NON_REGULAR' ? Math.round((Number(initialWalletPkr) || 0) * 100) : 0,
           initialPassword: cleanPass || undefined,
-          generateInvite: requireInvite,
-          inviteHours: 168,
         }),
       });
       setShowAdd(false);
       setDisplayName('');
       setContact('');
       setInitialPassword('');
-      setRequireInvite(true);
       setCredentialsModal({
         title: `Credentials for ${res.customer.displayName}`,
         accessCode: res.oneTimeCredentials.accessCode,
-        inviteToken: res.oneTimeCredentials.inviteToken,
-        inviteUrl: res.oneTimeCredentials.inviteUrl,
       });
       await loadCustomers();
     } catch (err) {
@@ -125,27 +116,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
       await loadCustomers();
     } catch (err) {
       onNotify('error', err instanceof ApiError ? err.message : 'Failed to toggle status.');
-    } finally {
-      setBusyId(null);
-    }
-  }
-
-  async function generateInvite(c: CustomerRecord) {
-    setBusyId(c.id);
-    try {
-      const res = await apiFetch<{ inviteToken: string; inviteUrl: string }>(`/api/v1/admin/customers/${c.id}/invite`, {
-        method: 'POST',
-        body: JSON.stringify({ expiresInHours: 168 }),
-      });
-      setCredentialsModal({
-        title: `One-Time Invite Code for ${c.displayName}`,
-        inviteToken: res.inviteToken,
-        inviteUrl: res.inviteUrl,
-      });
-      onNotify('success', 'New invite code issued. Customer will verify it on next sign-in.');
-      await loadCustomers();
-    } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to generate invite.');
     } finally {
       setBusyId(null);
     }
@@ -257,8 +227,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
     const q = searchQuery.trim().toLowerCase();
     return customers.filter((c) => {
       if (typeFilter !== 'ALL' && c.customerType !== typeFilter) return false;
-      if (inviteFilter === 'VERIFIED' && !c.inviteVerified) return false;
-      if (inviteFilter === 'PENDING' && c.inviteVerified) return false;
       if (q) {
         return (
           c.displayName.toLowerCase().includes(q) ||
@@ -267,7 +235,7 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
       }
       return true;
     });
-  }, [customers, searchQuery, typeFilter, inviteFilter]);
+  }, [customers, searchQuery, typeFilter]);
 
   return (
     <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden">
@@ -275,7 +243,7 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
         <div>
           <h2 className="text-[14px] font-semibold text-[#F4F4F5]">Customers & Access</h2>
           <p className="text-[12px] text-[#8E929E] mt-0.5">
-            Set initial passwords, require one-time invite verification on first sign-in, and manage PKR balances.
+            Create accounts, set initial passwords, and manage PKR balances. New devices are activated using codes in the Devices tab.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -329,16 +297,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
           <option value="NON_REGULAR">Non-Regular (Wallet)</option>
           <option value="REGULAR">Regular (Credit)</option>
         </select>
-
-        <select
-          value={inviteFilter}
-          onChange={(e) => setInviteFilter(e.target.value as 'ALL' | 'VERIFIED' | 'PENDING')}
-          className="h-8 px-2.5 text-[12px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-        >
-          <option value="ALL">All Verification</option>
-          <option value="VERIFIED">Verified</option>
-          <option value="PENDING">Invite Pending</option>
-        </select>
       </div>
 
       <div className="overflow-x-auto">
@@ -347,7 +305,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
             <tr className="border-b border-[#22242A] text-[11px] font-medium text-[#8E929E]">
               <th className="py-2.5 px-4">Customer</th>
               <th className="py-2.5 px-3">Type</th>
-              <th className="py-2.5 px-3">Invite</th>
               <th className="py-2.5 px-3">Status</th>
               <th className="py-2.5 px-3 text-right">Balance / Ledger (PKR)</th>
               <th className="py-2.5 px-3">Created</th>
@@ -357,13 +314,13 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
           <tbody className="divide-y divide-[#22242A] text-[13px]">
             {loading ? (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-[#8E929E]">
+                <td colSpan={6} className="py-8 text-center text-[#8E929E]">
                   Loading customers...
                 </td>
               </tr>
             ) : filteredCustomers.length === 0 ? (
               <tr>
-                <td colSpan={7} className="py-8 text-center text-[#8E929E]">
+                <td colSpan={6} className="py-8 text-center text-[#8E929E]">
                   {customers.length === 0 ? 'No customers added yet.' : 'No customers match your search.'}
                 </td>
               </tr>
@@ -376,12 +333,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                   </td>
                   <td className="py-2.5 px-3">
                     <StatusTag label={c.customerType === 'REGULAR' ? 'Regular' : 'Prepaid'} tone="neutral" />
-                  </td>
-                  <td className="py-2.5 px-3">
-                    <StatusTag
-                      label={c.inviteVerified ? 'Verified' : 'Invite Pending'}
-                      tone={c.inviteVerified ? 'success' : 'warning'}
-                    />
                   </td>
                   <td className="py-2.5 px-3">
                     <button
@@ -412,15 +363,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                   </td>
                   <td className="py-2.5 px-4 text-right">
                     <div className="inline-flex flex-wrap justify-end items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busyId === c.id}
-                        onClick={() => generateInvite(c)}
-                        className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#22242A] text-[#A1A5B0] hover:text-[#F4F4F5] inline-flex items-center gap-1 whitespace-nowrap"
-                      >
-                        <Link2 className="w-3 h-3" />
-                        New Invite
-                      </button>
                       <button
                         type="button"
                         onClick={() =>
@@ -556,17 +498,9 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                 </div>
               )}
 
-              <label className="flex items-start gap-2 pt-1 text-[12px] text-[#A1A5B0] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={requireInvite}
-                  onChange={(e) => setRequireInvite(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <span>
-                  Require one-time invitation code on first sign-in (only asked once; later logins use phone/email + password only).
-                </span>
-              </label>
+              <p className="text-[11px] text-[#8E929E] pt-1">
+                First-time sign in on a new device uses a code from the <span className="text-[#D4D6DC]">Devices</span> tab.
+              </p>
 
               <div className="pt-2 flex justify-end gap-2">
                 <button
@@ -776,7 +710,7 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
           <div className="w-full max-w-[460px] bg-[#131417] border border-[#22242A] rounded-[6px] p-5">
             <h3 className="text-[14px] font-semibold text-[#F4F4F5] mb-1">{credentialsModal.title}</h3>
             <p className="text-[12px] text-[#8E929E] mb-4">
-              Share these details with your customer now. Passwords and invite codes are hashed and cannot be viewed again.
+              Share this password with your customer now. Passwords are hashed and cannot be viewed again. For their first login on a new device, share a code from the <span className="text-[#D4D6DC]">Devices</span> tab.
             </p>
             <div className="space-y-3">
               {credentialsModal.accessCode && (
@@ -792,48 +726,6 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                     <button
                       type="button"
                       onClick={() => copyText(credentialsModal.accessCode!)}
-                      className="h-9 px-3 border border-[#22242A] rounded-[4px] text-[#A1A5B0] hover:text-[#F4F4F5]"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-              {credentialsModal.inviteToken && (
-                <div>
-                  <label className="block text-[11px] text-[#8E929E] mb-1">
-                    One-Time Invitation Code (for first sign-in)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      value={credentialsModal.inviteToken}
-                      className="flex-1 h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#FBBF24]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => copyText(credentialsModal.inviteToken!)}
-                      className="h-9 px-3 border border-[#22242A] rounded-[4px] text-[#A1A5B0] hover:text-[#F4F4F5]"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              )}
-              {credentialsModal.inviteUrl && (
-                <div>
-                  <label className="block text-[11px] text-[#8E929E] mb-1">Optional Direct Link (pre-fills invite code)</label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      readOnly
-                      value={credentialsModal.inviteUrl}
-                      className="flex-1 h-9 px-3 text-[11px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#D4D6DC]"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => copyText(credentialsModal.inviteUrl!)}
                       className="h-9 px-3 border border-[#22242A] rounded-[4px] text-[#A1A5B0] hover:text-[#F4F4F5]"
                     >
                       <Copy className="w-3.5 h-3.5" />

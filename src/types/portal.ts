@@ -34,7 +34,7 @@ export interface AdminSessionUser {
 
 export type AuthSession =
   | { role: 'ADMIN'; user: AdminSessionUser }
-  | { role: 'CUSTOMER'; user: CustomerSessionUser };
+  | { role: 'CUSTOMER'; user: CustomerSessionUser; requiresDeviceRegistration?: boolean };
 
 export interface DynamicCategoryGroup {
   id: string;
@@ -70,6 +70,7 @@ export interface CustomerPackage {
   subtitle?: string;
   allowBulkIds?: boolean;
   enableNameVerification?: boolean;
+  requiresPlayerId?: boolean;
   notes: string;
   updatedAt: string;
 }
@@ -84,6 +85,7 @@ export interface CartItem {
   playerId: string;
   quantity: number;
   enableNameVerification?: boolean;
+  requiresPlayerId?: boolean;
   playerNickname?: string | null;
 }
 
@@ -324,4 +326,81 @@ export interface ProviderBalances {
     }
   >;
   checkedAt: string;
+}
+
+export type ThProxyStatus = 'PENDING_PROXY' | 'ACTIVE' | 'NEEDS_WHITELIST' | 'DEGRADED_NO_PROXY';
+
+export interface ThProxyPublicStatus {
+  status: ThProxyStatus;
+  activeIp: string | null;
+  whitelistedIp: string | null;
+  detectedIp: string | null;
+  failCount: number;
+  ipRejectCount: number;
+  lastRotatedAt: string | null;
+  lastProbedAt: string | null;
+  lastWhitelistUpdatedAt: string | null;
+  lastErrorCode: string | null;
+  alertMessage: string | null;
+  history: Array<{ ip: string; rotatedAt: string; reason: string }>;
+  webshareConfigured: boolean;
+  probeTtlMs: number;
+}
+
+export interface StorageStats {
+  connected: boolean;
+  dataSizeMb: number;
+  storageSizeMb: number;
+  indexSizeMb: number;
+  totalUsedMb: number;
+  limitMb: number;
+  usagePercent: number;
+  warning: boolean;
+  memory: {
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    maxMemoryMb: number;
+  };
+}
+
+export interface InvitationCodeRecord {
+  id: string;
+  codeHint: string;
+  label: string;
+  maxDevices: number;
+  usedCount: number;
+  isActive: boolean;
+  expiresAt: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RegisteredDeviceRecord {
+  id: string;
+  userId: string;
+  customerName: string;
+  customerContact: string;
+  deviceId: string;
+  deviceLabel: string;
+  inviteCodeId: string | null;
+  status: 'ACTIVE' | 'REVOKED';
+  tokenVersion: number;
+  lastSeenAt: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  revokeReason: string | null;
+  createdAt: string;
+}
+
+export interface DeviceAuditLogRecord {
+  id: string;
+  action: string;
+  userId: string | null;
+  adminId: string | null;
+  deviceId: string | null;
+  inviteCodeId: string | null;
+  reason: string;
+  createdAt: string;
 }

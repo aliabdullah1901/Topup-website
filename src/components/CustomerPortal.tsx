@@ -105,6 +105,17 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const checkingPlayerRef = useRef(false);
   const [checkoutFocusCart, setCheckoutFocusCart] = useState(false);
   const [modalQty, setModalQty] = useState(1);
+  const [confirmOrderPayload, setConfirmOrderPayload] = useState<{
+    pkg: CustomerPackage;
+    idsToSend: string[];
+    isRedeem: boolean;
+    quantity: number;
+    totalOrders: number;
+    totalPkr: number;
+    paymentLabel: string;
+    isDirect: boolean;
+    chosenMethod?: PaymentMethodRecord;
+  } | null>(null);
 
   // Cart State (persisted per user in localStorage)
   const cartStorageKey = `topupstore_cart_${user.id}`;
@@ -203,11 +214,14 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         if (nextSnap !== ordersSnapshotRef.current) {
           setOrders(nextOrders);
           onRefreshSession().catch(() => {});
+          apiFetch<{ transactions: WalletTransaction[] }>('/api/v1/customer/wallet/transactions')
+            .then((txRes) => setTransactions(txRes.transactions || []))
+            .catch(() => {});
         }
       } catch {
         // Silent retry on next interval
       }
-    }, 12000);
+    }, 8000);
 
     return () => window.clearInterval(timer);
   }, [orders, onRefreshSession]);
@@ -298,7 +312,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   );
 
   const cartUniqueIds = useMemo(
-    () => Array.from(new Set(cart.map((item) => item.playerId))),
+    () => Array.from(new Set(cart.map((item) => item.playerId).filter((id) => id !== 'REDEEM_CODE'))),
     [cart]
   );
 
@@ -332,6 +346,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
               playerId: cleanId,
               quantity: Math.min(25, entry.quantity),
               enableNameVerification: entry.pkg.enableNameVerification,
+              requiresPlayerId: entry.pkg.requiresPlayerId !== false,
               playerNickname: knownNick || null,
             });
           }
@@ -408,6 +423,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   const effectiveCheckoutIds = useMemo(() => {
     if (!selectedPkg) return [];
+    if (selectedPkg.requiresPlayerId === false) return ['REDEEM_CODE'];
     if (!selectedPkg.allowBulkIds) {
       const one = playerId.trim();
       return one ? [one] : [];
@@ -424,9 +440,10 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   const totalModalOrders = Math.max(1, effectiveCheckoutIds.length) * modalQty;
   const checkoutTotalPkr = selectedPkg ? selectedPkg.price * totalModalOrders : 0;
-  // Skip name check when more than 2 IDs are entered/added (+1 beyond 2)
+  // Skip name check when more than 2 IDs are entered/added (+1 beyond 2) or for redeem code products
   const skipModalNameCheck = Boolean(
-    selectedPkg?.allowBulkIds && (effectiveCheckoutIds.length > 2 || bulkPlayerIds.length > 2)
+    selectedPkg?.requiresPlayerId === false ||
+      (selectedPkg?.allowBulkIds && (effectiveCheckoutIds.length > 2 || bulkPlayerIds.length > 2))
   );
 
   function openCheckout(pkg: CustomerPackage, focusCart = false) {
@@ -440,6 +457,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     setCheckingPlayerKey(null);
     setDirectScreenshotUrl('');
     setUploadingDirectScreenshot(false);
+    setConfirmOrderPayload(null);
     setSelectedPaymentMethodId((prev) =>
       prev && paymentMethods.some((m) => m.id === prev) ? prev : paymentMethods[0]?.id || ''
     );
@@ -450,18 +468,21 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   function handleAddModalToCart() {
     if (!selectedPkg) return;
-    const idsToAdd = selectedPkg.allowBulkIds
-      ? Array.from(
-          new Set(
-            [
-              ...bulkPlayerIds.map((s) => s.trim()),
-              ...parseBulkIds(bulkPasteText),
-            ].filter((s) => s.length >= 3)
+    const isRedeem = selectedPkg.requiresPlayerId === false;
+    const idsToAdd = isRedeem
+      ? ['REDEEM_CODE']
+      : selectedPkg.allowBulkIds
+        ? Array.from(
+            new Set(
+              [
+                ...bulkPlayerIds.map((s) => s.trim()),
+                ...parseBulkIds(bulkPasteText),
+              ].filter((s) => s.length >= 3)
+            )
           )
-        )
-      : playerId.trim().length >= 3
-        ? [playerId.trim()]
-        : [];
+        : playerId.trim().length >= 3
+          ? [playerId.trim()]
+          : [];
 
     if (idsToAdd.length === 0) {
       notify('error', 'Enter at least one valid Player ID (minimum 3 characters) to add to cart.');
@@ -526,22 +547,25 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     }
   }
 
-  async function handlePlaceOrder(e: FormEvent) {
+  function handlePlaceOrder(e: FormEvent) {
     e.preventDefault();
     if (submittingOrderRef.current || !selectedPkg) return;
 
-    const idsToSend = selectedPkg.allowBulkIds
-      ? Array.from(
-          new Set(
-            [
-              ...bulkPlayerIds.map((s) => s.trim()),
-              ...parseBulkIds(bulkPasteText),
-            ].filter((s) => s.length >= 3)
+    const isRedeem = selectedPkg.requiresPlayerId === false;
+    const idsToSend = isRedeem
+      ? ['REDEEM_CODE']
+      : selectedPkg.allowBulkIds
+        ? Array.from(
+            new Set(
+              [
+                ...bulkPlayerIds.map((s) => s.trim()),
+                ...parseBulkIds(bulkPasteText),
+              ].filter((s) => s.length >= 3)
+            )
           )
-        )
-      : playerId.trim().length >= 3
-        ? [playerId.trim()]
-        : [];
+        : playerId.trim().length >= 3
+          ? [playerId.trim()]
+          : [];
 
     if (idsToSend.length === 0) {
       notify('error', 'Enter at least one valid Player ID (minimum 3 characters).');
@@ -566,6 +590,32 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       ? paymentMethods.find((m) => m.id === selectedPaymentMethodId) || paymentMethods[0]
       : undefined;
 
+    const paymentLabel =
+      user.customerType === 'REGULAR'
+        ? 'Credit Ledger'
+        : isDirect
+          ? chosenMethod
+            ? `Direct Transfer (${chosenMethod.name})`
+            : 'Direct Transfer'
+          : 'Wallet Balance';
+
+    setConfirmOrderPayload({
+      pkg: selectedPkg,
+      idsToSend,
+      isRedeem,
+      quantity: modalQty,
+      totalOrders: idsToSend.length * modalQty,
+      totalPkr: selectedPkg.price * idsToSend.length * modalQty,
+      paymentLabel,
+      isDirect,
+      chosenMethod,
+    });
+  }
+
+  async function executePlaceOrder() {
+    if (submittingOrderRef.current || !confirmOrderPayload) return;
+    const { pkg, idsToSend, quantity, isDirect, chosenMethod } = confirmOrderPayload;
+
     submittingOrderRef.current = true;
     setSubmittingOrder(true);
     try {
@@ -577,10 +627,10 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       }>('/api/v1/customer/orders', {
         method: 'POST',
         body: JSON.stringify({
-          packageId: selectedPkg.id,
+          packageId: pkg.id,
           playerId: idsToSend.length === 1 ? idsToSend[0] : undefined,
           playerIds: idsToSend.length > 1 ? idsToSend : undefined,
-          quantity: modalQty,
+          quantity,
           paymentMethod: user.customerType === 'REGULAR' ? 'CREDIT_LEDGER' : paymentMethod,
           paymentMethodId: isDirect && chosenMethod ? chosenMethod.id : undefined,
           paymentMethodName:
@@ -592,10 +642,12 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         }),
       });
       const count = res.orders?.length || 1;
+      setConfirmOrderPayload(null);
       setSelectedPkg(null);
       setDirectScreenshotUrl('');
       orderReqIdRef.current = generateReqId();
       await Promise.all([loadPortalData(), onRefreshSession()]);
+      setTab('orders');
       if (res.insufficientFallback) {
         notify(
           'success',
@@ -603,14 +655,12 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             ? `${count} orders received for manual review. Check Messages for payment details.`
             : `Order ${res.order.orderCode} received for manual review. Check Messages for payment details.`
         );
-        setTab('orders');
         openChat(res.order);
       } else {
         notify(
           'success',
           count > 1 ? `${count} bulk orders placed.` : `Order ${res.order.orderCode} placed.`
         );
-        setTab('orders');
       }
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'Unable to place order.');
@@ -752,7 +802,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             onClick={() => setTab('store')}
             className="text-[16px] font-semibold tracking-tight text-[#FAFAFA] whitespace-nowrap shrink-0"
           >
-            TopUpStore
+            Candy E Store
           </button>
 
           <nav className="flex items-center gap-1 md:gap-2 overflow-x-auto">
@@ -953,10 +1003,16 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                                   {pkg.subtitle || pkg.notes}
                                 </p>
                               )}
-                              {pkg.allowBulkIds && (
+                              {pkg.requiresPlayerId === false ? (
                                 <div className="text-[11px] text-[#60A5FA] mt-1">
-                                  Supports bulk Player IDs
+                                  Redeem code · No Player ID needed
                                 </div>
+                              ) : (
+                                pkg.allowBulkIds && (
+                                  <div className="text-[11px] text-[#60A5FA] mt-1">
+                                    Supports bulk Player IDs
+                                  </div>
+                                )
                               )}
                               <div className="mt-auto pt-4 flex items-center justify-between gap-3">
                                 <div>
@@ -1095,7 +1151,11 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                           )}
                         </td>
                         <td className="py-3 px-3">
-                          <div className="font-mono text-[12px] text-[#A1A1AA]">{ord.playerId}</div>
+                          {ord.playerId === 'REDEEM_CODE' ? (
+                            <div className="text-[12px] text-[#60A5FA] font-medium">Redeem Code</div>
+                          ) : (
+                            <div className="font-mono text-[12px] text-[#A1A1AA]">{ord.playerId}</div>
+                          )}
                           {ord.playerNickname && (
                             <div className="text-[11px] text-[#4ADE80] mt-0.5">{ord.playerNickname}</div>
                           )}
@@ -1509,7 +1569,11 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             </div>
 
             <form onSubmit={handlePlaceOrder} className="space-y-4">
-              {selectedPkg.allowBulkIds ? (
+              {selectedPkg.requiresPlayerId === false ? (
+                <div className="px-3.5 py-3 rounded-[4px] border border-[#2563EB]/30 bg-[#2563EB]/10 text-[12px] text-[#BFDBFE]">
+                  No Player ID required. Once your order is completed, your redeem code will appear directly in your <span className="font-semibold text-white">Orders</span> tab with a Copy button.
+                </div>
+              ) : selectedPkg.allowBulkIds ? (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <label className="text-[12px] text-[#A1A1AA]">
@@ -1647,7 +1711,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                 </div>
               )}
 
-              {cartUniqueIds.length > 0 && (
+              {selectedPkg.requiresPlayerId !== false && cartUniqueIds.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className="text-[#71717A]">From Cart:</span>
                   {cartUniqueIds.map((pid) => (
@@ -1934,12 +1998,103 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                     {submittingOrder
                       ? 'Placing...'
                       : totalModalOrders > 1
-                        ? `Confirm ${totalModalOrders} Orders · ${formatPkr(checkoutTotalPkr)}`
-                        : `Confirm Order · ${formatPkr(checkoutTotalPkr)}`}
+                        ? `Review ${totalModalOrders} Orders · ${formatPkr(checkoutTotalPkr)}`
+                        : `Review Order · ${formatPkr(checkoutTotalPkr)}`}
                   </button>
                 )}
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* FINAL ORDER CONFIRMATION POPUP */}
+      {confirmOrderPayload && (
+        <div className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-[420px] bg-[#131417] border border-[#2A2D35] rounded-[6px] p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold text-[#FAFAFA]">Confirm Your Order</h3>
+                <p className="text-[12px] text-[#71717A] mt-0.5">
+                  Please check the UC / package, UID, and amount before placing your order.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submittingOrder}
+                onClick={() => setConfirmOrderPayload(null)}
+                className="text-[#71717A] hover:text-[#FAFAFA] disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-[#0B0C0E] border border-[#22242A] rounded-[4px] divide-y divide-[#22242A] text-[13px]">
+              <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
+                <span className="text-[#8E929E] shrink-0">UC / Package</span>
+                <span className="font-semibold text-[#FAFAFA] text-right">
+                  {confirmOrderPayload.pkg.name}
+                  {confirmOrderPayload.quantity > 1 && (
+                    <span className="text-[#60A5FA] font-mono ml-1">× {confirmOrderPayload.quantity}</span>
+                  )}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
+                <span className="text-[#8E929E] shrink-0">
+                  {confirmOrderPayload.isRedeem ? 'Delivery' : confirmOrderPayload.idsToSend.length > 1 ? `UIDs (${confirmOrderPayload.idsToSend.length})` : 'Player UID'}
+                </span>
+                <div className="text-right max-h-[120px] overflow-y-auto space-y-0.5">
+                  {confirmOrderPayload.isRedeem ? (
+                    <span className="text-[#60A5FA] font-medium">Redeem Code (No UID)</span>
+                  ) : (
+                    confirmOrderPayload.idsToSend.map((uid) => (
+                      <div key={uid} className="font-mono font-semibold text-[#FAFAFA]">
+                        {uid}
+                      </div>
+                    ))
+                  )}
+                  {!confirmOrderPayload.isRedeem &&
+                    confirmOrderPayload.idsToSend.length === 1 &&
+                    playerCheckNotes.single && (
+                      <div className="text-[11px] text-[#4ADE80]">{playerCheckNotes.single}</div>
+                    )}
+                </div>
+              </div>
+
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <span className="text-[#8E929E]">Payment</span>
+                <span className="text-[#E4E4E7]">{confirmOrderPayload.paymentLabel}</span>
+              </div>
+
+              <div className="px-3.5 py-3 flex items-baseline justify-between gap-3 bg-[#16181D]">
+                <span className="font-medium text-[#FAFAFA]">
+                  Total Amount{confirmOrderPayload.totalOrders > 1 ? ` (${confirmOrderPayload.totalOrders} orders)` : ''}
+                </span>
+                <span className="text-[18px] font-semibold font-mono tabular-nums text-[#4ADE80]">
+                  {formatPkr(confirmOrderPayload.totalPkr)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={submittingOrder}
+                onClick={() => setConfirmOrderPayload(null)}
+                className="h-9 px-3.5 text-[13px] text-[#A1A1AA] border border-[#2A2D35] hover:border-[#3A3E4A] rounded-[4px] disabled:opacity-40"
+              >
+                Back / Edit
+              </button>
+              <button
+                type="button"
+                disabled={submittingOrder}
+                onClick={executePlaceOrder}
+                className="h-9 px-4 text-[13px] font-medium bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-50 text-white rounded-[4px]"
+              >
+                {submittingOrder ? 'Placing Order...' : 'Confirm & Place Order'}
+              </button>
+            </div>
           </div>
         </div>
       )}

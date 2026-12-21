@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
-import { apiFetch, ApiError, apiUrl, formatTimestamp } from '../../lib/api';
+import { apiFetch, ApiError, apiUrl, formatTimestamp, getAuthHeaders } from '../../lib/api';
 import type { AuditLogEntry } from '../../types/portal';
 import { StatusTag } from '../StatusTag';
 
@@ -38,7 +38,7 @@ export function AdminAuditLogs({ onNotify }: AdminAuditLogsProps) {
     try {
       const res = await fetch(apiUrl(`/api/v1/admin/export/audit-logs?format=${format}`), {
         credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: { 'X-Requested-With': 'XMLHttpRequest', ...getAuthHeaders() },
       });
       if (!res.ok) throw new Error('Export failed');
       const blob = await res.blob();

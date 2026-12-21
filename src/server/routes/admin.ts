@@ -3,7 +3,7 @@ import { rateLimit } from 'express-rate-limit';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.ts';
 import { store } from '../db/store.ts';
-import { requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { clearDeviceCache, requireAdmin, requireAuth } from '../middleware/auth.ts';
 import { isImageKitConfigured, uploadImageToImageKit } from '../services/imagekit.ts';
 import {
   dispatchOrderToProvider,
@@ -12,6 +12,7 @@ import {
   syncAllProviderCatalogs,
   syncProviderOrderStatus,
 } from '../services/providers.ts';
+import { thProxyService } from '../services/thProxyService.ts';
 import { logAudit } from '../utils/audit.ts';
 import {
   blindIndex,
@@ -32,6 +33,7 @@ import {
   applyPriceGroupBestPriceSchema,
   createCategorySchema,
   createCustomerSchema,
+  createInviteCodeSchema,
   createOrderMessageSchema,
   createPackageSchema,
   createPaymentMethodSchema,
@@ -39,12 +41,15 @@ import {
   generateInviteSchema,
   imageUploadSchema,
   publishSyncedItemSchema,
+  revokeDeviceSchema,
+  rotateProxySchema,
   settleLedgerSchema,
   updateCategorySchema,
   updateCustomerSchema,
   updatePackageSchema,
   updatePaymentMethodSchema,
   updatePriceGroupSchema,
+  whitelistProxyIpSchema,
 } from '../validation/schemas.ts';
 
 export const adminRouter = Router();
@@ -227,6 +232,7 @@ adminRouter.post('/catalog/publish', async (req, res) => {
     subtitle: d.subtitle || '',
     allowBulkIds: Boolean(d.allowBulkIds),
     enableNameVerification: d.enableNameVerification !== false,
+    requiresPlayerId: d.requiresPlayerId !== false,
     notes: d.notes || null,
     now,
   });
@@ -602,7 +608,15 @@ adminRouter.post('/verifications/orders/:orderId/approve', async (req, res) => {
       entityId: req.params.orderId,
       metadata: result,
     });
-    res.json({ ok: true, ...result });
+    let dispatchResult: any = null;
+    if (result.nextOrderStatus === 'QUEUED' && result.routingTarget !== 'MANUAL_DASHBOARD') {
+      try {
+        dispatchResult = await dispatchOrderToProvider(req.params.orderId, admin.id, false);
+      } catch (dispatchErr: any) {
+        console.warn('[auto-dispatch] post-approval dispatch error:', dispatchErr?.message || dispatchErr);
+      }
+    }
+    res.json({ ok: true, ...result, dispatchResult });
   } catch (err: any) {
     if (err?.message === 'NOT_FOUND') {
       res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
@@ -716,16 +730,26 @@ adminRouter.patch('/orders/:orderId/status', async (req, res) => {
     return;
   }
 
-  const { orderStatus, notes } = parsed.data;
+  const { orderStatus, notes, deliveryCodes } = parsed.data;
+  const cleanCodes = Array.isArray(deliveryCodes)
+    ? deliveryCodes.map((c) => c.trim()).filter(Boolean)
+    : [];
+  const deliveryCodesEnc = cleanCodes.length > 0 ? encrypt(JSON.stringify(cleanCodes)) : undefined;
   try {
-    const updated = await store.updateOrderStatusAtomic(req.params.orderId, orderStatus, notes, admin.id);
+    const updated = await store.updateOrderStatusAtomic(
+      req.params.orderId,
+      orderStatus,
+      notes,
+      admin.id,
+      deliveryCodesEnc
+    );
     await logAudit({
       actorType: 'ADMIN',
       actorId: admin.id,
       action: 'ORDER_STATUS_UPDATED',
       entityType: 'Order',
       entityId: req.params.orderId,
-      metadata: { orderStatus, notes: notes || '' },
+      metadata: { orderStatus, notes: notes || '', deliveryCodesCount: cleanCodes.length },
     });
     res.json({ order: formatAdminOrder(updated) });
   } catch (err: any) {
@@ -977,6 +1001,7 @@ adminRouter.post('/packages', async (req, res) => {
       subtitle: d.subtitle || '',
       allowBulkIds: Boolean(d.allowBulkIds),
       enableNameVerification: d.enableNameVerification !== false,
+      requiresPlayerId: d.requiresPlayerId !== false,
       notes: d.notes || null,
       now,
     });
@@ -1028,6 +1053,7 @@ adminRouter.post('/packages', async (req, res) => {
       subtitle: d.subtitle || '',
       allowBulkIds: Boolean(d.allowBulkIds),
       enableNameVerification: d.enableNameVerification !== false,
+      requiresPlayerId: d.requiresPlayerId !== false,
       priceGroupId: appliedGroup?.id || null,
       priceGroupName: appliedGroup?.name || null,
       notes: d.notes || '',
@@ -1076,6 +1102,8 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
   const allowBulkIds = d.allowBulkIds !== undefined ? d.allowBulkIds : existing.allowBulkIds;
   const enableNameVerification =
     d.enableNameVerification !== undefined ? d.enableNameVerification : existing.enableNameVerification;
+  const requiresPlayerId =
+    d.requiresPlayerId !== undefined ? d.requiresPlayerId : existing.requiresPlayerId;
   const notes = d.notes !== undefined ? d.notes : existing.notes;
   const now = new Date().toISOString();
 
@@ -1093,6 +1121,7 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     subtitle,
     allowBulkIds,
     enableNameVerification,
+    requiresPlayerId,
     notes,
     now,
   });
@@ -1134,6 +1163,7 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
       categoryId,
       allowBulkIds,
       enableNameVerification,
+      requiresPlayerId,
       priceGroupId: appliedGroup?.id ?? (d.priceGroupId === null ? null : undefined),
     },
   });
@@ -1155,6 +1185,7 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
       subtitle: subtitle || '',
       allowBulkIds: Boolean(allowBulkIds),
       enableNameVerification: enableNameVerification !== false,
+      requiresPlayerId: requiresPlayerId !== false,
       priceGroupId: appliedGroup?.id ?? (d.priceGroupId === null ? null : undefined),
       priceGroupName: appliedGroup?.name ?? (d.priceGroupId === null ? null : undefined),
       notes: notes || '',
@@ -1166,10 +1197,10 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
 adminRouter.delete('/packages/:packageId', async (req, res) => {
   const result = await store.deletePackage(req.params.packageId);
   if (!result.ok) {
-    if (result.reason === 'IN_USE') {
+    if (result.reason === 'ACTIVE_ORDERS') {
       res.status(409).json({
         error: 'PACKAGE_IN_USE',
-        message: `Cannot delete this product because ${result.count} order(s) reference it. Mark it out of stock instead.`,
+        message: `Cannot delete this product while ${result.count} active order(s) are still pending or processing. Complete or cancel them first.`,
       });
       return;
     }
@@ -1182,8 +1213,9 @@ adminRouter.delete('/packages/:packageId', async (req, res) => {
     action: 'PACKAGE_DELETED',
     entityType: 'Package',
     entityId: req.params.packageId,
+    metadata: { archivedOrders: result.archivedOrders || 0 },
   });
-  res.json({ ok: true });
+  res.json({ ok: true, archivedOrders: result.archivedOrders || 0 });
 });
 
 // ---------------------------------------------------------------------------
@@ -1214,19 +1246,8 @@ adminRouter.post('/customers', async (req, res) => {
   const accessCodeHash = await hashSecret(accessCode);
   const now = new Date().toISOString();
 
-  let inviteToken: string | null = null;
-  let inviteTokenHash: string | null = null;
-  let inviteExpiresAt: string | null = null;
-
-  if (d.generateInvite) {
-    inviteToken = generateInviteToken();
-    inviteTokenHash = hashToken(inviteToken);
-    inviteExpiresAt = new Date(Date.now() + d.inviteHours * 3600 * 1000).toISOString();
-  }
-
   const walletBalance = d.customerType === 'NON_REGULAR' ? d.walletBalance : 0;
   const creditLimit = d.customerType === 'REGULAR' ? d.creditLimit : 0;
-  const inviteVerified = !inviteTokenHash;
 
   await store.createCustomer({
     id: customerId,
@@ -1237,9 +1258,9 @@ adminRouter.post('/customers', async (req, res) => {
     customerType: d.customerType,
     walletBalance,
     creditLimit,
-    inviteTokenHash,
-    inviteExpiresAt,
-    inviteVerified,
+    inviteTokenHash: null,
+    inviteExpiresAt: null,
+    inviteVerified: true,
     createdAt: now,
   });
 
@@ -1249,7 +1270,7 @@ adminRouter.post('/customers', async (req, res) => {
     action: 'CUSTOMER_CREATED',
     entityType: 'Customer',
     entityId: customerId,
-    metadata: { customerType: d.customerType, creditLimit, requiresInviteOnFirstLogin: !inviteVerified },
+    metadata: { customerType: d.customerType, creditLimit },
   });
 
   res.status(201).json({
@@ -1262,15 +1283,15 @@ adminRouter.post('/customers', async (req, res) => {
       walletBalance,
       creditLimit,
       unpaidLedgerBalance: 0,
-      hasActiveInvite: Boolean(inviteToken),
-      inviteVerified,
-      inviteExpiresAt,
+      hasActiveInvite: false,
+      inviteVerified: true,
+      inviteExpiresAt: null,
       createdAt: now,
     },
     oneTimeCredentials: {
       accessCode,
-      inviteToken,
-      inviteUrl: inviteToken ? `${env.appUrl}/?invite=${encodeURIComponent(inviteToken)}` : null,
+      inviteToken: null,
+      inviteUrl: null,
     },
   });
 });
@@ -1417,36 +1438,10 @@ adminRouter.post('/customers/:customerId/adjust-balance', async (req, res) => {
   }
 });
 
-adminRouter.post('/customers/:customerId/invite', async (req, res) => {
-  const parsed = generateInviteSchema.safeParse(req.body || {});
-  if (!parsed.success) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid expiration hours.' });
-    return;
-  }
-
-  const inviteToken = generateInviteToken();
-  const inviteTokenHash = hashToken(inviteToken);
-  const inviteExpiresAt = new Date(Date.now() + parsed.data.expiresInHours * 3600 * 1000).toISOString();
-
-  const updated = await store.setCustomerInvite(req.params.customerId, inviteTokenHash, inviteExpiresAt);
-  if (!updated) {
-    res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
-    return;
-  }
-
-  await logAudit({
-    actorType: 'ADMIN',
-    actorId: req.adminUser!.id,
-    action: 'CUSTOMER_INVITE_GENERATED',
-    entityType: 'Customer',
-    entityId: req.params.customerId,
-    metadata: { expiresAt: inviteExpiresAt },
-  });
-
-  res.json({
-    inviteToken,
-    inviteExpiresAt,
-    inviteUrl: `${env.appUrl}/?invite=${encodeURIComponent(inviteToken)}`,
+adminRouter.post('/customers/:customerId/invite', async (_req, res) => {
+  res.status(410).json({
+    error: 'DEPRECATED_CUSTOMER_INVITE',
+    message: 'Per-customer invite codes were removed. Create device activation codes in the Devices tab instead.',
   });
 });
 
@@ -1550,3 +1545,165 @@ adminRouter.get('/export/audit-logs', async (req, res) => {
   res.setHeader('Content-Disposition', 'attachment; filename="audit-logs.csv"');
   res.send(lines.join('\n'));
 });
+
+// ---------------------------------------------------------------------------
+// 7. TH GAMERS STATIC PROXY MANAGER (IP-ONLY EXPOSED; NEVER CREDENTIALS)
+// ---------------------------------------------------------------------------
+adminRouter.get('/th-proxy/status', async (_req, res) => {
+  const status = await thProxyService.getPublicStatus();
+  res.json(status);
+});
+
+adminRouter.post('/th-proxy/whitelist-ip', async (req, res) => {
+  const parsed = whitelistProxyIpSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Enter a valid IPv4 or IPv6 address.' });
+    return;
+  }
+  const status = await thProxyService.confirmWhitelistedIp(parsed.data.ip, req.adminUser!.id);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: req.adminUser!.id,
+    action: 'TH_PROXY_IP_WHITELISTED',
+    entityType: 'ThProxyState',
+    entityId: 'TH_GAMER',
+    metadata: { whitelistedIp: status.whitelistedIp },
+  });
+  res.json(status);
+});
+
+adminRouter.post('/th-proxy/rotate', async (req, res) => {
+  const parsed = rotateProxySchema.safeParse(req.body || {});
+  const reason = parsed.success && parsed.data.reason ? parsed.data.reason : 'admin_manual_rotate';
+  const result = await thProxyService.rotateProxyInternal(reason, true);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: req.adminUser!.id,
+    action: 'TH_PROXY_ROTATED',
+    entityType: 'ThProxyState',
+    entityId: 'TH_GAMER',
+    metadata: { ok: result.ok, newIp: result.newIp, status: result.status, reason },
+  });
+  const status = await thProxyService.getPublicStatus();
+  res.status(result.ok ? 200 : 503).json({ ...result, state: status });
+});
+
+adminRouter.post('/th-proxy/test-balance', async (_req, res) => {
+  const result = await thProxyService.testThBalanceThroughProxy();
+  const status = await thProxyService.getPublicStatus();
+  res.status(result.ok ? 200 : 502).json({ ...result, state: status });
+});
+
+// ---------------------------------------------------------------------------
+// 8. STORAGE, MEMORY & MANUAL FAILOVER QUEUE
+// ---------------------------------------------------------------------------
+adminRouter.get('/storage/stats', async (_req, res) => {
+  const stats = await store.getDbStorageStats();
+  res.json(stats);
+});
+
+adminRouter.get('/manual-queue', async (_req, res) => {
+  const items = await store.listManualOrderQueue(50);
+  res.json({ items });
+});
+
+// ---------------------------------------------------------------------------
+// 9. DEVICE INVITATION CODES & REGISTERED DEVICES
+// ---------------------------------------------------------------------------
+adminRouter.get('/invite-codes', async (_req, res) => {
+  const codes = await store.listInvitationCodes();
+  res.json({ codes });
+});
+
+adminRouter.post('/invite-codes', async (req, res) => {
+  const parsed = createInviteCodeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid invitation code parameters.' });
+    return;
+  }
+  const d = parsed.data;
+  const rawCode = (d.customCode || generateInviteToken()).trim();
+  const codeHash = hashToken(rawCode);
+  const expiresAt = d.expiresInHours
+    ? new Date(Date.now() + d.expiresInHours * 60 * 60 * 1000).toISOString()
+    : null;
+
+  try {
+    const record = await store.createInvitationCode({
+      id: uuidv4(),
+      codeHash,
+      codeHint: rawCode.slice(-4),
+      label: d.label || 'Device Invite',
+      maxDevices: d.maxDevices,
+      expiresAt,
+      createdBy: req.adminUser!.id,
+    });
+    await store.logDeviceAudit({
+      action: 'INVITE_CODE_CREATED',
+      adminId: req.adminUser!.id,
+      inviteCodeId: record.id,
+      reason: `maxDevices=${d.maxDevices}`,
+    });
+    res.status(201).json({
+      invite: record,
+      plainCode: rawCode, // Shown ONCE at creation
+    });
+  } catch (err: any) {
+    if (String(err?.code) === '11000') {
+      res.status(409).json({ error: 'CODE_EXISTS', message: 'An invitation code with this value already exists.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/invite-codes/:id/revoke', async (req, res) => {
+  const ok = await store.revokeInvitationCode(req.params.id, req.adminUser!.id);
+  if (!ok) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Invitation code not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+adminRouter.delete('/invite-codes/:id', async (req, res) => {
+  const ok = await store.deleteInvitationCode(req.params.id, req.adminUser!.id);
+  if (!ok) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Invitation code not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+adminRouter.get('/devices', async (req, res) => {
+  const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const status = typeof req.query.status === 'string' ? req.query.status : '';
+  const devices = await store.listRegisteredDevices({ search, status });
+  res.json({ devices });
+});
+
+adminRouter.post('/devices/:id/revoke', async (req, res) => {
+  const parsed = revokeDeviceSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Provide a valid revoke reason.' });
+    return;
+  }
+  const result = await store.revokeRegisteredDevice({
+    id: req.params.id,
+    adminId: req.adminUser!.id,
+    reason: parsed.data.reason,
+    releaseQuota: parsed.data.releaseQuota,
+  });
+  if (!result.ok) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Registered device not found.' });
+    return;
+  }
+  clearDeviceCache(result.userId, result.deviceId);
+  res.json({ ok: true, deviceId: result.deviceId, userId: result.userId });
+});
+
+adminRouter.get('/device-audit-logs', async (_req, res) => {
+  const logs = await store.listDeviceAuditLogs(100);
+  res.json({ logs });
+});
+

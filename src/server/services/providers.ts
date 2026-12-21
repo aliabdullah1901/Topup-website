@@ -4,6 +4,7 @@ import { store, type CandidateMapping } from '../db/store.ts';
 import { logAudit } from '../utils/audit.ts';
 import { encrypt, safeDecrypt } from '../utils/crypto.ts';
 import type { ProviderCode } from '../utils/routing.ts';
+import { thProxyService } from './thProxyService.ts';
 
 export interface NormalizedProviderItem {
   provider: ProviderCode;
@@ -152,23 +153,23 @@ export async function getProviderBalances() {
       (async () => {
         try {
           const [balRes, ipRes] = await Promise.all([
-            fetchJsonWithTimeout(
-              `${keys.thBaseUrl}/balance`,
+            thProxyService.thGamersRequestJson(
+              '/balance',
               {
                 method: 'GET',
                 headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' },
               },
               8000,
-              true
+              { allowWhenNeedsWhitelist: true }
             ),
-            fetchJsonWithTimeout(
-              `${keys.thBaseUrl}/my-ip`,
+            thProxyService.thGamersRequestJson(
+              '/my-ip',
               {
                 method: 'GET',
                 headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' },
               },
               8000,
-              true
+              { allowWhenNeedsWhitelist: true }
             ).catch(() => null),
           ]);
 
@@ -330,14 +331,14 @@ async function fetchThPubgCatalog(): Promise<NormalizedProviderItem[]> {
   const keys = getProviderKeys();
   if (!keys.thApiKey) throw new Error('Supplier key is not set on the server');
   const now = new Date().toISOString();
-  const r = await fetchJsonWithTimeout(
-    `${keys.thBaseUrl}/products`,
+  const r = await thProxyService.thGamersRequestJson(
+    '/products',
     {
       method: 'GET',
       headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' },
     },
     15000,
-    true
+    { allowWhenNeedsWhitelist: true }
   );
 
   if (r.status !== 200) {
@@ -513,6 +514,54 @@ export function startPeriodicCatalogSync(): void {
   }, intervalMs);
   if (typeof syncTimer.unref === 'function') {
     syncTimer.unref();
+  }
+}
+
+let orderSyncTimer: NodeJS.Timeout | null = null;
+let orderSyncRunning = false;
+
+async function runAutomatedOrderCycle(): Promise<void> {
+  if (orderSyncRunning) return;
+  orderSyncRunning = true;
+  try {
+    // 1. Auto-dispatch any approved QUEUED non-manual orders that haven't been sent to a supplier yet
+    const pendingDispatch = await store.listPendingAutoDispatchOrders();
+    for (const item of pendingDispatch) {
+      await dispatchOrderToProvider(item.id, 'SYSTEM_AUTO', false).catch((err) => {
+        console.warn('[auto-dispatch] failed for order', item.id, err?.message || err);
+      });
+    }
+
+    // 2. Auto-sync status for all active dispatched orders (completes & refunds automatically)
+    const activeOrders = await store.listActiveDispatchedOrders();
+    for (const item of activeOrders) {
+      await syncProviderOrderStatus(item.id, 'SYSTEM_AUTO_SYNC').catch((err) => {
+        console.warn('[auto-sync] failed for order', item.id, err?.message || err);
+      });
+    }
+  } finally {
+    orderSyncRunning = false;
+  }
+}
+
+export function startPeriodicOrderStatusSync(): void {
+  if (orderSyncTimer) return;
+  const hasAny = () => {
+    const k = getProviderKeys();
+    return Boolean(k.ragnerApiKey || k.thApiKey || k.goribApiKey);
+  };
+  if (hasAny()) {
+    setTimeout(() => {
+      runAutomatedOrderCycle().catch(() => {});
+    }, 3000);
+  }
+  orderSyncTimer = setInterval(() => {
+    if (hasAny()) {
+      runAutomatedOrderCycle().catch(() => {});
+    }
+  }, 20_000);
+  if (typeof orderSyncTimer.unref === 'function') {
+    orderSyncTimer.unref();
   }
 }
 
@@ -916,27 +965,32 @@ async function attemptSingleProviderDispatch(
   errorMessage?: string;
 }> {
   const keys = getProviderKeys();
+  const isRedeemOrder = playerId === 'REDEEM_CODE' || order.requires_player_id === false;
   if (candidate.provider === 'TH_GAMER') {
     if (!keys.thApiKey) {
       return { ok: false, failoverEligible: true, errorMessage: 'TH Gamers key is not set on server.' };
     }
-    const r = await fetchJsonWithTimeout(
-      `${keys.thBaseUrl}/orders`,
+    const thBody: Record<string, unknown> = {
+      pid: candidate.externalSkuOrPid,
+      trxid: order.order_code,
+    };
+    if (!isRedeemOrder) thBody.userId = playerId;
+
+    const r = await thProxyService.thGamersRequestJson(
+      '/orders',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-API-Key': keys.thApiKey },
-        body: JSON.stringify({
-          pid: candidate.externalSkuOrPid,
-          userId: playerId,
-          trxid: order.order_code,
-        }),
+        body: JSON.stringify(thBody),
       },
       15000,
-      true
+      { isOrderPlacement: true }
     );
     const b = r.data || {};
     if (b.orderCreated) {
-      const codes = Array.isArray(b.codes) ? b.codes.map(String) : [];
+      const codes: string[] = [];
+      if (Array.isArray(b.codes)) codes.push(...b.codes.map(String).filter(Boolean));
+      else if (b.code || b.pin || b.voucher) codes.push(String(b.code || b.pin || b.voucher));
       return {
         ok: true,
         failoverEligible: false,
@@ -947,8 +1001,22 @@ async function attemptSingleProviderDispatch(
         deliveryCodes: codes,
       };
     }
-    const errText = String(b.error || `TH HTTP ${r.status}`);
+    const errText = String(b.error || b.message || `TH HTTP ${r.status}`);
+    const isProxyHold =
+      r.errorCode === 'NEEDS_WHITELIST' ||
+      r.errorCode === 'DEGRADED_NO_PROXY' ||
+      r.errorCode === 'PENDING_PROXY' ||
+      Boolean(r.transportError);
+    if (isProxyHold) {
+      await thProxyService.enqueueManualOrderIfNeeded({
+        orderId: order.id,
+        orderCode: order.order_code,
+        idempotencyKey: order.client_request_id || `${order.id}:TH_GAMER`,
+        reasonCode: r.errorCode || `HTTP_${r.status}`,
+      });
+    }
     const failoverEligible =
+      isProxyHold ||
       r.status === 409 ||
       errText.includes('STOCK') ||
       errText.includes('DISABLED') ||
@@ -973,7 +1041,7 @@ async function attemptSingleProviderDispatch(
         body: JSON.stringify({
           sku: candidate.externalSkuOrPid,
           quantity: 1,
-          fields: { player_id: playerId },
+          fields: isRedeemOrder ? {} : { player_id: playerId },
         }),
       },
       15000
@@ -985,12 +1053,14 @@ async function attemptSingleProviderDispatch(
       if (gStatus === 'partial' && Array.isArray(d.items)) {
         for (const it of d.items) {
           if (String(it.status).toLowerCase() === 'done') {
-            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String));
-            else if (it.code || it.voucher) codes.push(String(it.code || it.voucher));
+            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
+            else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
           }
         }
       } else if (Array.isArray(d.codes)) {
-        codes.push(...d.codes.map(String));
+        codes.push(...d.codes.map(String).filter(Boolean));
+      } else if (d.code || d.voucher || d.pin) {
+        codes.push(String(d.code || d.voucher || d.pin));
       }
       const refundedCents = toCents(d.refunded_usd || 0);
       return {
@@ -1038,7 +1108,7 @@ async function attemptSingleProviderDispatch(
       body: JSON.stringify({
         product_id: numericPid,
         qty: 1,
-        player_id: playerId,
+        ...(isRedeemOrder ? {} : { player_id: playerId }),
         ...(callbackUrl ? { callback_url: callbackUrl, callback_mode: 'events' } : {}),
       }),
     },
@@ -1046,13 +1116,19 @@ async function attemptSingleProviderDispatch(
   );
 
   if (r.status >= 200 && r.status < 300 && r.data?.success) {
+    const rd = r.data.data || {};
+    const codes: string[] = [];
+    if (Array.isArray(rd.codes)) codes.push(...rd.codes.map(String).filter(Boolean));
+    else if (Array.isArray(rd.serials)) codes.push(...rd.serials.map(String).filter(Boolean));
+    else if (rd.code || rd.pin || rd.voucher) codes.push(String(rd.code || rd.pin || rd.voucher));
     return {
       ok: true,
       failoverEligible: false,
-      providerOrderId: String(r.data.data.order_id),
-      providerStatus: String(r.data.data.status || 'PENDING'),
-      nextOrderStatus: r.data.data.status === 'COMPLETED' ? 'COMPLETED' : 'QUEUED',
-      costCents: toCents(r.data.data.price ?? candidate.costCents / 100),
+      providerOrderId: String(rd.order_id),
+      providerStatus: String(rd.status || 'PENDING'),
+      nextOrderStatus: rd.status === 'COMPLETED' ? 'COMPLETED' : 'QUEUED',
+      costCents: toCents(rd.price ?? candidate.costCents / 100),
+      deliveryCodes: codes,
     };
   }
 
@@ -1135,22 +1211,7 @@ async function _dispatchOrderToProviderUnlocked(
 
   let recordedProviderOrder = false;
   try {
-
-  // Verify and save player nickname before processing if enabled and not skipped for >2 IDs bulk batch
-  const isBulkOrder =
-    typeof order.client_request_id === 'string' &&
-    (/:\d+$/.test(order.client_request_id) || /:noname:\d+$/.test(order.client_request_id));
-  if (!isBulkOrder && order.enable_name_verification !== false && !order.player_nickname_enc) {
-    const rawPlayerId = safeDecrypt(order.player_id_enc);
-    if (rawPlayerId) {
-      const verified = await validatePlayerDirect(rawPlayerId, order.package_id).catch(() => null);
-      if (verified?.nickname) {
-        await store.updateOrderPlayerNickname(order.id, encrypt(verified.nickname));
-      }
-    }
-  }
-
-  const candidates = await getOrderedCandidates(order);
+    const candidates = await getOrderedCandidates(order);
   if (candidates.length === 0) {
     const now = new Date().toISOString();
     await store.recordOrderMoveToManual(
@@ -1209,18 +1270,20 @@ async function _dispatchOrderToProviderUnlocked(
       continue;
     }
 
-    // 2. Auto-fallback if supplier balance is low or below item cost
+    // 2. Auto-fallback ONLY if supplier balance cannot actually cover this item cost
+    // (lowBalance is a dashboard warning threshold and must NOT block affordable orders like $1.46 >= $0.88)
     const balInfo = balanceMap[candidate.provider];
-    if (
-      !forceOverride &&
+    const cannotAfford =
       balInfo.balanceCents !== null &&
-      (balInfo.lowBalance || (candidate.costCents > 0 && balInfo.balanceCents < candidate.costCents))
-    ) {
+      ((candidate.costCents > 0 && balInfo.balanceCents < candidate.costCents) ||
+        (candidate.costCents <= 0 && balInfo.balanceCents <= 0));
+    if (!forceOverride && cannotAfford) {
       sawLowBalance = true;
+      const costNote = candidate.costCents > 0 ? ` < $${(candidate.costCents / 100).toFixed(2)} cost` : '';
       attempts.push({
         provider: candidate.provider,
         sku: candidate.externalSkuOrPid,
-        error: `Low supplier balance ($${(balInfo.balanceCents / 100).toFixed(2)}) — falling back.`,
+        error: `Insufficient supplier balance ($${(balInfo.balanceCents! / 100).toFixed(2)}${costNote}) — falling back.`,
       });
       continue;
     }
@@ -1264,7 +1327,7 @@ async function _dispatchOrderToProviderUnlocked(
       }
 
       await logAudit({
-        actorType: 'ADMIN',
+        actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
         actorId: adminId,
         action: `ORDER_DISPATCHED_${candidate.provider}`,
         entityType: 'Order',
@@ -1369,17 +1432,21 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
   const keys = getProviderKeys();
   if (provider === 'TH_GAMER') {
     if (!keys.thApiKey) return { ok: false, message: 'TH Gamers key is not set on server.' };
-    const r = await fetchJsonWithTimeout(
-      `${keys.thBaseUrl}/orders/${encodeURIComponent(order.provider_order_id)}`,
+    const r = await thProxyService.thGamersRequestJson(
+      `/orders/${encodeURIComponent(order.provider_order_id)}`,
       { method: 'GET', headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' } },
       10000,
-      true
+      { allowWhenNeedsWhitelist: true }
     );
     if (r.status === 200 && r.data?.status) {
       const pStatus = String(r.data.status);
       const nextOrderStatus = pStatus === 'completed' ? 'COMPLETED' : pStatus === 'cancelled' ? 'CANCELLED' : 'QUEUED';
-      const deliveryEnc =
-        Array.isArray(r.data.codes) && r.data.codes.length > 0 ? encrypt(JSON.stringify(r.data.codes)) : null;
+      const thCodes: string[] = [];
+      if (Array.isArray(r.data.codes)) thCodes.push(...r.data.codes.map(String).filter(Boolean));
+      else if (r.data.code || r.data.pin || r.data.voucher) {
+        thCodes.push(String(r.data.code || r.data.pin || r.data.voucher));
+      }
+      const deliveryEnc = thCodes.length > 0 ? encrypt(JSON.stringify(thCodes)) : null;
       if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
         await store.recordOrderSyncUpdate({
           orderId: order.id,
@@ -1400,7 +1467,7 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       }
 
       await logAudit({
-        actorType: 'ADMIN',
+        actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
         actorId: adminId,
         action: 'ORDER_PROVIDER_SYNCED',
         entityType: 'Order',
@@ -1426,12 +1493,14 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       if (gStatus === 'partial' && Array.isArray(d.items)) {
         for (const it of d.items) {
           if (String(it.status).toLowerCase() === 'done') {
-            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String));
-            else if (it.code || it.voucher) codes.push(String(it.code || it.voucher));
+            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
+            else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
           }
         }
       } else if (Array.isArray(d.codes)) {
-        codes.push(...d.codes.map(String));
+        codes.push(...d.codes.map(String).filter(Boolean));
+      } else if (d.code || d.voucher || d.pin) {
+        codes.push(String(d.code || d.voucher || d.pin));
       }
       const nextOrderStatus =
         gStatus === 'completed' || gStatus === 'done' || gStatus === 'partial'
@@ -1467,7 +1536,7 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
       }
 
       await logAudit({
-        actorType: 'ADMIN',
+        actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
         actorId: adminId,
         action: 'ORDER_PROVIDER_SYNCED',
         entityType: 'Order',
@@ -1490,10 +1559,13 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
     const pStatus = String(r.data.data?.status || 'PENDING');
     const nextOrderStatus =
       pStatus === 'COMPLETED' ? 'COMPLETED' : pStatus === 'FAILED' || pStatus === 'CANCELED' ? 'CANCELLED' : 'QUEUED';
-    const deliveryEnc =
-      Array.isArray(r.data.data?.delivery) && r.data.data.delivery.length > 0
-        ? encrypt(JSON.stringify(r.data.data.delivery))
-        : null;
+    const rd = r.data.data || {};
+    const ragnerCodes: string[] = [];
+    if (Array.isArray(rd.delivery)) ragnerCodes.push(...rd.delivery.map(String).filter(Boolean));
+    else if (Array.isArray(rd.codes)) ragnerCodes.push(...rd.codes.map(String).filter(Boolean));
+    else if (Array.isArray(rd.serials)) ragnerCodes.push(...rd.serials.map(String).filter(Boolean));
+    else if (rd.code || rd.pin || rd.voucher) ragnerCodes.push(String(rd.code || rd.pin || rd.voucher));
+    const deliveryEnc = ragnerCodes.length > 0 ? encrypt(JSON.stringify(ragnerCodes)) : null;
     if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
       await store.recordOrderSyncUpdate({
         orderId: order.id,
@@ -1514,7 +1586,7 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
     }
 
     await logAudit({
-      actorType: 'ADMIN',
+      actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
       actorId: adminId,
       action: 'ORDER_PROVIDER_SYNCED',
       entityType: 'Order',

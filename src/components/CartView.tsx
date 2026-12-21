@@ -80,6 +80,7 @@ export function CartView({
   const [directScreenshotUrl, setDirectScreenshotUrl] = useState('');
   const [uploadingScreenshot, setUploadingScreenshot] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const reqIdRef = useRef<string>(generateReqId());
   const submittingRef = useRef(false);
 
@@ -96,12 +97,13 @@ export function CartView({
       totalQty: items.reduce((sum, i) => sum + i.quantity, 0),
       subtotal: items.reduce((sum, i) => sum + i.unitPrice * i.quantity, 0),
       nickname: items.find((i) => i.playerNickname)?.playerNickname || null,
-      canVerify: items.some((i) => i.enableNameVerification !== false),
+      isRedeemGroup: playerId === 'REDEEM_CODE',
+      canVerify: playerId !== 'REDEEM_CODE' && items.some((i) => i.enableNameVerification !== false && i.requiresPlayerId !== false),
     }));
   }, [cart]);
 
   const uniquePlayerIds = useMemo(
-    () => groupedByPlayer.map((g) => g.playerId),
+    () => groupedByPlayer.map((g) => g.playerId).filter((id) => id !== 'REDEEM_CODE'),
     [groupedByPlayer]
   );
   const totalOrdersCount = useMemo(
@@ -151,7 +153,7 @@ export function CartView({
     }
   }
 
-  async function handleCheckoutCart(e: FormEvent) {
+  function handleCheckoutCart(e: FormEvent) {
     e.preventDefault();
     if (submittingRef.current || cart.length === 0) return;
 
@@ -160,7 +162,13 @@ export function CartView({
       onNotify('error', 'Please upload your payment receipt screenshot before confirming.');
       return;
     }
+    setConfirmOpen(true);
+  }
 
+  async function executeCheckoutCart() {
+    if (submittingRef.current || cart.length === 0) return;
+
+    const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
     const activeMethodId =
       selectedPaymentMethodId && paymentMethods.some((m) => m.id === selectedPaymentMethodId)
         ? selectedPaymentMethodId
@@ -197,6 +205,7 @@ export function CartView({
 
       const placedOrders = res.orders && res.orders.length > 0 ? res.orders : [res.order];
       reqIdRef.current = generateReqId();
+      setConfirmOpen(false);
       setDirectScreenshotUrl('');
       onClearCart();
       await onOrderSuccess(placedOrders, Boolean(res.insufficientFallback));
@@ -274,7 +283,11 @@ export function CartView({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* LEFT: ITEMS */}
           <div className="lg:col-span-7 space-y-3">
-            {skipNameCheck ? (
+            {uniquePlayerIds.length === 0 ? (
+              <div className="px-3.5 py-2.5 text-[12px] text-[#BFDBFE] bg-[#2563EB]/10 border border-[#2563EB]/30 rounded-[4px]">
+                Redeem code items only — no Player ID required. Delivered codes will appear in your Orders tab.
+              </div>
+            ) : skipNameCheck ? (
               <div className="px-3.5 py-2.5 text-[12px] text-[#A1A1AA] bg-[#131417] border border-[#22242A] rounded-[4px]">
                 Player name check is skipped when more than 2 Player IDs ({uniquePlayerIds.length}) are in the cart. Double-check each ID before confirming.
               </div>
@@ -294,10 +307,18 @@ export function CartView({
                     <div className="px-4 py-3 border-b border-[#22242A] flex flex-wrap items-center justify-between gap-2 bg-[#16181D]">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="text-[11px] text-[#71717A]">Player ID</span>
-                          <span className="text-[13px] font-mono font-semibold text-[#FAFAFA]">
-                            {group.playerId}
-                          </span>
+                          {group.isRedeemGroup ? (
+                            <span className="text-[13px] font-semibold text-[#60A5FA]">
+                              Redeem Codes (No UID)
+                            </span>
+                          ) : (
+                            <>
+                              <span className="text-[11px] text-[#71717A]">Player ID</span>
+                              <span className="text-[13px] font-mono font-semibold text-[#FAFAFA]">
+                                {group.playerId}
+                              </span>
+                            </>
+                          )}
                           {(group.nickname || checkNotes[group.playerId]?.text) && !skipNameCheck && (
                             <span
                               className={`text-[11px] ${
@@ -408,7 +429,11 @@ export function CartView({
                     {cart.map((item) => (
                       <tr key={item.id} className="hover:bg-[#191B20]">
                         <td className="py-2.5 px-4">
-                          <div className="font-mono text-[12px] text-[#FAFAFA]">{item.playerId}</div>
+                          {item.playerId === 'REDEEM_CODE' ? (
+                            <div className="text-[12px] font-medium text-[#60A5FA]">Redeem Code</div>
+                          ) : (
+                            <div className="font-mono text-[12px] text-[#FAFAFA]">{item.playerId}</div>
+                          )}
                           {item.playerNickname && !skipNameCheck && (
                             <div className="text-[11px] text-[#4ADE80]">{item.playerNickname}</div>
                           )}
@@ -674,9 +699,102 @@ export function CartView({
             >
               {submitting
                 ? `Placing ${totalOrdersCount} Orders...`
-                : `Place ${totalOrdersCount} Order${totalOrdersCount === 1 ? '' : 's'} · ${formatPkr(cartTotalPkr)}`}
+                : `Review ${totalOrdersCount} Order${totalOrdersCount === 1 ? '' : 's'} · ${formatPkr(cartTotalPkr)}`}
             </button>
           </form>
+        </div>
+      )}
+
+      {/* FINAL CART ORDER CONFIRMATION POPUP */}
+      {confirmOpen && (
+        <div className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4">
+          <div className="w-full max-w-[460px] max-h-[90vh] overflow-y-auto bg-[#131417] border border-[#2A2D35] rounded-[6px] p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold text-[#FAFAFA]">Confirm Your Order</h3>
+                <p className="text-[12px] text-[#71717A] mt-0.5">
+                  Please check every UID, UC / package, and the total amount before confirming.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmOpen(false)}
+                className="text-[#71717A] hover:text-[#FAFAFA] disabled:opacity-40"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-[#0B0C0E] border border-[#22242A] rounded-[4px] divide-y divide-[#22242A] text-[13px]">
+              <div className="max-h-[220px] overflow-y-auto divide-y divide-[#22242A]">
+                {cart.map((item) => (
+                  <div key={item.id} className="px-3.5 py-2.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[#FAFAFA] truncate">
+                        {item.packageName}
+                        {item.quantity > 1 && (
+                          <span className="text-[#60A5FA] font-mono ml-1">× {item.quantity}</span>
+                        )}
+                      </div>
+                      {item.playerId === 'REDEEM_CODE' ? (
+                        <div className="text-[11px] text-[#60A5FA] mt-0.5">Redeem Code (No UID)</div>
+                      ) : (
+                        <div className="text-[12px] font-mono text-[#A1A1AA] mt-0.5">
+                          UID: <span className="text-[#FAFAFA]">{item.playerId}</span>
+                          {item.playerNickname && !skipNameCheck && (
+                            <span className="text-[#4ADE80] ml-1.5">({item.playerNickname})</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    <div className="font-mono tabular-nums text-[#FAFAFA] shrink-0">
+                      {formatPkr(item.unitPrice * item.quantity)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                <span className="text-[#8E929E]">Payment</span>
+                <span className="text-[#E4E4E7]">
+                  {user.customerType === 'REGULAR'
+                    ? 'Credit Ledger'
+                    : paymentMethod === 'DIRECT_PAYMENT_VERIFY'
+                      ? 'Direct Transfer'
+                      : 'Wallet Balance'}
+                </span>
+              </div>
+
+              <div className="px-3.5 py-3 flex items-baseline justify-between gap-3 bg-[#16181D]">
+                <span className="font-medium text-[#FAFAFA]">
+                  Total Amount ({totalOrdersCount} order{totalOrdersCount === 1 ? '' : 's'})
+                </span>
+                <span className="text-[18px] font-semibold font-mono tabular-nums text-[#4ADE80]">
+                  {formatPkr(cartTotalPkr)}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setConfirmOpen(false)}
+                className="h-9 px-3.5 text-[13px] text-[#A1A1AA] border border-[#2A2D35] hover:border-[#3A3E4A] rounded-[4px] disabled:opacity-40"
+              >
+                Back / Edit
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={executeCheckoutCart}
+                className="h-9 px-4 text-[13px] font-medium bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-50 text-white rounded-[4px]"
+              >
+                {submitting ? 'Placing Orders...' : 'Confirm & Place Order'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

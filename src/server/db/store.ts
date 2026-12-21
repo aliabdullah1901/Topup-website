@@ -9,12 +9,17 @@ import {
   type ProviderCode,
   type RoutingMode,
 } from '../utils/routing.ts';
+import mongoose from 'mongoose';
 import {
   AdminUserModel,
   AuditLogModel,
   CategoryModel,
   connectMongoose,
   CustomerModel,
+  DeviceAuditLogModel,
+  InvitationCodeModel,
+  isMongooseConnected,
+  ManualOrderQueueModel,
   OrderMessageModel,
   OrderModel,
   PackageModel,
@@ -23,6 +28,8 @@ import {
   ProviderCatalogItemModel,
   ProviderMappingModel,
   ProviderSyncStatusModel,
+  RegisteredDeviceModel,
+  RevokedSessionModel,
   WalletBalanceIntegrityModel,
   WalletTransactionModel,
   WebhookEventModel,
@@ -95,6 +102,22 @@ function isUniqueConstraintError(err: any): boolean {
   return err?.code === 11000 || msg.includes('duplicate key');
 }
 
+async function decrementUnpaidLedgerFloorZero(customerId: string, amount: number): Promise<void> {
+  if (amount <= 0) return;
+  // Standard atomic $inc avoids Mongoose updatePipeline compatibility issues across versions
+  const dec = await CustomerModel.findOneAndUpdate(
+    { _id: customerId, unpaidLedgerBalance: { $gte: amount } },
+    { $inc: { unpaidLedgerBalance: -amount } },
+    { returnDocument: 'after' }
+  );
+  if (!dec) {
+    await CustomerModel.updateOne(
+      { _id: customerId, unpaidLedgerBalance: { $gt: 0 } },
+      { $set: { unpaidLedgerBalance: 0 } }
+    );
+  }
+}
+
 async function seedMongooseDefaults(): Promise<void> {
   const now = new Date().toISOString();
   // Store starts empty by default (0 categories, 0 products) until Admin creates them.
@@ -124,6 +147,14 @@ export const store = {
     }
     await connectMongoose(env.mongodbUri);
     await seedMongooseDefaults();
+    try {
+      const fixed = await this.reconcileStuckCancelRefunds();
+      if (fixed > 0) {
+        console.info(`[db] Reconciled ${fixed} cancelled order refund(s) onto customer balances.`);
+      }
+    } catch (err: any) {
+      console.warn('[db] Could not reconcile stuck refunds on startup:', err?.message || err);
+    }
     console.info('[db] Connected to MongoDB via Mongoose.');
   },
 
@@ -394,9 +425,9 @@ export const store = {
       walletBalance: r.walletBalance,
       creditLimit: r.creditLimit,
       unpaidLedgerBalance: r.unpaidLedgerBalance,
-      hasActiveInvite: Boolean(r.inviteTokenHash && r.inviteExpiresAt && r.inviteExpiresAt > nowIso),
-      inviteVerified: r.inviteVerified !== false,
-      inviteExpiresAt: r.inviteExpiresAt,
+      hasActiveInvite: false,
+      inviteVerified: true,
+      inviteExpiresAt: null,
       createdAt: r.createdAt,
     }));
   },
@@ -492,7 +523,7 @@ export const store = {
     const updated = (await CustomerModel.findOneAndUpdate(
       { _id: customerId, unpaidLedgerBalance: { $gte: settleAmount } },
       { $inc: { unpaidLedgerBalance: -settleAmount } },
-      { new: true }
+      { returnDocument: 'after' }
     ).lean()) as any;
     if (!updated) throw new Error('NOTHING_TO_SETTLE');
     await this.syncWalletIntegrityFromDb(customerId);
@@ -519,14 +550,14 @@ export const store = {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId, walletBalance: { $gte: input.amount } },
           { $inc: { walletBalance: -input.amount } },
-          { new: true }
+          { returnDocument: 'after' }
         ).lean();
         if (!updated) throw new Error('INSUFFICIENT_BALANCE');
       } else {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId },
           { $inc: { walletBalance: input.amount } },
-          { new: true }
+          { returnDocument: 'after' }
         ).lean();
       }
     } else {
@@ -535,14 +566,14 @@ export const store = {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId, unpaidLedgerBalance: { $gte: input.amount } },
           { $inc: { unpaidLedgerBalance: -input.amount } },
-          { new: true }
+          { returnDocument: 'after' }
         ).lean();
         if (!updated) throw new Error('INSUFFICIENT_BALANCE');
       } else {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId },
           { $inc: { unpaidLedgerBalance: input.amount } },
-          { new: true }
+          { returnDocument: 'after' }
         ).lean();
       }
     }
@@ -726,6 +757,7 @@ export const store = {
         subtitle: r.subtitle || '',
         allowBulkIds: Boolean(r.allowBulkIds),
         enableNameVerification: verifyEnabled,
+        requiresPlayerId: r.requiresPlayerId !== false,
         notes: r.notes || '',
         updatedAt: r.updatedAt,
       };
@@ -772,6 +804,7 @@ export const store = {
       subtitle: p.subtitle || '',
       allowBulkIds: Boolean(p.allowBulkIds),
       enableNameVerification: p.enableNameVerification !== false,
+      requiresPlayerId: p.requiresPlayerId !== false,
       notes: p.notes || '',
       catActive,
     };
@@ -817,6 +850,7 @@ export const store = {
           subtitle: r.subtitle || '',
           allowBulkIds: Boolean(r.allowBulkIds),
           enableNameVerification: r.enableNameVerification !== false,
+          requiresPlayerId: r.requiresPlayerId !== false,
           priceGroupId: resolvedGroupId,
           priceGroupName: grp?.name || null,
           notes: r.notes || '',
@@ -841,6 +875,7 @@ export const store = {
     subtitle?: string | null;
     allowBulkIds?: boolean;
     enableNameVerification?: boolean;
+    requiresPlayerId?: boolean;
     notes: string | null;
     now: string;
   }) {
@@ -861,6 +896,7 @@ export const store = {
         subtitle: input.subtitle || '',
         allowBulkIds: Boolean(input.allowBulkIds),
         enableNameVerification: input.enableNameVerification !== false,
+        requiresPlayerId: input.requiresPlayerId !== false,
         notes: input.notes || '',
         updatedAt: input.now,
       });
@@ -886,6 +922,7 @@ export const store = {
       subtitle?: string;
       allowBulkIds?: boolean;
       enableNameVerification?: boolean;
+      requiresPlayerId?: boolean;
       notes: string;
       now: string;
     }
@@ -907,6 +944,7 @@ export const store = {
           subtitle: patch.subtitle ?? '',
           allowBulkIds: Boolean(patch.allowBulkIds),
           enableNameVerification: patch.enableNameVerification !== false,
+          requiresPlayerId: patch.requiresPlayerId !== false,
           notes: patch.notes,
           updatedAt: patch.now,
         },
@@ -914,14 +952,45 @@ export const store = {
     );
   },
 
-  async deletePackage(id: string): Promise<{ ok: boolean; reason?: 'NOT_FOUND' | 'IN_USE'; count?: number }> {
+  async deletePackage(
+    id: string
+  ): Promise<{ ok: boolean; reason?: 'NOT_FOUND' | 'ACTIVE_ORDERS'; count?: number; archivedOrders?: number }> {
     const existing = await this.findPackageById(id);
     if (!existing) return { ok: false, reason: 'NOT_FOUND' };
-    const cnt = await OrderModel.countDocuments({ packageId: id });
-    if (cnt > 0) return { ok: false, reason: 'IN_USE', count: cnt };
+
+    // Only block deletion if there are still in-flight orders actively being processed
+    const activeCount = await OrderModel.countDocuments({
+      packageId: id,
+      orderStatus: { $in: ['PENDING_PAYMENT', 'QUEUED', 'MANUAL_PROCESSING'] },
+    });
+    if (activeCount > 0) {
+      return { ok: false, reason: 'ACTIVE_ORDERS', count: activeCount };
+    }
+
+    // Preserve historical order display forever by snapshotting name & category before deleting
+    const pastOrdersCount = await OrderModel.countDocuments({ packageId: id });
+    if (pastOrdersCount > 0) {
+      await OrderModel.updateMany(
+        {
+          packageId: id,
+          $or: [{ packageNameSnapshot: null }, { packageNameSnapshot: { $exists: false } }],
+        },
+        {
+          $set: {
+            packageNameSnapshot: existing.name,
+            packageCategorySnapshot: existing.category || 'Archived',
+          },
+        }
+      );
+    }
+
+    await PriceGroupModel.updateMany(
+      { linkedPackageId: id },
+      { $set: { linkedPackageId: null, updatedAt: new Date().toISOString() } }
+    );
     await ProviderMappingModel.deleteMany({ catalogItemId: id });
     await PackageModel.deleteOne({ _id: id });
-    return { ok: true };
+    return { ok: true, archivedOrders: pastOrdersCount };
   },
 
   async publishSyncedItem(input: {
@@ -941,6 +1010,7 @@ export const store = {
     subtitle?: string | null;
     allowBulkIds?: boolean;
     enableNameVerification?: boolean;
+    requiresPlayerId?: boolean;
     notes: string | null;
     now: string;
   }) {
@@ -964,6 +1034,7 @@ export const store = {
       subtitle: input.subtitle || '',
       allowBulkIds: Boolean(input.allowBulkIds),
       enableNameVerification: input.enableNameVerification !== false,
+      requiresPlayerId: input.requiresPlayerId !== false,
       notes: input.notes || '',
       updatedAt: input.now,
     });
@@ -1404,10 +1475,7 @@ export const store = {
     if (!upd) throw new Error('ALREADY_REVIEWED');
     try {
       if (tx.type === 'PAYMENT_CLEAR') {
-        await CustomerModel.updateOne(
-          { _id: tx.customerId },
-          [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', tx.amount] }] } } }]
-        );
+        await decrementUnpaidLedgerFloorZero(tx.customerId, tx.amount);
       } else {
         await CustomerModel.updateOne({ _id: tx.customerId }, { $inc: { walletBalance: tx.amount } });
       }
@@ -1463,13 +1531,14 @@ export const store = {
         contact_enc: c.contactEnc || '',
         customer_type: c.customerType || 'NON_REGULAR',
         package_id: o.packageId,
-        package_name: p.name || '',
-        package_category: p.category || '',
+        package_name: p.name || o.packageNameSnapshot || 'Deleted Product',
+        package_category: p.category || o.packageCategorySnapshot || 'Archived',
         provider_ref: p.providerRef || '',
         preferred_provider: p.preferredProvider || null,
         min_margin_cents: p.minMarginCents || 0,
         routing_mode: p.routingMode || o.routingTarget,
         enable_name_verification: p.enableNameVerification !== false,
+        requires_player_id: p.requiresPlayerId !== false,
         player_id_enc: o.playerIdEnc,
         player_nickname_enc: o.playerNicknameEnc || null,
         unit_price_snapshot: o.unitPriceSnapshot,
@@ -1608,6 +1677,7 @@ export const store = {
       orderStatus = 'PENDING_PAYMENT';
     }
 
+    const pkgSnap = (await PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean()) as any;
     let doc: any;
     try {
       await this.syncWalletIntegrityFromDb(input.customerId);
@@ -1617,6 +1687,8 @@ export const store = {
         clientRequestId: input.clientRequestId,
         customerId: input.customerId,
         packageId: input.packageId,
+        packageNameSnapshot: pkgSnap?.name || null,
+        packageCategorySnapshot: pkgSnap?.category || null,
         playerIdEnc: input.playerIdEnc,
         playerNicknameEnc: input.playerNicknameEnc || null,
         unitPriceSnapshot: input.packagePrice,
@@ -1642,10 +1714,7 @@ export const store = {
         }
         await this.syncWalletIntegrityFromDb(input.customerId);
       } else if (debitedLedger) {
-        await CustomerModel.updateOne(
-          { _id: input.customerId },
-          [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', input.packagePrice] }] } } }]
-        );
+        await decrementUnpaidLedgerFloorZero(input.customerId, input.packagePrice);
         await this.syncWalletIntegrityFromDb(input.customerId);
       }
       throw createErr;
@@ -1755,11 +1824,90 @@ export const store = {
     );
   },
 
+  async listPendingAutoDispatchOrders(): Promise<Array<{ id: string }>> {
+    const docs = (await OrderModel.find({
+      paymentStatus: 'APPROVED',
+      orderStatus: 'QUEUED',
+      routingTarget: { $ne: 'MANUAL_DASHBOARD' },
+      providerOrderId: null,
+      providerStatus: { $ne: 'DISPATCHING' },
+    })
+      .sort({ createdAt: 1 })
+      .limit(50)
+      .select({ _id: 1 })
+      .lean()) as any[];
+    return docs.map((d) => ({ id: String(d._id) }));
+  },
+
+  async listActiveDispatchedOrders(): Promise<Array<{ id: string }>> {
+    const docs = (await OrderModel.find({
+      providerOrderId: { $nin: [null, ''] },
+      orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] },
+      providerStatus: { $ne: 'DISPATCHING' },
+    })
+      .sort({ updatedAt: 1 })
+      .limit(100)
+      .select({ _id: 1 })
+      .lean()) as any[];
+    return docs.map((d) => ({ id: String(d._id) }));
+  },
+
+  async reconcileStuckCancelRefunds(): Promise<number> {
+    // Repairs orders cancelled during the previous updatePipeline crash where the
+    // REFUND WalletTransaction row was written, but refundedUsd remained 0 and the
+    // customer's credit/wallet balance was never updated.
+    const stuckOrders = (await OrderModel.find({
+      orderStatus: 'CANCELLED',
+      paymentStatus: 'APPROVED',
+      $or: [{ refundedUsd: 0 }, { refundedUsd: null }, { refundedUsd: { $exists: false } }],
+    })
+      .limit(200)
+      .lean()) as any[];
+
+    let repaired = 0;
+    const now = new Date().toISOString();
+    for (const order of stuckOrders) {
+      const refundKey = `refund_${order._id}`;
+      const existingTx = (await WalletTransactionModel.findOne({
+        clientRequestId: refundKey,
+        type: 'REFUND',
+        status: 'APPROVED',
+      }).lean()) as any;
+      if (!existingTx) continue;
+
+      const refundAmount = Number(existingTx.amount || order.unitPriceSnapshot || 0);
+      if (refundAmount <= 0) continue;
+
+      const claimedFix = await OrderModel.findOneAndUpdate(
+        {
+          _id: order._id,
+          orderStatus: 'CANCELLED',
+          $or: [{ refundedUsd: 0 }, { refundedUsd: null }, { refundedUsd: { $exists: false } }],
+        },
+        { $set: { refundedUsd: refundAmount, updatedAt: now } }
+      );
+      if (!claimedFix) continue;
+
+      if (order.paymentMethod === 'WALLET_BALANCE') {
+        await CustomerModel.updateOne(
+          { _id: order.customerId },
+          { $inc: { walletBalance: refundAmount } }
+        );
+      } else if (order.paymentMethod === 'CREDIT_LEDGER') {
+        await decrementUnpaidLedgerFloorZero(order.customerId, refundAmount);
+      }
+      await this.syncWalletIntegrityFromDb(order.customerId);
+      repaired += 1;
+    }
+    return repaired;
+  },
+
   async updateOrderStatusAtomic(
     orderId: string,
     orderStatus: string,
     notes: string | undefined,
-    adminId: string
+    adminId: string,
+    deliveryCodesEnc?: string | null
   ) {
     const now = new Date().toISOString();
     const order = (await OrderModel.findById(orderId).lean()) as any;
@@ -1778,7 +1926,7 @@ export const store = {
       const claimed = (await OrderModel.findOneAndUpdate(
         { _id: orderId, orderStatus: { $ne: 'CANCELLED' } },
         { $set: { orderStatus: 'CANCELLED', adminNotesEnc: notesEnc, updatedAt: now } },
-        { new: true }
+        { returnDocument: 'after' }
       ).lean()) as any;
 
       if (!claimed) {
@@ -1822,22 +1970,25 @@ export const store = {
           }
 
           if (refundClaimed) {
-            if (claimed.paymentMethod === 'WALLET_BALANCE') {
-              await CustomerModel.updateOne(
-                { _id: claimed.customerId },
-                { $inc: { walletBalance: refundAmount } }
+            try {
+              if (claimed.paymentMethod === 'WALLET_BALANCE') {
+                await CustomerModel.updateOne(
+                  { _id: claimed.customerId },
+                  { $inc: { walletBalance: refundAmount } }
+                );
+              } else if (claimed.paymentMethod === 'CREDIT_LEDGER') {
+                await decrementUnpaidLedgerFloorZero(claimed.customerId, refundAmount);
+              }
+              await OrderModel.updateOne(
+                { _id: claimed._id },
+                { $set: { refundedUsd: (claimed.refundedUsd || 0) + refundAmount, updatedAt: now } }
               );
-            } else if (claimed.paymentMethod === 'CREDIT_LEDGER') {
-              await CustomerModel.updateOne(
-                { _id: claimed.customerId },
-                [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', refundAmount] }] } } }]
-              );
+              await this.syncWalletIntegrityFromDb(claimed.customerId);
+            } catch (refundApplyErr) {
+              // Remove the claimed refund ledger row so a retry can cleanly apply the balance update
+              await WalletTransactionModel.deleteOne({ _id: txId }).catch(() => {});
+              throw refundApplyErr;
             }
-            await OrderModel.updateOne(
-              { _id: claimed._id },
-              { $set: { refundedUsd: (claimed.refundedUsd || 0) + refundAmount, updatedAt: now } }
-            );
-            await this.syncWalletIntegrityFromDb(claimed.customerId);
 
             await OrderMessageModel.create({
               _id: uuidv4(),
@@ -1863,10 +2014,19 @@ export const store = {
       return hydrated;
     }
 
+    const updateFields: Record<string, unknown> = {
+      orderStatus,
+      adminNotesEnc: notesEnc,
+      updatedAt: now,
+    };
+    if (deliveryCodesEnc !== undefined) {
+      updateFields.deliveryCodesEnc = deliveryCodesEnc;
+    }
+
     const updatedDoc = (await OrderModel.findByIdAndUpdate(
       orderId,
-      { $set: { orderStatus, adminNotesEnc: notesEnc, updatedAt: now } },
-      { new: true }
+      { $set: updateFields },
+      { returnDocument: 'after' }
     ).lean()) as any;
     const [hydrated] = await this._hydrateMongoOrders([updatedDoc]);
     return hydrated;
@@ -1970,10 +2130,7 @@ export const store = {
     if (order.payment_method === 'WALLET_BALANCE') {
       await CustomerModel.updateOne({ _id: order.customer_id }, { $inc: { walletBalance: cappedRefund } });
     } else if (order.payment_method === 'CREDIT_LEDGER') {
-      await CustomerModel.updateOne(
-        { _id: order.customer_id },
-        [{ $set: { unpaidLedgerBalance: { $max: [0, { $subtract: ['$unpaidLedgerBalance', cappedRefund] }] } } }]
-      );
+      await decrementUnpaidLedgerFloorZero(order.customer_id, cappedRefund);
     }
     await OrderModel.updateOne(
       { _id: order.id },
@@ -2517,5 +2674,518 @@ export const store = {
         { $set: { linkedPackageId: null, updatedAt: now } }
       ),
     ]);
+  },
+
+  // -------------------------------------------------------------------------
+  // DEVICE INVITATION CODES & REGISTERED DEVICES
+  // -------------------------------------------------------------------------
+  async logDeviceAudit(input: {
+    action: string;
+    userId?: string | null;
+    adminId?: string | null;
+    deviceId?: string | null;
+    inviteCodeId?: string | null;
+    reason?: string;
+  }): Promise<void> {
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000); // 60-day TTL
+    await DeviceAuditLogModel.create({
+      _id: uuidv4(),
+      action: input.action,
+      userId: input.userId || null,
+      adminId: input.adminId || null,
+      deviceId: input.deviceId || null,
+      inviteCodeId: input.inviteCodeId || null,
+      reason: (input.reason || '').slice(0, 240),
+      createdAt: now.toISOString(),
+      expiresAt,
+    });
+  },
+
+  async createInvitationCode(input: {
+    id: string;
+    codeHash: string;
+    codeHint: string;
+    label: string;
+    maxDevices: number;
+    expiresAt: string | null;
+    createdBy: string;
+  }) {
+    const now = new Date().toISOString();
+    const doc = await InvitationCodeModel.create({
+      _id: input.id,
+      codeHash: input.codeHash,
+      codeHint: input.codeHint,
+      label: input.label,
+      maxDevices: input.maxDevices,
+      usedCount: 0,
+      isActive: true,
+      expiresAt: input.expiresAt,
+      createdBy: input.createdBy,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      id: doc._id,
+      codeHint: doc.codeHint,
+      label: doc.label,
+      maxDevices: doc.maxDevices,
+      usedCount: doc.usedCount,
+      isActive: doc.isActive,
+      expiresAt: doc.expiresAt,
+      createdBy: doc.createdBy,
+      createdAt: doc.createdAt,
+    };
+  },
+
+  async listInvitationCodes() {
+    const rows = (await InvitationCodeModel.find({}).sort({ createdAt: -1 }).limit(200).lean()) as any[];
+    return rows.map((r) => ({
+      id: r._id,
+      codeHint: r.codeHint || '',
+      label: r.label || '',
+      maxDevices: Number(r.maxDevices || 1),
+      usedCount: Number(r.usedCount || 0),
+      isActive: Boolean(r.isActive),
+      expiresAt: r.expiresAt || null,
+      createdBy: r.createdBy,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    }));
+  },
+
+  async revokeInvitationCode(id: string, adminId: string): Promise<boolean> {
+    const res = await InvitationCodeModel.findOneAndUpdate(
+      { _id: id },
+      { $set: { isActive: false, updatedAt: new Date().toISOString() } },
+      { returnDocument: 'after' }
+    );
+    if (!res) return false;
+    await this.logDeviceAudit({
+      action: 'INVITE_CODE_REVOKED',
+      adminId,
+      inviteCodeId: id,
+      reason: 'Revoked by admin',
+    });
+    return true;
+  },
+
+  async deleteInvitationCode(id: string, adminId: string): Promise<boolean> {
+    const deleted = (await InvitationCodeModel.findOneAndDelete({ _id: id }).lean()) as any;
+    if (!deleted) return false;
+    await this.logDeviceAudit({
+      action: 'INVITE_CODE_DELETED',
+      adminId,
+      inviteCodeId: id,
+      reason: `Deleted by admin (${deleted.label || 'Invite'} ••••${deleted.codeHint || ''}, used ${Number(deleted.usedCount || 0)}/${Number(deleted.maxDevices || 1)})`,
+    });
+    return true;
+  },
+
+  async findDeviceForUser(userId: string, deviceId: string) {
+    const row = (await RegisteredDeviceModel.findOne({ userId, deviceId }).lean()) as any;
+    if (!row) return null;
+    return {
+      id: row._id,
+      userId: row.userId,
+      deviceId: row.deviceId,
+      deviceLabel: row.deviceLabel || 'Browser Device',
+      inviteCodeId: row.inviteCodeId || null,
+      status: row.status as 'ACTIVE' | 'REVOKED',
+      tokenVersion: Number(row.tokenVersion || 1),
+      lastSeenAt: row.lastSeenAt,
+      revokedAt: row.revokedAt || null,
+      revokedBy: row.revokedBy || null,
+      revokeReason: row.revokeReason || null,
+      createdAt: row.createdAt,
+    };
+  },
+
+  async touchDeviceLastSeen(userId: string, deviceId: string): Promise<void> {
+    await RegisteredDeviceModel.updateOne(
+      { userId, deviceId, status: 'ACTIVE' },
+      { $set: { lastSeenAt: new Date().toISOString() } }
+    );
+  },
+
+  async isSessionJtiRevoked(jti: string): Promise<boolean> {
+    if (!jti || !isMongooseConnected()) return false;
+    const found = await RevokedSessionModel.findById(jti).select({ _id: 1 }).lean();
+    return Boolean(found);
+  },
+
+  async revokeSessionJti(jti: string, userId: string, deviceId: string | null, reason: string): Promise<void> {
+    if (!jti || !isMongooseConnected()) return;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 13 * 60 * 60 * 1000); // Slightly longer than 12h JWT TTL
+    await RevokedSessionModel.updateOne(
+      { _id: jti },
+      {
+        $setOnInsert: {
+          _id: jti,
+          userId,
+          deviceId,
+          reason,
+          createdAt: now.toISOString(),
+          expiresAt,
+        },
+      },
+      { upsert: true }
+    );
+  },
+
+  async registerDeviceWithInvite(input: {
+    userId: string;
+    deviceId: string;
+    deviceLabel: string;
+    codeHash: string;
+  }): Promise<
+    | { ok: true; alreadyRegistered: boolean; device: { id: string; deviceId: string; tokenVersion: number; status: 'ACTIVE' } }
+    | { ok: false; code: 'INVALID_INVITE' | 'INVITE_REVOKED' | 'INVITE_EXPIRED' | 'INVITE_EXHAUSTED' | 'DEVICE_REVOKED'; message: string }
+  > {
+    const nowIso = new Date().toISOString();
+
+    // Idempotent check: same userId + deviceId already active -> do NOT consume quota again
+    const existing = (await RegisteredDeviceModel.findOne({
+      userId: input.userId,
+      deviceId: input.deviceId,
+    }).lean()) as any;
+    if (existing) {
+      if (existing.status === 'ACTIVE') {
+        await RegisteredDeviceModel.updateOne(
+          { _id: existing._id },
+          { $set: { lastSeenAt: nowIso, updatedAt: nowIso } }
+        );
+        return {
+          ok: true,
+          alreadyRegistered: true,
+          device: {
+            id: existing._id,
+            deviceId: existing.deviceId,
+            tokenVersion: Number(existing.tokenVersion || 1),
+            status: 'ACTIVE',
+          },
+        };
+      }
+      // If previously revoked, require a valid fresh invite code to re-activate below
+    }
+
+    const invite = (await InvitationCodeModel.findOne({ codeHash: input.codeHash }).lean()) as any;
+    if (!invite) {
+      return { ok: false, code: 'INVALID_INVITE', message: 'Invalid invitation code.' };
+    }
+    if (!invite.isActive) {
+      return { ok: false, code: 'INVITE_REVOKED', message: 'This invitation code has been revoked.' };
+    }
+    if (invite.expiresAt && invite.expiresAt < nowIso) {
+      return { ok: false, code: 'INVITE_EXPIRED', message: 'This invitation code has expired.' };
+    }
+
+    // Atomic quota consumption using conditional $inc (works across standalone & replica sets)
+    const consumed = (await InvitationCodeModel.findOneAndUpdate(
+      {
+        _id: invite._id,
+        isActive: true,
+        $expr: { $lt: ['$usedCount', '$maxDevices'] },
+      },
+      { $inc: { usedCount: 1 }, $set: { updatedAt: nowIso } },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+
+    if (!consumed) {
+      return {
+        ok: false,
+        code: 'INVITE_EXHAUSTED',
+        message: 'This invitation code has reached its device limit.',
+      };
+    }
+
+    try {
+      let deviceRecord: any;
+      if (existing) {
+        deviceRecord = await RegisteredDeviceModel.findOneAndUpdate(
+          { _id: existing._id },
+          {
+            $set: {
+              status: 'ACTIVE',
+              inviteCodeId: invite._id,
+              deviceLabel: input.deviceLabel,
+              lastSeenAt: nowIso,
+              revokedAt: null,
+              revokedBy: null,
+              revokeReason: null,
+              updatedAt: nowIso,
+            },
+            $inc: { tokenVersion: 1 },
+          },
+          { returnDocument: 'after' }
+        );
+      } else {
+        deviceRecord = await RegisteredDeviceModel.create({
+          _id: uuidv4(),
+          userId: input.userId,
+          deviceId: input.deviceId,
+          deviceLabel: input.deviceLabel,
+          inviteCodeId: invite._id,
+          status: 'ACTIVE',
+          tokenVersion: 1,
+          lastSeenAt: nowIso,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+      }
+
+      await this.logDeviceAudit({
+        action: existing ? 'DEVICE_REACTIVATED' : 'DEVICE_REGISTERED',
+        userId: input.userId,
+        deviceId: input.deviceId,
+        inviteCodeId: invite._id,
+        reason: input.deviceLabel,
+      });
+
+      return {
+        ok: true,
+        alreadyRegistered: false,
+        device: {
+          id: deviceRecord._id,
+          deviceId: deviceRecord.deviceId,
+          tokenVersion: Number(deviceRecord.tokenVersion || 1),
+          status: 'ACTIVE',
+        },
+      };
+    } catch (err) {
+      // Roll back quota consumption on duplicate race or unexpected write failure
+      await InvitationCodeModel.updateOne(
+        { _id: invite._id, usedCount: { $gt: 0 } },
+        { $inc: { usedCount: -1 } }
+      );
+      if (isUniqueConstraintError(err)) {
+        const racer = (await RegisteredDeviceModel.findOne({
+          userId: input.userId,
+          deviceId: input.deviceId,
+          status: 'ACTIVE',
+        }).lean()) as any;
+        if (racer) {
+          return {
+            ok: true,
+            alreadyRegistered: true,
+            device: {
+              id: racer._id,
+              deviceId: racer.deviceId,
+              tokenVersion: Number(racer.tokenVersion || 1),
+              status: 'ACTIVE',
+            },
+          };
+        }
+      }
+      throw err;
+    }
+  },
+
+  async listRegisteredDevices(query?: { search?: string; status?: string }) {
+    const filter: Record<string, any> = {};
+    if (query?.status === 'ACTIVE' || query?.status === 'REVOKED') {
+      filter.status = query.status;
+    }
+    const rows = (await RegisteredDeviceModel.find(filter).sort({ createdAt: -1 }).limit(300).lean()) as any[];
+    const userIds = Array.from(new Set(rows.map((r) => r.userId)));
+    const users = (await CustomerModel.find({ _id: { $in: userIds } })
+      .select({ _id: 1, displayNameEnc: 1, contactEnc: 1 })
+      .lean()) as any[];
+    const userMap = new Map(
+      users.map((u) => [
+        u._id,
+        {
+          displayName: safeDecrypt(u.displayNameEnc),
+          contact: safeDecrypt(u.contactEnc),
+        },
+      ])
+    );
+
+    const search = (query?.search || '').trim().toLowerCase();
+    return rows
+      .map((r) => {
+        const u = userMap.get(r.userId);
+        return {
+          id: r._id,
+          userId: r.userId,
+          customerName: u?.displayName || 'Unknown',
+          customerContact: u?.contact || '',
+          deviceId: r.deviceId,
+          deviceLabel: r.deviceLabel || 'Browser Device',
+          inviteCodeId: r.inviteCodeId || null,
+          status: r.status as 'ACTIVE' | 'REVOKED',
+          tokenVersion: Number(r.tokenVersion || 1),
+          lastSeenAt: r.lastSeenAt,
+          revokedAt: r.revokedAt || null,
+          revokedBy: r.revokedBy || null,
+          revokeReason: r.revokeReason || null,
+          createdAt: r.createdAt,
+        };
+      })
+      .filter((item) => {
+        if (!search) return true;
+        return (
+          item.customerName.toLowerCase().includes(search) ||
+          item.customerContact.toLowerCase().includes(search) ||
+          item.deviceId.toLowerCase().includes(search) ||
+          item.deviceLabel.toLowerCase().includes(search)
+        );
+      });
+  },
+
+  async revokeRegisteredDevice(input: {
+    id: string;
+    adminId: string;
+    reason: string;
+    releaseQuota: boolean;
+  }): Promise<{ ok: true; deviceId: string; userId: string } | { ok: false; error: string }> {
+    const nowIso = new Date().toISOString();
+    const device = (await RegisteredDeviceModel.findById(input.id).lean()) as any;
+    if (!device) {
+      return { ok: false, error: 'DEVICE_NOT_FOUND' };
+    }
+
+    const updated = (await RegisteredDeviceModel.findOneAndUpdate(
+      { _id: input.id, status: 'ACTIVE' },
+      {
+        $set: {
+          status: 'REVOKED',
+          revokedAt: nowIso,
+          revokedBy: input.adminId,
+          revokeReason: input.reason,
+          updatedAt: nowIso,
+        },
+        $inc: { tokenVersion: 1 },
+      },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+
+    if (!updated) {
+      return { ok: true, deviceId: device.deviceId, userId: device.userId };
+    }
+
+    if (input.releaseQuota && device.inviteCodeId) {
+      await InvitationCodeModel.updateOne(
+        { _id: device.inviteCodeId, usedCount: { $gt: 0 } },
+        { $inc: { usedCount: -1 }, $set: { updatedAt: nowIso } }
+      );
+    }
+
+    await this.logDeviceAudit({
+      action: input.releaseQuota ? 'DEVICE_REVOKED_QUOTA_RELEASED' : 'DEVICE_REVOKED',
+      userId: device.userId,
+      adminId: input.adminId,
+      deviceId: device.deviceId,
+      inviteCodeId: device.inviteCodeId || null,
+      reason: input.reason,
+    });
+
+    return { ok: true, deviceId: device.deviceId, userId: device.userId };
+  },
+
+  async listDeviceAuditLogs(limit = 100) {
+    const safeLimit = Math.min(Math.max(limit, 1), 200);
+    const rows = (await DeviceAuditLogModel.find({}).sort({ createdAt: -1 }).limit(safeLimit).lean()) as any[];
+    return rows.map((r) => ({
+      id: r._id,
+      action: r.action,
+      userId: r.userId || null,
+      adminId: r.adminId || null,
+      deviceId: r.deviceId || null,
+      inviteCodeId: r.inviteCodeId || null,
+      reason: r.reason || '',
+      createdAt: r.createdAt,
+    }));
+  },
+
+  // -------------------------------------------------------------------------
+  // MANUAL ORDER QUEUE (PROXY FAILOVER)
+  // -------------------------------------------------------------------------
+  async listManualOrderQueue(limit = 50) {
+    const rows = (await ManualOrderQueueModel.find({})
+      .sort({ createdAt: -1 })
+      .limit(Math.min(limit, 100))
+      .lean()) as any[];
+    return rows.map((r) => ({
+      id: r._id,
+      orderId: r.orderId,
+      orderCode: r.orderCode,
+      provider: r.provider,
+      reasonCode: r.reasonCode,
+      attemptedProxyIps: Array.isArray(r.attemptedProxyIps) ? r.attemptedProxyIps : [],
+      status: r.status,
+      createdAt: r.createdAt,
+      resolvedAt: r.resolvedAt || null,
+    }));
+  },
+
+  async resolveManualQueueByOrderId(orderId: string): Promise<void> {
+    if (!isMongooseConnected()) return;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 21 * 24 * 60 * 60 * 1000); // TTL 21 days after resolution
+    await ManualOrderQueueModel.updateMany(
+      { orderId, status: 'pending_manual_processing' },
+      { $set: { status: 'resolved', resolvedAt: now.toISOString(), expiresAt } }
+    );
+  },
+
+  // -------------------------------------------------------------------------
+  // STORAGE & MEMORY TELEMETRY (ADMIN ONLY)
+  // -------------------------------------------------------------------------
+  async getDbStorageStats() {
+    const mem = process.memoryUsage();
+    const memory = {
+      rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
+      heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
+      heapTotalMb: Number((mem.heapTotal / (1024 * 1024)).toFixed(1)),
+      maxMemoryMb: env.maxMemoryMb,
+    };
+
+    if (!isMongooseConnected() || !mongoose.connection.db) {
+      return {
+        connected: false,
+        dataSizeMb: 0,
+        storageSizeMb: 0,
+        indexSizeMb: 0,
+        totalUsedMb: 0,
+        limitMb: env.dbStorageLimitMb,
+        usagePercent: 0,
+        warning: false,
+        memory,
+      };
+    }
+
+    try {
+      const stats = await mongoose.connection.db.stats();
+      const dataSizeMb = Number(((stats.dataSize || 0) / (1024 * 1024)).toFixed(2));
+      const storageSizeMb = Number(((stats.storageSize || 0) / (1024 * 1024)).toFixed(2));
+      const indexSizeMb = Number(((stats.indexSize || 0) / (1024 * 1024)).toFixed(2));
+      const totalUsedMb = Number((storageSizeMb + indexSizeMb).toFixed(2));
+      const usagePercent = Number(((totalUsedMb / env.dbStorageLimitMb) * 100).toFixed(1));
+      return {
+        connected: true,
+        dataSizeMb,
+        storageSizeMb,
+        indexSizeMb,
+        totalUsedMb,
+        limitMb: env.dbStorageLimitMb,
+        usagePercent,
+        warning: usagePercent >= 75,
+        memory,
+      };
+    } catch {
+      return {
+        connected: true,
+        dataSizeMb: 0,
+        storageSizeMb: 0,
+        indexSizeMb: 0,
+        totalUsedMb: 0,
+        limitMb: env.dbStorageLimitMb,
+        usagePercent: 0,
+        warning: false,
+        memory,
+      };
+    }
   },
 };

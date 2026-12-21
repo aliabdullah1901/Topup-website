@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { CreditCard, Download, ImagePlus, MessageSquare, QrCode, RefreshCw, Search, Send, X } from 'lucide-react';
-import { apiFetch, ApiError, apiUrl, formatPkr, formatTimestamp, formatUsd } from '../../lib/api';
+import { apiFetch, ApiError, apiUrl, formatPkr, formatTimestamp, formatUsd, getAuthHeaders } from '../../lib/api';
 import type {
   AdminOrder,
   OrderMessage,
@@ -41,6 +41,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     order: AdminOrder;
     targetStatus: OrderStatus;
     notes: string;
+    deliveryCodesText: string;
   } | null>(null);
   const [overrideConfirm, setOverrideConfirm] = useState<{
     orderId: string;
@@ -188,7 +189,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     try {
       const res = await fetch(apiUrl(`/api/v1/admin/orders/${orderId}/qr-login/preview?v=1`), {
         credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: { 'X-Requested-With': 'XMLHttpRequest', ...getAuthHeaders() },
       });
       if (!res.ok) throw new Error('QR unavailable');
       const blob = await res.blob();
@@ -199,12 +200,17 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     }
   }
 
-  async function updateOrderStatus(orderId: string, orderStatus: OrderStatus, notes?: string) {
+  async function updateOrderStatus(
+    orderId: string,
+    orderStatus: OrderStatus,
+    notes?: string,
+    deliveryCodes?: string[]
+  ) {
     setBusyId(orderId);
     try {
       await apiFetch(`/api/v1/admin/orders/${orderId}/status`, {
         method: 'PATCH',
-        body: JSON.stringify({ orderStatus, notes }),
+        body: JSON.stringify({ orderStatus, notes, deliveryCodes }),
       });
       setNoteModalOrder(null);
       onNotify('success', `Order updated to ${formatLabel(orderStatus)}.`);
@@ -263,7 +269,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     try {
       const res = await fetch(apiUrl(`/api/v1/admin/export/orders?format=${format}`), {
         credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+        headers: { 'X-Requested-With': 'XMLHttpRequest', ...getAuthHeaders() },
       });
       if (!res.ok) throw new Error('Export failed');
       const blob = await res.blob();
@@ -442,7 +448,16 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                     </td>
                     <td className="py-2.5 px-3">
                       <div className="text-[#F4F4F5]">{o.packageName}</div>
-                      <div className="font-mono text-[11px] text-[#8E929E]">PID: {o.playerId}</div>
+                      {o.playerId === 'REDEEM_CODE' ? (
+                        <div className="text-[11px] text-[#60A5FA] font-medium">Redeem Code (No UID)</div>
+                      ) : (
+                        <div className="font-mono text-[11px] text-[#8E929E]">PID: {o.playerId}</div>
+                      )}
+                      {o.deliveryCodes && o.deliveryCodes.length > 0 && (
+                        <div className="text-[11px] font-mono text-[#4ADE80] mt-0.5 max-w-[230px] truncate" title={o.deliveryCodes.join('\n')}>
+                          Code{o.deliveryCodes.length > 1 ? `s (${o.deliveryCodes.length})` : ''}: {o.deliveryCodes[0]}
+                        </div>
+                      )}
                       {o.playerNickname && (
                         <div className="text-[11px] text-[#4ADE80]">Player: {o.playerNickname}</div>
                       )}
@@ -535,6 +550,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                                 order: o,
                                 targetStatus: 'COMPLETED',
                                 notes: o.adminNotes || '',
+                                deliveryCodesText: (o.deliveryCodes || []).join('\n'),
                               })
                             }
                             className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10 whitespace-nowrap"
@@ -551,6 +567,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                                 order: o,
                                 targetStatus: 'CANCELLED',
                                 notes: o.adminNotes || '',
+                                deliveryCodesText: '',
                               })
                             }
                             className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#F87171] hover:bg-[#EF4444]/10 whitespace-nowrap"
@@ -774,9 +791,28 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
             <p className="text-[12px] text-[#8E929E] mb-4 font-mono">
               {noteModalOrder.order.orderCode} · {noteModalOrder.order.packageName}
             </p>
+            {noteModalOrder.targetStatus === 'COMPLETED' && (
+              <div className="mb-3">
+                <label className="block text-[12px] text-[#A1A5B0] mb-1.5">
+                  Redeem / Voucher Code{noteModalOrder.order.playerId === 'REDEEM_CODE' ? ' (Shown to Customer)' : ' (Optional)'}
+                </label>
+                <textarea
+                  rows={3}
+                  value={noteModalOrder.deliveryCodesText}
+                  onChange={(e) =>
+                    setNoteModalOrder({ ...noteModalOrder, deliveryCodesText: e.target.value })
+                  }
+                  placeholder="Paste redeem code(s), one per line..."
+                  className="w-full p-2.5 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#4ADE80] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
+                />
+                <p className="text-[11px] text-[#8E929E] mt-1">
+                  Codes saved here are encrypted and shown to the customer with a Copy button.
+                </p>
+              </div>
+            )}
             <label className="block text-[12px] text-[#A1A5B0] mb-1.5">Note (Optional)</label>
             <textarea
-              rows={3}
+              rows={2}
               value={noteModalOrder.notes}
               onChange={(e) => setNoteModalOrder({ ...noteModalOrder, notes: e.target.value })}
               placeholder="Delivery reference or cancellation reason..."
@@ -793,13 +829,21 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
               <button
                 type="button"
                 disabled={busyId === noteModalOrder.order.id}
-                onClick={() =>
+                onClick={() => {
+                  const codes =
+                    noteModalOrder.targetStatus === 'COMPLETED'
+                      ? noteModalOrder.deliveryCodesText
+                          .split('\n')
+                          .map((line) => line.trim())
+                          .filter(Boolean)
+                      : undefined;
                   updateOrderStatus(
                     noteModalOrder.order.id,
                     noteModalOrder.targetStatus,
-                    noteModalOrder.notes.trim() || undefined
-                  )
-                }
+                    noteModalOrder.notes.trim() || undefined,
+                    codes && codes.length > 0 ? codes : undefined
+                  );
+                }}
                 className={`h-8 px-3 text-[12px] font-medium text-white rounded-[4px] ${
                   noteModalOrder.targetStatus === 'COMPLETED'
                     ? 'bg-[#16A34A] hover:bg-[#15803D]'

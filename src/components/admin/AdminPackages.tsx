@@ -23,6 +23,7 @@ interface PackageDraft {
   isAvailable: boolean;
   allowBulkIds: boolean;
   enableNameVerification: boolean;
+  requiresPlayerId: boolean;
   routingMode: RoutingMode;
   priceGroupId: string;
   preferredProvider: string;
@@ -65,6 +66,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
   const [newProviderRef, setNewProviderRef] = useState('');
   const [newAllowBulkIds, setNewAllowBulkIds] = useState(false);
   const [newEnableNameVerify, setNewEnableNameVerify] = useState(true);
+  const [newRequiresPlayerId, setNewRequiresPlayerId] = useState(true);
   const [uploadingNew, setUploadingNew] = useState(false);
   const [creating, setCreating] = useState(false);
 
@@ -98,6 +100,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
           isAvailable: p.isAvailable,
           allowBulkIds: Boolean(p.allowBulkIds),
           enableNameVerification: p.enableNameVerification !== false,
+          requiresPlayerId: p.requiresPlayerId !== false,
           routingMode: p.routingMode,
           priceGroupId: resolvedGroupId,
           preferredProvider: p.preferredProvider || '',
@@ -198,8 +201,9 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
             imageUrl: d.imageUrl.trim(),
             minMarginCents: Math.max(0, Math.round(marginNum * 100)),
             isAvailable: d.isAvailable,
-            allowBulkIds: d.allowBulkIds,
-            enableNameVerification: d.enableNameVerification,
+            allowBulkIds: d.requiresPlayerId ? d.allowBulkIds : false,
+            enableNameVerification: d.requiresPlayerId ? d.enableNameVerification : false,
+            requiresPlayerId: d.requiresPlayerId,
             routingMode: d.routingMode,
             priceGroupId: targetGroupId,
             preferredProvider: (d.preferredProvider || null) as ProviderCode | null,
@@ -236,8 +240,17 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
   async function handleDelete(pkg: AdminPackage) {
     setDeletingId(pkg.id);
     try {
-      await apiFetch(`/api/v1/admin/packages/${pkg.id}`, { method: 'DELETE' });
-      onNotify('success', `Deleted "${pkg.name}".`);
+      const res = await apiFetch<{ ok: boolean; archivedOrders?: number }>(
+        `/api/v1/admin/packages/${pkg.id}`,
+        { method: 'DELETE' }
+      );
+      const archived = res?.archivedOrders || 0;
+      onNotify(
+        'success',
+        archived > 0
+          ? `Deleted "${pkg.name}". Preserved ${archived} past order(s) in order history.`
+          : `Deleted "${pkg.name}".`
+      );
       await loadData();
     } catch (err) {
       onNotify('error', err instanceof ApiError ? err.message : 'Cannot delete product.');
@@ -275,8 +288,9 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
             imageUrl: newImageUrl.trim(),
             minMarginCents: Math.max(0, Math.round(marginNum * 100)),
             isAvailable: true,
-            allowBulkIds: newAllowBulkIds,
-            enableNameVerification: newEnableNameVerify,
+            allowBulkIds: newRequiresPlayerId ? newAllowBulkIds : false,
+            enableNameVerification: newRequiresPlayerId ? newEnableNameVerify : false,
+            requiresPlayerId: newRequiresPlayerId,
             routingMode: newRouting,
             priceGroupId: targetGroupId,
             preferredProvider: (newPreferredProvider || null) as ProviderCode | null,
@@ -304,6 +318,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
       setNewPriceGroupId('');
       setNewAllowBulkIds(false);
       setNewEnableNameVerify(true);
+      setNewRequiresPlayerId(true);
       setNewRouting('MANUAL_DASHBOARD');
       onNotify('success', 'Product added to store.');
       await loadData();
@@ -469,6 +484,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                   d.isAvailable !== pkg.isAvailable ||
                   d.allowBulkIds !== Boolean(pkg.allowBulkIds) ||
                   d.enableNameVerification !== (pkg.enableNameVerification !== false) ||
+                  d.requiresPlayerId !== (pkg.requiresPlayerId !== false) ||
                   d.routingMode !== pkg.routingMode ||
                   d.priceGroupId !== linkedGroupId ||
                   d.preferredProvider !== (pkg.preferredProvider || '') ||
@@ -501,19 +517,36 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                           />
                           <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#8E929E]">
                             <span className="font-mono truncate max-w-[120px]">{pkg.providerRef || 'Manual'}</span>
-                            <label className="inline-flex items-center gap-1 cursor-pointer text-[#A1A5B0]">
+                            <label className="inline-flex items-center gap-1 cursor-pointer text-[#60A5FA]">
                               <input
                                 type="checkbox"
-                                checked={d.allowBulkIds}
+                                checked={!d.requiresPlayerId}
+                                onChange={(e) => {
+                                  const isRedeem = e.target.checked;
+                                  updateDraft(pkg.id, {
+                                    requiresPlayerId: !isRedeem,
+                                    ...(isRedeem ? { allowBulkIds: false, enableNameVerification: false } : {}),
+                                  });
+                                }}
+                                className="accent-[#2563EB]"
+                              />
+                              Redeem Code (No UID)
+                            </label>
+                            <label className={`inline-flex items-center gap-1 ${d.requiresPlayerId ? 'cursor-pointer text-[#A1A5B0]' : 'opacity-40 pointer-events-none text-[#5E626E]'}`}>
+                              <input
+                                type="checkbox"
+                                checked={d.requiresPlayerId && d.allowBulkIds}
+                                disabled={!d.requiresPlayerId}
                                 onChange={(e) => updateDraft(pkg.id, { allowBulkIds: e.target.checked })}
                                 className="accent-[#2563EB]"
                               />
                               Bulk IDs
                             </label>
-                            <label className="inline-flex items-center gap-1 cursor-pointer text-[#A1A5B0]">
+                            <label className={`inline-flex items-center gap-1 ${d.requiresPlayerId ? 'cursor-pointer text-[#A1A5B0]' : 'opacity-40 pointer-events-none text-[#5E626E]'}`}>
                               <input
                                 type="checkbox"
-                                checked={d.enableNameVerification}
+                                checked={d.requiresPlayerId && d.enableNameVerification}
+                                disabled={!d.requiresPlayerId}
                                 onChange={(e) =>
                                   updateDraft(pkg.id, { enableNameVerification: e.target.checked })
                                 }
@@ -837,7 +870,29 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                 <label className="flex items-start gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={newEnableNameVerify}
+                    checked={!newRequiresPlayerId}
+                    onChange={(e) => {
+                      const isRedeem = e.target.checked;
+                      setNewRequiresPlayerId(!isRedeem);
+                      if (isRedeem) {
+                        setNewAllowBulkIds(false);
+                        setNewEnableNameVerify(false);
+                      }
+                    }}
+                    className="mt-0.5 accent-[#2563EB]"
+                  />
+                  <div>
+                    <div className="text-[12px] font-medium text-[#60A5FA]">Redeem Code / Voucher (No UID required)</div>
+                    <div className="text-[11px] text-[#8E929E]">
+                      Customers don&apos;t enter a Player ID. Returns redeem code(s) directly in their Orders tab (from supplier or entered by you on Complete).
+                    </div>
+                  </div>
+                </label>
+                <label className={`flex items-start gap-2.5 select-none ${newRequiresPlayerId ? 'cursor-pointer' : 'opacity-40 pointer-events-none'}`}>
+                  <input
+                    type="checkbox"
+                    checked={newRequiresPlayerId && newEnableNameVerify}
+                    disabled={!newRequiresPlayerId}
                     onChange={(e) => setNewEnableNameVerify(e.target.checked)}
                     className="mt-0.5 accent-[#2563EB]"
                   />
@@ -848,10 +903,11 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                     </div>
                   </div>
                 </label>
-                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <label className={`flex items-start gap-2.5 select-none ${newRequiresPlayerId ? 'cursor-pointer' : 'opacity-40 pointer-events-none'}`}>
                   <input
                     type="checkbox"
-                    checked={newAllowBulkIds}
+                    checked={newRequiresPlayerId && newAllowBulkIds}
+                    disabled={!newRequiresPlayerId}
                     onChange={(e) => setNewAllowBulkIds(e.target.checked)}
                     className="mt-0.5 accent-[#2563EB]"
                   />

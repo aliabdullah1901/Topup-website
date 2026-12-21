@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch, ApiError, setAuthToken } from '../lib/api';
 import type { AuthSession } from '../types/portal';
 
 interface HiddenAdminModalProps {
@@ -22,7 +22,7 @@ export function HiddenAdminModal({ open, onClose, onAuthenticated }: HiddenAdmin
     setError('');
     setLoading(true);
     try {
-      const session = await apiFetch<AuthSession>('/api/v1/auth/admin/login', {
+      const session = await apiFetch<AuthSession & { token?: string }>('/api/v1/auth/admin/login', {
         method: 'POST',
         body: JSON.stringify({
           username: identifier.trim(),
@@ -30,6 +30,9 @@ export function HiddenAdminModal({ open, onClose, onAuthenticated }: HiddenAdmin
         }),
         skipAuthReset: true,
       });
+      if (session.token) {
+        setAuthToken(session.token);
+      }
       setIdentifier('');
       setPasskey('');
       onAuthenticated(session);

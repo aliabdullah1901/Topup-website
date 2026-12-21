@@ -3,7 +3,9 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { CustomerPortal } from './components/CustomerPortal';
 import { HiddenAdminModal } from './components/HiddenAdminModal';
 import { LoginGate } from './components/LoginGate';
-import { apiFetch, setUnauthorizedHandler } from './lib/api';
+import { ServerWakeBanner } from './components/ServerWakeBanner';
+import { apiFetch, clearAuthToken, setUnauthorizedHandler } from './lib/api';
+import { ensureBackendAwake, useBackendWake } from './lib/wakeBackend';
 import type { AuthSession } from './types/portal';
 
 const ADMIN_PATH = (import.meta.env.VITE_ADMIN_PATH || '/_ops-gate').trim();
@@ -46,6 +48,7 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [initialInvite] = useState<string>(() => extractInviteFromUrl());
+  const wake = useBackendWake();
   const [hiddenGateOpen, setHiddenGateOpen] = useState<boolean>(() => {
     try {
       return window.location.pathname === ADMIN_PATH;
@@ -55,6 +58,8 @@ export default function App() {
   });
 
   const refreshSession = useCallback(async () => {
+    const awake = await ensureBackendAwake();
+    if (!awake) return;
     try {
       const res = await apiFetch<AuthSession>('/api/v1/auth/me', { skipAuthReset: true });
       setSession(res);
@@ -65,17 +70,31 @@ export default function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      clearAuthToken();
       setSession(null);
     });
 
-    apiFetch<AuthSession>('/api/v1/auth/me', { skipAuthReset: true })
-      .then((authRes) => {
-        setSession(authRes);
-      })
-      .catch(() => {
-        setSession(null);
-      })
-      .finally(() => setCheckingAuth(false));
+    let active = true;
+    (async () => {
+      const awake = await ensureBackendAwake();
+      if (!active) return;
+      if (!awake) {
+        setCheckingAuth(false);
+        return;
+      }
+      try {
+        const authRes = await apiFetch<AuthSession>('/api/v1/auth/me', { skipAuthReset: true });
+        if (active) setSession(authRes);
+      } catch {
+        if (active) setSession(null);
+      } finally {
+        if (active) setCheckingAuth(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -96,6 +115,7 @@ export default function App() {
     } catch {
       // ignore
     } finally {
+      clearAuthToken();
       setSession(null);
       if (window.location.pathname === ADMIN_PATH) {
         window.history.replaceState({}, document.title, '/');
@@ -112,20 +132,38 @@ export default function App() {
     }
   }, []);
 
+  const needsDeviceActivation =
+    session?.role === 'CUSTOMER' && Boolean(session.requiresDeviceRegistration);
+
   if (checkingAuth) {
     return (
-      <div className="min-h-screen bg-[#0B0C0E] text-[#8E929E] flex items-center justify-center text-[13px]">
-        Loading...
+      <div className="min-h-screen bg-[#0B0C0E] text-[#8E929E] flex flex-col items-center justify-center gap-3 text-[13px] px-4">
+        <ServerWakeBanner wake={wake} onRetried={refreshSession} />
+        <span>
+          {wake.status === 'waking'
+            ? 'Waking up the server...'
+            : wake.status === 'timeout'
+              ? 'Server is still unavailable. Tap Retry above.'
+              : 'Loading...'}
+        </span>
       </div>
     );
   }
 
   return (
     <>
-      {!session ? (
+      <ServerWakeBanner wake={wake} onRetried={refreshSession} />
+
+      {!session || needsDeviceActivation ? (
         <LoginGate
           initialInviteToken={initialInvite || null}
+          pendingDeviceSession={
+            needsDeviceActivation && session?.role === 'CUSTOMER'
+              ? { role: 'CUSTOMER', user: session.user }
+              : null
+          }
           onAuthenticated={handleAuthenticated}
+          onSignOutPending={handleLogout}
         />
       ) : session.role === 'ADMIN' ? (
         <AdminDashboard user={session.user} onLogout={handleLogout} />

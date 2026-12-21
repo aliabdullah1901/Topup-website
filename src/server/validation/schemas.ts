@@ -100,7 +100,7 @@ export const createOrderMessageSchema = z.object({
 
 export const createOrderSchema = z.object({
   packageId: z.string().uuid(),
-  playerId: z.string().trim().min(3).max(64).optional(),
+  playerId: z.string().trim().max(64).optional(),
   playerIds: z.array(z.string().trim().min(3).max(64)).min(1).max(25).optional(),
   quantity: z.number().int().min(1).max(25).default(1),
   paymentMethod: z.enum(['CREDIT_LEDGER', 'WALLET_BALANCE', 'DIRECT_PAYMENT_VERIFY']),
@@ -109,13 +109,11 @@ export const createOrderSchema = z.object({
   paymentRef: z.string().trim().max(160).optional(),
   screenshotUrl: safeQrImageSrc.optional(),
   clientRequestId: z.string().trim().min(8).max(128),
-}).refine((d) => Boolean(d.playerId) || (Array.isArray(d.playerIds) && d.playerIds.length > 0), {
-  message: 'At least one Player ID is required.',
 });
 
 export const createCartOrderItemSchema = z.object({
   packageId: z.string().uuid(),
-  playerId: z.string().trim().min(3).max(64),
+  playerId: z.string().trim().max(64).default(''),
   quantity: z.number().int().min(1).max(25).default(1),
 });
 
@@ -142,6 +140,7 @@ export const adminDecisionSchema = z.object({
 export const adminUpdateOrderStatusSchema = z.object({
   orderStatus: z.enum(['QUEUED', 'MANUAL_PROCESSING', 'COMPLETED', 'CANCELLED']),
   notes: z.string().trim().max(500).optional(),
+  deliveryCodes: z.array(z.string().trim().min(1).max(200)).max(25).optional(),
 });
 
 export const adminDispatchOrderSchema = z.object({
@@ -194,6 +193,7 @@ export const createPackageSchema = z.object({
   subtitle: z.string().trim().max(180).optional(),
   allowBulkIds: z.boolean().default(false),
   enableNameVerification: z.boolean().default(true),
+  requiresPlayerId: z.boolean().default(true),
   priceGroupId: z.string().uuid().nullable().optional(),
   notes: z.string().trim().max(400).optional(),
 });
@@ -211,6 +211,7 @@ export const updatePackageSchema = z.object({
   subtitle: z.string().trim().max(180).optional(),
   allowBulkIds: z.boolean().optional(),
   enableNameVerification: z.boolean().optional(),
+  requiresPlayerId: z.boolean().optional(),
   priceGroupId: z.string().uuid().nullable().optional(),
   notes: z.string().trim().max(400).optional(),
 });
@@ -229,6 +230,7 @@ export const publishSyncedItemSchema = z.object({
   subtitle: z.string().trim().max(180).optional(),
   allowBulkIds: z.boolean().default(false),
   enableNameVerification: z.boolean().default(true),
+  requiresPlayerId: z.boolean().default(true),
   priceGroupId: z.string().uuid().nullable().optional(),
   notes: z.string().trim().max(400).optional(),
 });
@@ -280,7 +282,7 @@ export const createCustomerSchema = z.object({
   initialPassword: z.string().trim().min(6).max(64).optional(),
   creditLimit: z.number().int().min(0).max(500_000_000).default(0),
   walletBalance: z.number().int().min(0).max(500_000_000).default(0),
-  generateInvite: z.boolean().default(true),
+  generateInvite: z.boolean().default(false),
   inviteHours: z.number().int().min(1).max(720).default(72),
 });
 
@@ -304,4 +306,33 @@ export const adjustCustomerBalanceSchema = z.object({
 
 export const generateInviteSchema = z.object({
   expiresInHours: z.number().int().min(1).max(720).default(48),
+});
+
+export const registerDeviceSchema = z.object({
+  inviteCode: z.string().trim().min(4).max(128),
+  deviceId: z.string().trim().min(8).max(128),
+  deviceLabel: z.string().trim().min(1).max(80).optional(),
+});
+
+export const createInviteCodeSchema = z.object({
+  label: z.string().trim().min(1).max(80).optional(),
+  maxDevices: z.number().int().min(1).max(500).default(1),
+  expiresInHours: z.number().int().min(1).max(24 * 365).nullable().optional(),
+  customCode: z.string().trim().min(6).max(64).optional(),
+});
+
+export const revokeDeviceSchema = z.object({
+  reason: z.string().trim().min(1).max(240).default('Removed by admin'),
+  releaseQuota: z.boolean().default(false),
+});
+
+export const whitelistProxyIpSchema = z.object({
+  ip: z
+    .string()
+    .trim()
+    .regex(/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$/, 'Enter a valid IPv4 or IPv6 address'),
+});
+
+export const rotateProxySchema = z.object({
+  reason: z.string().trim().max(200).optional(),
 });
