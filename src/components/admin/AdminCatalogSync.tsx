@@ -101,8 +101,9 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
   const [savingGroup, setSavingGroup] = useState(false);
   const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null);
 
-  // Apply Best Pricing modal
+  // Assign single supplier from comparison group modal
   const [applyGroup, setApplyGroup] = useState<PriceGroupRecord | null>(null);
+  const [applySupplierItem, setApplySupplierItem] = useState<PriceGroupItem | null>(null);
   const [applyMode, setApplyMode] = useState<'NEW' | 'EXISTING'>('NEW');
   const [applyTargetPkgId, setApplyTargetPkgId] = useState('');
   const [applyName, setApplyName] = useState('');
@@ -123,7 +124,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
   const [pubCatId, setPubCatId] = useState('');
   const [pubPricePkr, setPubPricePkr] = useState('');
   const [pubImageUrl, setPubImageUrl] = useState('');
-  const [pubRouting, setPubRouting] = useState<RoutingMode>('AUTO_BEST_PRICE');
+  const [pubRouting, setPubRouting] = useState<RoutingMode>('AUTO_PROVIDER');
   const [pubPriceGroupId, setPubPriceGroupId] = useState('');
   const [pubPreferredProvider, setPubPreferredProvider] = useState<ProviderCode>('RAGNER');
   const [pubMinMarginPkr, setPubMinMarginPkr] = useState('0');
@@ -185,7 +186,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
     setPubCatId(categories[0]?.id || '');
     setPubPricePkr('');
     setPubImageUrl('');
-    setPubRouting('AUTO_BEST_PRICE');
+    setPubRouting('AUTO_PROVIDER');
     setPubPriceGroupId('');
     setPubPreferredProvider(item.provider);
     setPubMinMarginPkr('0');
@@ -412,16 +413,20 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
     }
   }
 
-  function openApplyGroupModal(group: PriceGroupRecord) {
+  function openAssignSupplierModal(group: PriceGroupRecord, item: PriceGroupItem) {
     setApplyGroup(group);
+    setApplySupplierItem(item);
     if (group.linkedPackageId && packages.some((p) => p.id === group.linkedPackageId)) {
       setApplyMode('EXISTING');
       setApplyTargetPkgId(group.linkedPackageId);
+    } else if (packages.length > 0) {
+      setApplyMode('EXISTING');
+      setApplyTargetPkgId(packages[0].id);
     } else {
       setApplyMode('NEW');
-      setApplyTargetPkgId(packages[0]?.id || '');
+      setApplyTargetPkgId('');
     }
-    setApplyName(group.name);
+    setApplyName(group.name || item.title);
     setApplySubtitle('');
     setApplyCatId(categories[0]?.id || '');
     setApplyPricePkr('');
@@ -433,7 +438,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
 
   async function handleApplyGroupSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!applyGroup) return;
+    if (!applyGroup || !applySupplierItem) return;
 
     let body: Record<string, unknown>;
     if (applyMode === 'EXISTING') {
@@ -441,7 +446,12 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
         onNotify('error', 'Select an existing store product.');
         return;
       }
-      body = { mode: 'EXISTING', packageId: applyTargetPkgId };
+      body = {
+        mode: 'EXISTING',
+        provider: applySupplierItem.provider,
+        externalSkuOrPid: applySupplierItem.externalSkuOrPid,
+        packageId: applyTargetPkgId,
+      };
     } else {
       if (!applyCatId) {
         onNotify('error', 'Create at least one category in the Categories tab first.');
@@ -455,6 +465,8 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
       }
       body = {
         mode: 'NEW',
+        provider: applySupplierItem.provider,
+        externalSkuOrPid: applySupplierItem.externalSkuOrPid,
         name: applyName.trim(),
         categoryId: applyCatId,
         price: priceMinor,
@@ -469,20 +481,22 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
 
     setApplyingGroup(true);
     try {
-      await apiFetch(`/api/v1/admin/price-groups/${applyGroup.id}/apply-best-price`, {
+      await apiFetch(`/api/v1/admin/price-groups/${applyGroup.id}/assign-supplier`, {
         method: 'POST',
         body: JSON.stringify(body),
       });
+      const chosenLabel = providerLabel(applySupplierItem.provider);
       setApplyGroup(null);
+      setApplySupplierItem(null);
       onNotify(
         'success',
         applyMode === 'EXISTING'
-          ? `"${applyGroup.name}" linked for automatic best pricing.`
-          : `Created store product from "${applyGroup.name}" with automatic best pricing.`
+          ? `Assigned ${chosenLabel} (${applySupplierItem.externalSkuOrPid}) to the selected product.`
+          : `Created store product using ${chosenLabel} (${applySupplierItem.externalSkuOrPid}).`
       );
       await loadAll();
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Could not apply best pricing.');
+      onNotify('error', err instanceof ApiError ? err.message : 'Could not assign supplier.');
     } finally {
       setApplyingGroup(false);
     }
@@ -760,9 +774,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                         {group.updatedCount > 0 && (
                           <StatusTag label={`${group.updatedCount} price updated`} tone="warning" />
                         )}
-                        {group.linkedPackageName && (
-                          <StatusTag label={`Best Price → ${group.linkedPackageName}`} tone="success" />
-                        )}
+                        <StatusTag label="Price Comparison Only" tone="neutral" />
                       </div>
                       {group.cheapestProvider && group.cheapestCostUsd !== null && (
                         <div className="text-[11px] text-[#8E929E] mt-0.5 font-mono tabular-nums">
@@ -777,20 +789,13 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => openApplyGroupModal(group)}
-                        className="h-7 px-2.5 text-[11px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] inline-flex items-center gap-1"
-                      >
-                        <Zap className="w-3 h-3" />
-                        Use for Best Pricing
-                      </button>
-                      <button
-                        type="button"
                         disabled={deletingGroupId === group.id}
                         onClick={() => handleDeleteGroup(group)}
-                        className="h-7 px-2 text-[11px] text-[#A1A5B0] hover:text-[#F87171] border border-[#22242A] rounded-[4px] inline-flex items-center"
+                        className="h-7 px-2.5 text-[11px] text-[#A1A5B0] hover:text-[#F87171] hover:border-[#EF4444]/40 border border-[#22242A] rounded-[4px] inline-flex items-center gap-1"
                         aria-label={`Delete ${group.name}`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
+                        <span>{deletingGroupId === group.id ? 'Deleting...' : 'Delete Group'}</span>
                       </button>
                     </div>
                   </div>
@@ -804,7 +809,8 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                           <th className="py-2 px-3">Stock</th>
                           <th className="py-2 px-3 text-right">Previous (USD)</th>
                           <th className="py-2 px-3 text-right">Current (USD)</th>
-                          <th className="py-2 px-4 text-right">Price Status</th>
+                          <th className="py-2 px-3 text-right">Price Status</th>
+                          <th className="py-2 px-4 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#22242A] text-[12px]">
@@ -844,7 +850,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                               <td className="py-2 px-3 text-right font-mono tabular-nums font-medium text-[#F4F4F5]">
                                 {formatUsd(it.lastCostUsd, it.lastExactUsd)}
                               </td>
-                              <td className="py-2 px-4 text-right">
+                              <td className="py-2 px-3 text-right">
                                 {delta.kind === 'UNCHANGED' ? (
                                   <span className="text-[11px] text-[#8E929E]">Unchanged</span>
                                 ) : delta.kind === 'UP' ? (
@@ -868,6 +874,16 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                                     </span>
                                   </div>
                                 )}
+                              </td>
+                              <td className="py-2 px-4 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => openAssignSupplierModal(group, it)}
+                                  className="h-7 px-2.5 text-[11px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Zap className="w-3 h-3" />
+                                  Use Supplier
+                                </button>
                               </td>
                             </tr>
                           );
@@ -960,20 +976,27 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
         </div>
       )}
 
-      {/* Use Group for Best Pricing Modal */}
-      {applyGroup && (
+      {/* Assign Single Supplier from Comparison Group Modal */}
+      {applyGroup && applySupplierItem && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <div className="w-full max-w-[460px] bg-[#131417] border border-[#22242A] rounded-[6px] p-5 max-h-[92vh] overflow-y-auto">
             <div className="flex items-start justify-between gap-2 mb-4">
               <div>
-                <h3 className="text-[14px] font-semibold text-[#F4F4F5]">Use for Best Pricing</h3>
-                <p className="text-[12px] text-[#8E929E] mt-0.5">
-                  Routes orders automatically to the cheapest in-stock supplier in "{applyGroup.name}".
+                <h3 className="text-[14px] font-semibold text-[#F4F4F5]">Use Supplier for Product</h3>
+                <p className="text-[12px] text-[#8E929E] mt-0.5 font-mono">
+                  {providerLabel(applySupplierItem.provider)} · {applySupplierItem.externalSkuOrPid} ·{' '}
+                  {formatUsd(applySupplierItem.lastCostUsd, applySupplierItem.lastExactUsd)}
+                </p>
+                <p className="text-[11px] text-[#A1A5B0] mt-1">
+                  Assigns only this single supplier (no automatic fallback or switching).
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => setApplyGroup(null)}
+                onClick={() => {
+                  setApplyGroup(null);
+                  setApplySupplierItem(null);
+                }}
                 className="text-[#8E929E] hover:text-[#F4F4F5]"
               >
                 <X className="w-4 h-4" />
@@ -1023,7 +1046,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                     ))}
                   </select>
                   <p className="text-[11px] text-[#8E929E] mt-1.5">
-                    Replaces supplier mappings on this product with all {applyGroup.items.length} group items using Automatic (Best Price).
+                    Sets this product to use only {providerLabel(applySupplierItem.provider)} ({applySupplierItem.externalSkuOrPid}).
                   </p>
                 </div>
               ) : (
@@ -1150,7 +1173,10 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setApplyGroup(null)}
+                  onClick={() => {
+                    setApplyGroup(null);
+                    setApplySupplierItem(null);
+                  }}
                   className="h-8 px-3 text-[12px] text-[#A1A5B0] border border-[#22242A] rounded-[4px]"
                 >
                   Cancel
@@ -1164,7 +1190,11 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                   }
                   className="h-8 px-4 text-[12px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] disabled:opacity-50"
                 >
-                  {applyingGroup ? 'Applying...' : 'Enable Best Pricing'}
+                  {applyingGroup
+                    ? 'Saving...'
+                    : applyMode === 'EXISTING'
+                      ? 'Assign Supplier'
+                      : 'Create Product'}
                 </button>
               </div>
             </form>

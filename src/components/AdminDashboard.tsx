@@ -7,26 +7,37 @@ import {
   GitCompare,
   Layers,
   LogOut,
+  Megaphone,
+  Menu,
+  RefreshCw,
   SlidersHorizontal,
   Smartphone,
+  TrendingUp,
   Users,
   Wallet,
+  X,
 } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
+import { fetchPublicManualNotices } from '../lib/noticeUtils';
 import type {
   AdminOrder,
   AdminSessionUser,
   PendingTopup,
   ProviderBalances,
+  PublicManualNoticesResponse,
 } from '../types/portal';
+import { ManualNoticesBanner } from './ManualNoticesBanner';
+import { AdminAlertsControl } from './admin/AdminAlertsControl';
 import { AdminAuditLogs } from './admin/AdminAuditLogs';
 import { AdminCatalogSync } from './admin/AdminCatalogSync';
 import { AdminCategories } from './admin/AdminCategories';
 import { AdminCustomers } from './admin/AdminCustomers';
 import { AdminDevices } from './admin/AdminDevices';
+import { AdminManualNotices } from './admin/AdminManualNotices';
 import { AdminOrdersQueue } from './admin/AdminOrdersQueue';
 import { AdminPackages } from './admin/AdminPackages';
 import { AdminPaymentMethods } from './admin/AdminPaymentMethods';
+import { AdminProfitNetWorth } from './admin/AdminProfitNetWorth';
 import { AdminProviders } from './admin/AdminProviders';
 import { AdminVerifications } from './admin/AdminVerifications';
 
@@ -36,8 +47,10 @@ interface AdminDashboardProps {
 }
 
 type AdminSection =
+  | 'profit'
   | 'verifications'
   | 'queues'
+  | 'notices'
   | 'sync'
   | 'packages'
   | 'categories'
@@ -48,8 +61,10 @@ type AdminSection =
   | 'audit';
 
 const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: typeof CheckSquare }> = [
+  { key: 'profit', label: 'Profit & Worth', icon: TrendingUp },
   { key: 'verifications', label: 'Approvals', icon: CheckSquare },
   { key: 'queues', label: 'Orders & Chat', icon: Layers },
+  { key: 'notices', label: 'Manual Notices', icon: Megaphone },
   { key: 'sync', label: 'All Items', icon: GitCompare },
   { key: 'packages', label: 'Products & Prices', icon: SlidersHorizontal },
   { key: 'categories', label: 'Categories', icon: FolderTree },
@@ -60,27 +75,49 @@ const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: typeof CheckSqu
   { key: 'audit', label: 'Audit Logs', icon: FileText },
 ];
 
+function readInitialAdminSection(): AdminSection {
+  if (typeof window === 'undefined') return 'verifications';
+  const param = new URLSearchParams(window.location.search).get('section');
+  if (param && NAV_ITEMS.some((item) => item.key === param)) {
+    return param as AdminSection;
+  }
+  return 'verifications';
+}
+
 export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
-  const [section, setSection] = useState<AdminSection>('verifications');
+  const [section, setSection] = useState<AdminSection>(readInitialAdminSection);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [pendingOrders, setPendingOrders] = useState<AdminOrder[]>([]);
   const [pendingTopups, setPendingTopups] = useState<PendingTopup[]>([]);
+  const [manualQueueCount, setManualQueueCount] = useState(0);
   const [loadingPending, setLoadingPending] = useState(true);
   const [providers, setProviders] = useState<ProviderBalances | null>(null);
   const [loadingProviders, setLoadingProviders] = useState(false);
+  const [siteNotices, setSiteNotices] = useState<PublicManualNoticesResponse | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
 
   const notify = useCallback((tone: 'success' | 'error', text: string) => {
     setNotice({ tone, text });
   }, []);
 
+  const loadSiteNotices = useCallback(async () => {
+    const res = await fetchPublicManualNotices();
+    setSiteNotices(res);
+  }, []);
+
   const loadPending = useCallback(async () => {
     setLoadingPending(true);
     try {
-      const res = await apiFetch<{ pendingOrders: AdminOrder[]; pendingTopups: PendingTopup[] }>(
-        '/api/v1/admin/verifications/pending'
-      );
+      const res = await apiFetch<{
+        pendingOrders: AdminOrder[];
+        pendingTopups: PendingTopup[];
+        navCounts?: { pendingVerifications: number; manualQueueCount: number };
+      }>('/api/v1/admin/verifications/pending');
       setPendingOrders(res.pendingOrders);
       setPendingTopups(res.pendingTopups);
+      if (typeof res.navCounts?.manualQueueCount === 'number') {
+        setManualQueueCount(res.navCounts.manualQueueCount);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status !== 401 && err.status !== 403) {
         notify('error', err.message);
@@ -107,7 +144,25 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
   useEffect(() => {
     loadPending();
     loadProviders();
-  }, [loadPending, loadProviders]);
+    loadSiteNotices();
+  }, [loadPending, loadProviders, loadSiteNotices]);
+
+  useEffect(() => {
+    const handler = () => {
+      loadSiteNotices();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') loadSiteNotices();
+    };
+    window.addEventListener('candy:notices-updated', handler);
+    window.addEventListener('focus', handler);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('candy:notices-updated', handler);
+      window.removeEventListener('focus', handler);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadSiteNotices]);
 
   const pendingTotal = pendingOrders.length + pendingTopups.length;
   const activeNav = NAV_ITEMS.find((n) => n.key === section)!;
@@ -115,15 +170,33 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
     providers?.ragner.lowBalance || providers?.th.lowBalance || providers?.gorib.lowBalance
   );
 
-  return (
-    <div className="min-h-screen bg-[#0B0C0E] text-[#F4F4F5] flex flex-col lg:flex-row">
-      <aside className="hidden lg:flex lg:w-[236px] lg:shrink-0 flex-col bg-[#131417] border-r border-[#22242A]">
-        <div className="h-14 px-5 border-b border-[#22242A] flex items-center justify-between">
-          <span className="text-[15px] font-semibold tracking-tight text-[#F4F4F5]">Candy E Store</span>
-          <span className="text-[11px] font-mono text-[#8E929E]">{user.username}</span>
+  function selectSection(next: AdminSection) {
+    setSection(next);
+    setDrawerOpen(false);
+  }
+
+  function renderSidebarContent(isDrawer = false) {
+    return (
+      <>
+        <div className="h-14 px-5 border-b border-[#22242A] flex items-center justify-between shrink-0">
+          <span className="text-[15px] font-semibold tracking-tight text-[#F4F4F5]">
+            Candy E Store
+          </span>
+          {isDrawer ? (
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(false)}
+              aria-label="Close navigation menu"
+              className="w-8 h-8 rounded-[4px] flex items-center justify-center text-[#A1A5B0] hover:text-[#F4F4F5]"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : (
+            <span className="text-[11px] font-mono text-[#8E929E]">{user.username}</span>
+          )}
         </div>
 
-        <nav className="flex-1 p-2.5 space-y-0.5">
+        <nav className="flex-1 p-2.5 space-y-0.5 overflow-y-auto">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.key;
@@ -131,8 +204,8 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
               <button
                 key={item.key}
                 type="button"
-                onClick={() => setSection(item.key)}
-                className={`w-full h-9 px-3 rounded-[4px] text-[13px] font-medium flex items-center justify-between transition-colors ${
+                onClick={() => selectSection(item.key)}
+                className={`w-full min-h-[42px] lg:min-h-0 lg:h-9 px-3 rounded-[4px] text-[13px] font-medium flex items-center justify-between transition-colors ${
                   active
                     ? 'bg-[#2563EB]/15 text-[#93C5FD]'
                     : 'text-[#A1A5B0] hover:text-[#F4F4F5] hover:bg-[#1A1C21]'
@@ -147,6 +220,11 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
                     {pendingTotal}
                   </span>
                 )}
+                {item.key === 'queues' && manualQueueCount > 0 && (
+                  <span className="font-mono text-[11px] tabular-nums text-[#93C5FD] ml-2">
+                    {manualQueueCount}
+                  </span>
+                )}
                 {item.key === 'providers' && anyLowBalance && (
                   <span className="font-mono text-[10px] text-[#FBBF24] ml-2">LOW</span>
                 )}
@@ -155,10 +233,12 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
           })}
         </nav>
 
+        <AdminAlertsControl onNotify={notify} />
+
         <button
           type="button"
-          onClick={() => setSection('providers')}
-          className="p-4 border-t border-[#22242A] text-[12px] text-[#8E929E] hover:bg-[#1A1C21] transition-colors space-y-1.5 text-left"
+          onClick={() => selectSection('providers')}
+          className="p-4 border-t border-[#22242A] text-[12px] text-[#8E929E] hover:bg-[#1A1C21] transition-colors space-y-1.5 text-left shrink-0"
         >
           <div className="flex items-center justify-between">
             <span>Ragner</span>
@@ -203,45 +283,97 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
             </span>
           </div>
         </button>
+
+        {isDrawer && (
+          <div className="p-3 border-t border-[#22242A] shrink-0">
+            <button
+              type="button"
+              onClick={onLogout}
+              className="w-full h-10 text-[13px] font-medium text-[#FCA5A5] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] flex items-center justify-center gap-2"
+            >
+              <LogOut className="w-4 h-4" />
+              Logout ({user.username})
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0B0C0E] text-[#F4F4F5] flex flex-col lg:flex-row overflow-x-hidden">
+      {/* Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:w-[236px] lg:shrink-0 flex-col bg-[#131417] border-r border-[#22242A]">
+        {renderSidebarContent(false)}
       </aside>
 
+      {/* Mobile / Tablet Slide-Over Drawer */}
+      {drawerOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden bg-black/70 flex"
+          onClick={() => setDrawerOpen(false)}
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            className="w-[272px] max-w-[82vw] h-full bg-[#131417] border-r border-[#22242A] flex flex-col"
+          >
+            {renderSidebarContent(true)}
+          </aside>
+        </div>
+      )}
+
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-14 border-b border-[#22242A] bg-[#131417] px-4 lg:px-8 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2 text-[13px] min-w-0">
-            <span className="text-[#8E929E] whitespace-nowrap">Admin</span>
-            <span className="text-[#3E424C]">/</span>
-            <span className="font-medium text-[#F4F4F5] truncate">{activeNav.label}</span>
+        <header className="h-14 sticky top-0 z-30 border-b border-[#22242A] bg-[#131417] px-3 sm:px-4 lg:px-8 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden relative w-10 h-10 -ml-1 rounded-[4px] flex items-center justify-center text-[#D4D6DC] hover:bg-[#1A1C21] shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+              {pendingTotal + manualQueueCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#FBBF24]" />
+              )}
+            </button>
+            <span className="hidden lg:inline text-[13px] text-[#8E929E] whitespace-nowrap">
+              Admin
+            </span>
+            <span className="hidden lg:inline text-[#3E424C]">/</span>
+            <span className="text-[14px] lg:text-[13px] font-semibold lg:font-medium text-[#F4F4F5] truncate">
+              {activeNav.label}
+            </span>
           </div>
 
-          <button
-            type="button"
-            onClick={onLogout}
-            className="h-8 px-3 text-[12px] font-medium text-[#A1A5B0] hover:text-[#F4F4F5] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Logout
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                loadPending();
+                loadProviders();
+              }}
+              aria-label="Refresh counts"
+              className="h-9 px-2.5 text-[12px] font-medium text-[#A1A5B0] hover:text-[#F4F4F5] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingPending ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+            <button
+              type="button"
+              onClick={onLogout}
+              className="hidden sm:flex h-9 px-3 text-[12px] font-medium text-[#A1A5B0] hover:text-[#F4F4F5] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] items-center gap-1.5 transition-colors whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Logout
+            </button>
+          </div>
         </header>
 
-        <div className="lg:hidden border-b border-[#22242A] bg-[#131417] px-4 py-2 flex items-center gap-1.5 overflow-x-auto">
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => setSection(item.key)}
-              className={`px-3 py-1.5 text-[12px] font-medium rounded-[4px] whitespace-nowrap shrink-0 ${
-                section === item.key
-                  ? 'bg-[#2563EB] text-white'
-                  : 'text-[#A1A5B0] hover:text-[#F4F4F5]'
-              }`}
-            >
-              {item.label}
-              {item.key === 'verifications' && pendingTotal > 0 ? ` (${pendingTotal})` : ''}
-            </button>
-          ))}
-        </div>
+        <main className="flex-1 p-3 sm:p-4 lg:p-8 max-w-[1360px] w-full mx-auto min-w-0">
+          {siteNotices?.enabled && siteNotices.items.length > 0 && (
+            <ManualNoticesBanner items={siteNotices.items} compact className="mb-4" />
+          )}
 
-        <main className="flex-1 p-4 lg:p-8 max-w-[1360px] w-full mx-auto">
           {notice && (
             <div
               className={`mb-5 px-4 py-2.5 rounded-[4px] border text-[13px] flex items-center justify-between ${
@@ -254,12 +386,14 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
               <button
                 type="button"
                 onClick={() => setNotice(null)}
-                className="text-[12px] opacity-80 hover:opacity-100 ml-4"
+                className="text-[12px] opacity-80 hover:opacity-100 ml-4 shrink-0"
               >
                 Dismiss
               </button>
             </div>
           )}
+
+          {section === 'profit' && <AdminProfitNetWorth onNotify={notify} />}
 
           {section === 'verifications' && (
             <AdminVerifications
@@ -274,6 +408,8 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
           {section === 'queues' && (
             <AdminOrdersQueue onNotify={notify} onSyncPendingCount={loadPending} />
           )}
+
+          {section === 'notices' && <AdminManualNotices onNotify={notify} />}
 
           {section === 'sync' && <AdminCatalogSync onNotify={notify} />}
 

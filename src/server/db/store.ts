@@ -3,6 +3,12 @@ import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.ts';
 import { blindIndex, encrypt, hashSecretSync, safeDecrypt } from '../utils/crypto.ts';
 import {
+  generateDeterministicLegacyReceiptOrderNumber,
+  generateReceiptOrderNumber,
+  normalizeProductReceiptType,
+  type ProductReceiptType,
+} from '../utils/receipt.ts';
+import {
   getInitialOrderStatusForApprovedPayment,
   resolvePackageRouting,
   type CategoryMode,
@@ -20,11 +26,14 @@ import {
   InvitationCodeModel,
   isMongooseConnected,
   ManualOrderQueueModel,
+  NetWorthSnapshotModel,
+  NetWorthStateModel,
   OrderMessageModel,
   OrderModel,
   PackageModel,
   PaymentMethodModel,
   PriceGroupModel,
+  PricingSettingsModel,
   ProviderCatalogItemModel,
   ProviderMappingModel,
   ProviderSyncStatusModel,
@@ -34,6 +43,26 @@ import {
   WalletTransactionModel,
   WebhookEventModel,
 } from './mongoose.ts';
+import { notifyAdmins } from '../services/adminPush.ts';
+import { recordCompletedOrderProof } from '../services/recentProof.ts';
+
+function round2(n: number): number {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function computeOrderProfitSnapshot(params: {
+  unitPriceMinorUnits: number;
+  costUsd: number;
+  usdToPkrRate: number;
+}) {
+  const rate = round2(Math.max(0, params.usdToPkrRate || 0));
+  const costPriceUsd = round2(Math.max(0, params.costUsd || 0));
+  const costPricePkr = round2(costPriceUsd * rate);
+  const salePricePkr = round2(Math.max(0, params.unitPriceMinorUnits || 0) / 100);
+  const netProfitPkr = round2(salePricePkr - costPricePkr);
+  return { usdRateAtOrder: rate, costPriceUsd, costPricePkr, salePricePkr, netProfitPkr };
+}
 
 export interface WalletIntegrityState {
   customerId: string;
@@ -758,6 +787,11 @@ export const store = {
         allowBulkIds: Boolean(r.allowBulkIds),
         enableNameVerification: verifyEnabled,
         requiresPlayerId: r.requiresPlayerId !== false,
+        receiptType: normalizeProductReceiptType(r.receiptType),
+        receiptUcAmount: typeof r.receiptUcAmount === 'number' ? r.receiptUcAmount : null,
+        receiptGameTitle: String(r.receiptGameTitle || 'PUBG MOBILE'),
+        receiptProductName: String(r.receiptProductName || ''),
+        receiptVipPoints: typeof r.receiptVipPoints === 'number' ? r.receiptVipPoints : null,
         notes: r.notes || '',
         updatedAt: r.updatedAt,
       };
@@ -805,18 +839,35 @@ export const store = {
       allowBulkIds: Boolean(p.allowBulkIds),
       enableNameVerification: p.enableNameVerification !== false,
       requiresPlayerId: p.requiresPlayerId !== false,
+      receiptType: normalizeProductReceiptType(p.receiptType),
+      receiptUcAmount: typeof p.receiptUcAmount === 'number' ? p.receiptUcAmount : null,
+      receiptGameTitle: String(p.receiptGameTitle || 'PUBG MOBILE'),
+      receiptProductName: String(p.receiptProductName || ''),
+      receiptVipPoints: typeof p.receiptVipPoints === 'number' ? p.receiptVipPoints : null,
+      apiCostUsd: typeof p.apiCostUsd === 'number' && Number.isFinite(p.apiCostUsd) ? p.apiCostUsd : null,
+      profitMarginMode:
+        p.profitMarginMode === 'FIXED_PKR' || p.profitMarginMode === 'PERCENT'
+          ? p.profitMarginMode
+          : 'GLOBAL_RANGE',
+      profitMarginValue:
+        typeof p.profitMarginValue === 'number' && Number.isFinite(p.profitMarginValue)
+          ? p.profitMarginValue
+          : null,
+      roundingStep: (p.roundingStep === 5 || p.roundingStep === 10 ? p.roundingStep : 1) as 1 | 5 | 10,
       notes: p.notes || '',
       catActive,
     };
   },
 
   async listAdminPackages() {
-    const [pkgs, cats, groups] = await Promise.all([
+    const [pkgs, cats, groups, pricing, costMap] = await Promise.all([
       PackageModel.find().sort({ price: 1 }).lean(),
       CategoryModel.find().lean(),
       PriceGroupModel.find({ linkedPackageId: { $ne: null } })
         .select({ _id: 1, name: 1, linkedPackageId: 1 })
         .lean(),
+      this.getPricingSettings(),
+      this.getPackageCostMap(),
     ]);
     const catMap = new Map<string, any>((cats as any[]).map((c) => [c._id, c]));
     const groupByPkg = new Map<string, { id: string; name: string }>();
@@ -834,6 +885,47 @@ export const store = {
       .map((r) => {
         const grp = groupByPkg.get(String(r._id));
         const resolvedGroupId = r.priceGroupId || grp?.id || null;
+        const costInfo = costMap.get(String(r._id));
+        const manualApiCostUsd =
+          typeof r.apiCostUsd === 'number' && Number.isFinite(r.apiCostUsd) && r.apiCostUsd > 0
+            ? round2(r.apiCostUsd)
+            : null;
+        const apiCostUsd = costInfo ? round2(costInfo.costUsd) : manualApiCostUsd;
+        const profitMarginMode: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT' =
+          r.profitMarginMode === 'FIXED_PKR' || r.profitMarginMode === 'PERCENT'
+            ? r.profitMarginMode
+            : 'GLOBAL_RANGE';
+        const profitMarginValue =
+          typeof r.profitMarginValue === 'number' && Number.isFinite(r.profitMarginValue)
+            ? round2(Math.max(0, r.profitMarginValue))
+            : null;
+        const roundingStep: 1 | 5 | 10 =
+          r.roundingStep === 5 || r.roundingStep === 10 ? r.roundingStep : 1;
+        const roundStep = (v: number) => Math.ceil(v / roundingStep) * roundingStep;
+
+        const convertedCostPkr =
+          apiCostUsd !== null ? round2(apiCostUsd * pricing.usdToPkrRate) : null;
+        const suggestedMinPkr =
+          convertedCostPkr !== null ? roundStep(convertedCostPkr + pricing.targetProfitMinPkr) : null;
+        const suggestedMaxPkr =
+          convertedCostPkr !== null ? roundStep(convertedCostPkr + pricing.targetProfitMaxPkr) : null;
+
+        let suggestedTargetPkr: number | null = null;
+        if (convertedCostPkr !== null) {
+          if (profitMarginMode === 'FIXED_PKR' && profitMarginValue !== null) {
+            suggestedTargetPkr = roundStep(convertedCostPkr + profitMarginValue);
+          } else if (profitMarginMode === 'PERCENT' && profitMarginValue !== null) {
+            suggestedTargetPkr = roundStep(convertedCostPkr * (1 + profitMarginValue / 100));
+          } else {
+            suggestedTargetPkr = roundStep(
+              convertedCostPkr + (pricing.targetProfitMinPkr + pricing.targetProfitMaxPkr) / 2
+            );
+          }
+        }
+
+        const salePricePkr = round2(r.price / 100);
+        const currentProfitPkr =
+          convertedCostPkr !== null ? round2(salePricePkr - convertedCostPkr) : null;
         return {
           id: r._id,
           name: r.name,
@@ -851,8 +943,24 @@ export const store = {
           allowBulkIds: Boolean(r.allowBulkIds),
           enableNameVerification: r.enableNameVerification !== false,
           requiresPlayerId: r.requiresPlayerId !== false,
+          receiptType: normalizeProductReceiptType(r.receiptType),
+          receiptUcAmount: typeof r.receiptUcAmount === 'number' ? r.receiptUcAmount : null,
+          receiptGameTitle: String(r.receiptGameTitle || 'PUBG MOBILE'),
+          receiptProductName: String(r.receiptProductName || ''),
+          receiptVipPoints: typeof r.receiptVipPoints === 'number' ? r.receiptVipPoints : null,
           priceGroupId: resolvedGroupId,
           priceGroupName: grp?.name || null,
+          apiCostUsd,
+          manualApiCostUsd,
+          profitMarginMode,
+          profitMarginValue,
+          roundingStep,
+          convertedCostPkr,
+          suggestedMinPkr,
+          suggestedMaxPkr,
+          suggestedTargetPkr,
+          currentProfitPkr,
+          costSupplier: costInfo?.supplier || null,
           notes: r.notes || '',
           updatedAt: r.updatedAt,
         };
@@ -876,6 +984,15 @@ export const store = {
     allowBulkIds?: boolean;
     enableNameVerification?: boolean;
     requiresPlayerId?: boolean;
+    receiptType?: ProductReceiptType;
+    receiptUcAmount?: number | null;
+    receiptGameTitle?: string | null;
+    receiptProductName?: string | null;
+    receiptVipPoints?: number | null;
+    apiCostUsd?: number | null;
+    profitMarginMode?: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
+    profitMarginValue?: number | null;
+    roundingStep?: 1 | 5 | 10;
     notes: string | null;
     now: string;
   }) {
@@ -897,6 +1014,30 @@ export const store = {
         allowBulkIds: Boolean(input.allowBulkIds),
         enableNameVerification: input.enableNameVerification !== false,
         requiresPlayerId: input.requiresPlayerId !== false,
+        receiptType: normalizeProductReceiptType(input.receiptType),
+        receiptUcAmount:
+          typeof input.receiptUcAmount === 'number' && input.receiptUcAmount > 0
+            ? Math.floor(input.receiptUcAmount)
+            : null,
+        receiptGameTitle: (input.receiptGameTitle || '').trim() || 'PUBG MOBILE',
+        receiptProductName: (input.receiptProductName || '').trim(),
+        receiptVipPoints:
+          typeof input.receiptVipPoints === 'number' && input.receiptVipPoints > 0
+            ? Math.floor(input.receiptVipPoints)
+            : null,
+        apiCostUsd:
+          typeof input.apiCostUsd === 'number' && Number.isFinite(input.apiCostUsd) && input.apiCostUsd >= 0
+            ? round2(input.apiCostUsd)
+            : null,
+        profitMarginMode:
+          input.profitMarginMode === 'FIXED_PKR' || input.profitMarginMode === 'PERCENT'
+            ? input.profitMarginMode
+            : 'GLOBAL_RANGE',
+        profitMarginValue:
+          typeof input.profitMarginValue === 'number' && Number.isFinite(input.profitMarginValue) && input.profitMarginValue >= 0
+            ? round2(input.profitMarginValue)
+            : null,
+        roundingStep: input.roundingStep === 5 || input.roundingStep === 10 ? input.roundingStep : 1,
         notes: input.notes || '',
         updatedAt: input.now,
       });
@@ -923,6 +1064,15 @@ export const store = {
       allowBulkIds?: boolean;
       enableNameVerification?: boolean;
       requiresPlayerId?: boolean;
+      receiptType?: ProductReceiptType;
+      receiptUcAmount?: number | null;
+      receiptGameTitle?: string | null;
+      receiptProductName?: string | null;
+      receiptVipPoints?: number | null;
+      apiCostUsd?: number | null;
+      profitMarginMode?: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
+      profitMarginValue?: number | null;
+      roundingStep?: 1 | 5 | 10;
       notes: string;
       now: string;
     }
@@ -945,6 +1095,30 @@ export const store = {
           allowBulkIds: Boolean(patch.allowBulkIds),
           enableNameVerification: patch.enableNameVerification !== false,
           requiresPlayerId: patch.requiresPlayerId !== false,
+          receiptType: normalizeProductReceiptType(patch.receiptType),
+          receiptUcAmount:
+            typeof patch.receiptUcAmount === 'number' && patch.receiptUcAmount > 0
+              ? Math.floor(patch.receiptUcAmount)
+              : null,
+          receiptGameTitle: (patch.receiptGameTitle || '').trim() || 'PUBG MOBILE',
+          receiptProductName: (patch.receiptProductName || '').trim(),
+          receiptVipPoints:
+            typeof patch.receiptVipPoints === 'number' && patch.receiptVipPoints > 0
+              ? Math.floor(patch.receiptVipPoints)
+              : null,
+          apiCostUsd:
+            typeof patch.apiCostUsd === 'number' && Number.isFinite(patch.apiCostUsd) && patch.apiCostUsd >= 0
+              ? round2(patch.apiCostUsd)
+              : null,
+          profitMarginMode:
+            patch.profitMarginMode === 'FIXED_PKR' || patch.profitMarginMode === 'PERCENT'
+              ? patch.profitMarginMode
+              : 'GLOBAL_RANGE',
+          profitMarginValue:
+            typeof patch.profitMarginValue === 'number' && Number.isFinite(patch.profitMarginValue) && patch.profitMarginValue >= 0
+              ? round2(patch.profitMarginValue)
+              : null,
+          roundingStep: patch.roundingStep === 5 || patch.roundingStep === 10 ? patch.roundingStep : 1,
           notes: patch.notes,
           updatedAt: patch.now,
         },
@@ -1011,6 +1185,11 @@ export const store = {
     allowBulkIds?: boolean;
     enableNameVerification?: boolean;
     requiresPlayerId?: boolean;
+    receiptType?: ProductReceiptType;
+    receiptUcAmount?: number | null;
+    receiptGameTitle?: string | null;
+    receiptProductName?: string | null;
+    receiptVipPoints?: number | null;
     notes: string | null;
     now: string;
   }) {
@@ -1035,6 +1214,17 @@ export const store = {
       allowBulkIds: Boolean(input.allowBulkIds),
       enableNameVerification: input.enableNameVerification !== false,
       requiresPlayerId: input.requiresPlayerId !== false,
+      receiptType: normalizeProductReceiptType(input.receiptType),
+      receiptUcAmount:
+        typeof input.receiptUcAmount === 'number' && input.receiptUcAmount > 0
+          ? Math.floor(input.receiptUcAmount)
+          : null,
+      receiptGameTitle: (input.receiptGameTitle || '').trim() || 'PUBG MOBILE',
+      receiptProductName: (input.receiptProductName || '').trim(),
+      receiptVipPoints:
+        typeof input.receiptVipPoints === 'number' && input.receiptVipPoints > 0
+          ? Math.floor(input.receiptVipPoints)
+          : null,
       notes: input.notes || '',
       updatedAt: input.now,
     });
@@ -1321,7 +1511,7 @@ export const store = {
       regionalPricing: { $ne: true },
     })
       .select({ externalSkuOrPid: 1, title: 1, fulfillmentType: 1, inStock: 1 })
-      .limit(100)
+      .limit(500)
       .lean()) as any[];
 
     const scored = items
@@ -1487,6 +1677,16 @@ export const store = {
       );
       throw err;
     }
+    // Atomically & idempotently accumulate real cash received into netWorthState.cashLedgerPkr
+    await this.creditCashLedgerIdempotent({
+      idempotencyKey: `topup:${tx._id}`,
+      eventType: 'DEPOSIT_IN',
+      amountPkr: round2(tx.amount / 100),
+      note: tx.type === 'PAYMENT_CLEAR' ? 'Approved credit payment clear' : 'Approved wallet deposit',
+      actorId: adminId,
+    }).catch((err) => {
+      console.warn('[net-worth] Failed to credit cashLedgerPkr for topup:', err?.message || err);
+    });
     return { customerId: tx.customerId, amount: tx.amount, type: tx.type as 'DEPOSIT' | 'PAYMENT_CLEAR' };
   },
 
@@ -1519,9 +1719,50 @@ export const store = {
     const pkgMap = new Map<string, any>((pkgs as any[]).map((p) => [p._id, p]));
     const custMap = new Map<string, any>((custs as any[]).map((c) => [c._id, c]));
 
+    // For legacy orders without an explicit isBulkOrder flag, detect multi-order batches
+    // by checking whether index-0 keys (":0", ":v0", ":noname:0") have a sibling index-1 order.
+    const legacySiblingKeysToCheck = new Set<string>();
+    const legacySiblingKeyByOrder = new Map<string, string>();
+    for (const o of orderDocs) {
+      if (o.isBulkOrder === true || o.isBulkOrder === false) continue;
+      const reqId = String(o.clientRequestId || '');
+      const m = reqId.match(/^(.+):(v|noname:)?0$/);
+      if (m) {
+        const siblingKey = `${m[1]}:${m[2] || ''}1`;
+        legacySiblingKeysToCheck.add(siblingKey);
+        legacySiblingKeyByOrder.set(o._id, siblingKey);
+      }
+    }
+    const existingLegacySiblingKeys = new Set<string>();
+    if (legacySiblingKeysToCheck.size > 0) {
+      const sibDocs = (await OrderModel.find({
+        clientRequestId: { $in: Array.from(legacySiblingKeysToCheck) },
+      })
+        .select({ clientRequestId: 1 })
+        .lean()) as any[];
+      for (const sd of sibDocs) {
+        if (sd?.clientRequestId) existingLegacySiblingKeys.add(String(sd.clientRequestId));
+      }
+    }
+
+    const resolveIsBulkOrder = (o: any): boolean => {
+      if (o.isBulkOrder === true) return true;
+      if (o.isBulkOrder === false) return false;
+      const reqId = String(o.clientRequestId || '');
+      if (/:(?:noname:)?(?:[1-9]\d*)$/.test(reqId) || /:v(?:[1-9]\d*)$/.test(reqId)) {
+        return true;
+      }
+      const siblingKey = legacySiblingKeyByOrder.get(o._id);
+      if (siblingKey && existingLegacySiblingKeys.has(siblingKey)) {
+        return true;
+      }
+      return false;
+    };
+
     return orderDocs.map((o) => {
       const p = pkgMap.get(o.packageId) || {};
       const c = custMap.get(o.customerId) || {};
+      const isDirect = o.orderSource === 'ADMIN_DIRECT' || o.customerId === 'ADMIN_DIRECT';
       return {
         id: o._id,
         order_code: o.orderCode,
@@ -1530,6 +1771,17 @@ export const store = {
         display_name_enc: c.displayNameEnc || '',
         contact_enc: c.contactEnc || '',
         customer_type: c.customerType || 'NON_REGULAR',
+        order_source: isDirect ? 'ADMIN_DIRECT' : 'USER',
+        direct_customer_note: o.directCustomerNote || null,
+        skip_wallet_deduction: Boolean(o.skipWalletDeduction),
+        usd_rate_at_order: typeof o.usdRateAtOrder === 'number' ? o.usdRateAtOrder : 0,
+        cost_price_usd: typeof o.costPriceUsd === 'number' ? o.costPriceUsd : 0,
+        cost_price_pkr: typeof o.costPricePkr === 'number' ? o.costPricePkr : 0,
+        sale_price_pkr:
+          typeof o.salePricePkr === 'number' && o.salePricePkr > 0
+            ? o.salePricePkr
+            : round2((o.unitPriceSnapshot || 0) / 100),
+        net_profit_pkr: typeof o.netProfitPkr === 'number' ? o.netProfitPkr : 0,
         package_id: o.packageId,
         package_name: p.name || o.packageNameSnapshot || 'Deleted Product',
         package_category: p.category || o.packageCategorySnapshot || 'Archived',
@@ -1539,6 +1791,11 @@ export const store = {
         routing_mode: p.routingMode || o.routingTarget,
         enable_name_verification: p.enableNameVerification !== false,
         requires_player_id: p.requiresPlayerId !== false,
+        receipt_type: normalizeProductReceiptType(p.receiptType),
+        receipt_uc_amount: typeof p.receiptUcAmount === 'number' ? p.receiptUcAmount : null,
+        receipt_game_title: String(p.receiptGameTitle || 'PUBG MOBILE'),
+        receipt_product_name: String(p.receiptProductName || ''),
+        receipt_vip_points: typeof p.receiptVipPoints === 'number' ? p.receiptVipPoints : null,
         player_id_enc: o.playerIdEnc,
         player_nickname_enc: o.playerNicknameEnc || null,
         unit_price_snapshot: o.unitPriceSnapshot,
@@ -1549,6 +1806,29 @@ export const store = {
         payment_status: o.paymentStatus,
         order_status: o.orderStatus,
         routing_target: o.routingTarget,
+        dispatch_state:
+          o.dispatchState ||
+          (o.orderStatus === 'COMPLETED'
+            ? 'COMPLETED'
+            : o.providerOrderId
+              ? 'DISPATCHED'
+              : o.orderStatus === 'MANUAL_PROCESSING'
+                ? 'PENDING_MANUAL_PROCESSING'
+                : 'PENDING'),
+        dispatched_supplier: o.dispatchedSupplier || o.providerUsed || null,
+        dispatched_at: o.dispatchedAt || null,
+        dispatch_error_code: o.dispatchErrorCode || null,
+        completion_source: o.completionSource || null,
+        manual_resolution_status:
+          o.manualResolutionStatus ||
+          (o.dispatchErrorCode === 'TIMEOUT_NEEDS_VERIFY' ||
+          String(o.dispatchErrorCode || '').startsWith('HTTP_409')
+            ? 'NEEDS_VERIFICATION'
+            : 'NONE'),
+        last_sync_at: o.lastSyncAt || null,
+        sync_attempts: typeof o.syncAttempts === 'number' ? o.syncAttempts : 0,
+        next_sync_after: o.nextSyncAfter || null,
+        supplier_attempts: Array.isArray(o.supplierAttempts) ? o.supplierAttempts : [],
         provider_used: o.providerUsed,
         provider_order_id: o.providerOrderId,
         provider_status: o.providerStatus,
@@ -1557,6 +1837,9 @@ export const store = {
         failover_attempts_json: o.failoverAttemptsJson,
         delivery_codes_enc: o.deliveryCodesEnc,
         admin_notes_enc: o.adminNotesEnc,
+        is_bulk_order: resolveIsBulkOrder(o),
+        completed_at: o.completedAt || null,
+        receipt_order_number: o.receiptOrderNumber || null,
         created_at: o.createdAt,
         updated_at: o.updatedAt,
       };
@@ -1571,7 +1854,7 @@ export const store = {
   },
 
   async listCustomerOrders(customerId: string) {
-    const docs = (await OrderModel.find({ customerId }).sort({ createdAt: -1 }).limit(100).lean()) as any[];
+    const docs = (await OrderModel.find({ customerId }).sort({ createdAt: -1 }).limit(200).lean()) as any[];
     return this._hydrateMongoOrders(docs);
   },
 
@@ -1597,6 +1880,7 @@ export const store = {
     paymentRefEnc: string | null;
     screenshotUrl?: string | null;
     routingTarget: RoutingMode;
+    isBulkOrder?: boolean;
     allowShortfallFallback?: boolean;
     now: string;
   }): Promise<{ order: any; insufficientFallback: boolean; shortfallCents: number }> {
@@ -1677,7 +1961,17 @@ export const store = {
       orderStatus = 'PENDING_PAYMENT';
     }
 
-    const pkgSnap = (await PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean()) as any;
+    const [pkgSnap, pricing, costMap] = await Promise.all([
+      PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean() as Promise<any>,
+      this.getPricingSettings(),
+      this.getPackageCostMap([input.packageId]),
+    ]);
+    const costUsd = costMap.get(input.packageId)?.costUsd || 0;
+    const profitSnap = computeOrderProfitSnapshot({
+      unitPriceMinorUnits: input.packagePrice,
+      costUsd,
+      usdToPkrRate: pricing.usdToPkrRate,
+    });
     let doc: any;
     try {
       await this.syncWalletIntegrityFromDb(input.customerId);
@@ -1699,6 +1993,14 @@ export const store = {
         paymentStatus,
         orderStatus,
         routingTarget,
+        dispatchState: routingTarget === 'MANUAL_DASHBOARD' ? 'PENDING_MANUAL_PROCESSING' : 'PENDING',
+        isBulkOrder: Boolean(input.isBulkOrder),
+        orderSource: 'USER',
+        usdRateAtOrder: profitSnap.usdRateAtOrder,
+        costPriceUsd: profitSnap.costPriceUsd,
+        costPricePkr: profitSnap.costPricePkr,
+        salePricePkr: profitSnap.salePricePkr,
+        netProfitPkr: profitSnap.netProfitPkr,
         createdAt: input.now,
         updatedAt: input.now,
       });
@@ -1765,7 +2067,7 @@ export const store = {
     return { pendingOrders: hydratedOrders, pendingTopups };
   },
 
-  async approveOrderPayment(orderId: string, notes?: string) {
+  async approveOrderPayment(orderId: string, notes?: string, adminId = 'ADMIN') {
     const now = new Date().toISOString();
     const order = (await OrderModel.findById(orderId).lean()) as any;
     if (!order) throw new Error('NOT_FOUND');
@@ -1779,6 +2081,19 @@ export const store = {
       { $set: { paymentStatus: 'APPROVED', orderStatus: nextOrderStatus, routingTarget, adminNotesEnc: notesEnc, updatedAt: now } }
     );
     if (!upd) throw new Error('ALREADY_REVIEWED');
+    // Only direct bank/QR transfers add new external cash (never wallet-funded orders).
+    if (order.paymentMethod === 'DIRECT_PAYMENT_VERIFY' && !order.cashLedgerCredited) {
+      const credited = await this.creditCashLedgerIdempotent({
+        idempotencyKey: `order_pay:${order._id}`,
+        eventType: 'ORDER_PAYMENT_IN',
+        amountPkr: round2((order.unitPriceSnapshot || 0) / 100),
+        note: `Approved direct payment for ${order.orderCode}`,
+        actorId: adminId,
+      }).catch(() => false);
+      if (credited) {
+        await OrderModel.updateOne({ _id: order._id }, { $set: { cashLedgerCredited: true } });
+      }
+    }
     return { orderCode: order.orderCode, nextOrderStatus, routingTarget };
   },
 
@@ -1803,25 +2118,65 @@ export const store = {
     return this._hydrateMongoOrders(docs);
   },
 
-  async claimOrderForDispatch(orderId: string): Promise<boolean> {
+  async claimOrderForDispatch(orderId: string, supplier: string): Promise<boolean> {
+    const now = new Date().toISOString();
     const claimed = await OrderModel.findOneAndUpdate(
       {
         _id: orderId,
         paymentStatus: 'APPROVED',
-        orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] },
-        providerOrderId: null,
+        orderStatus: { $nin: ['COMPLETED', 'CANCELLED', 'MANUAL_PROCESSING'] },
+        routingTarget: { $ne: 'MANUAL_DASHBOARD' },
+        providerOrderId: { $in: [null, ''] },
         providerStatus: { $ne: 'DISPATCHING' },
+        $or: [
+          { dispatchState: 'PENDING' },
+          { dispatchState: { $exists: false } },
+          { dispatchState: null },
+        ],
       },
-      { $set: { providerStatus: 'DISPATCHING', updatedAt: new Date().toISOString() } }
+      {
+        $set: {
+          dispatchState: 'IN_FLIGHT',
+          dispatchedSupplier: supplier,
+          dispatchedAt: now,
+          providerStatus: 'DISPATCHING',
+          updatedAt: now,
+        },
+      },
+      { returnDocument: 'after' }
     );
     return Boolean(claimed);
   },
 
   async releaseOrderDispatchClaim(orderId: string): Promise<void> {
-    await OrderModel.updateOne(
-      { _id: orderId, providerOrderId: null, providerStatus: 'DISPATCHING' },
-      { $set: { providerStatus: null, updatedAt: new Date().toISOString() } }
+    // Deprecated safety guard: never release an in-flight claim back to PENDING.
+    // Route ambiguous/failed claims straight to PENDING_MANUAL_PROCESSING instead.
+    const now = new Date().toISOString();
+    const updated = await OrderModel.updateOne(
+      {
+        _id: orderId,
+        providerOrderId: { $in: [null, ''] },
+        dispatchState: 'IN_FLIGHT',
+      },
+      {
+        $set: {
+          dispatchState: 'PENDING_MANUAL_PROCESSING',
+          orderStatus: 'MANUAL_PROCESSING',
+          routingTarget: 'MANUAL_DASHBOARD',
+          dispatchErrorCode: 'IN_FLIGHT_INTERRUPTED',
+          providerStatus: 'IN_FLIGHT_INTERRUPTED',
+          updatedAt: now,
+        },
+      }
     );
+    if (updated?.modifiedCount) {
+      void notifyAdmins({
+        title: 'Manual Queue · Interrupted Dispatch',
+        body: 'An in-flight order was paused for manual verification.',
+        url: '/_ops-gate?section=queues',
+        tag: `manual-queue:IN_FLIGHT_INTERRUPTED`,
+      });
+    }
   },
 
   async listPendingAutoDispatchOrders(): Promise<Array<{ id: string }>> {
@@ -1829,24 +2184,65 @@ export const store = {
       paymentStatus: 'APPROVED',
       orderStatus: 'QUEUED',
       routingTarget: { $ne: 'MANUAL_DASHBOARD' },
-      providerOrderId: null,
+      providerOrderId: { $in: [null, ''] },
       providerStatus: { $ne: 'DISPATCHING' },
+      $or: [
+        { dispatchState: 'PENDING' },
+        { dispatchState: { $exists: false } },
+        { dispatchState: null },
+      ],
     })
       .sort({ createdAt: 1 })
-      .limit(50)
+      .limit(100)
       .select({ _id: 1 })
       .lean()) as any[];
     return docs.map((d) => ({ id: String(d._id) }));
   },
 
-  async listActiveDispatchedOrders(): Promise<Array<{ id: string }>> {
+  async listActiveDispatchedOrders(limit = 25): Promise<Array<{ id: string }>> {
+    const nowIso = new Date().toISOString();
     const docs = (await OrderModel.find({
       providerOrderId: { $nin: [null, ''] },
       orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] },
       providerStatus: { $ne: 'DISPATCHING' },
+      $or: [
+        { nextSyncAfter: null },
+        { nextSyncAfter: { $exists: false } },
+        { nextSyncAfter: { $lte: nowIso } },
+      ],
     })
-      .sort({ updatedAt: 1 })
-      .limit(100)
+      .sort({ nextSyncAfter: 1, updatedAt: 1 })
+      .limit(Math.max(1, Math.min(limit, 50)))
+      .select({ _id: 1 })
+      .lean()) as any[];
+    return docs.map((d) => ({ id: String(d._id) }));
+  },
+
+  async listTimeoutNeedsVerifyOrders(limit = 10): Promise<Array<{ id: string }>> {
+    const nowIso = new Date().toISOString();
+    const docs = (await OrderModel.find({
+      dispatchState: 'PENDING_MANUAL_PROCESSING',
+      dispatchErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+      orderStatus: 'MANUAL_PROCESSING',
+      $and: [
+        {
+          $or: [
+            { syncAttempts: { $lt: 24 } },
+            { syncAttempts: null },
+            { syncAttempts: { $exists: false } },
+          ],
+        },
+        {
+          $or: [
+            { nextSyncAfter: null },
+            { nextSyncAfter: { $exists: false } },
+            { nextSyncAfter: { $lte: nowIso } },
+          ],
+        },
+      ],
+    })
+      .sort({ nextSyncAfter: 1, updatedAt: 1 })
+      .limit(Math.max(1, Math.min(limit, 25)))
       .select({ _id: 1 })
       .lean()) as any[];
     return docs.map((d) => ({ id: String(d._id) }));
@@ -1938,7 +2334,32 @@ export const store = {
 
       if (claimed.paymentStatus === 'APPROVED') {
         const refundAmount = Math.max(0, claimed.unitPriceSnapshot - (claimed.refundedUsd || 0));
-        if (refundAmount > 0) {
+        const isDirectSkipWallet = Boolean(
+          claimed.skipWalletDeduction || claimed.customerId === 'ADMIN_DIRECT'
+        );
+        if (refundAmount > 0 && isDirectSkipWallet) {
+          if (claimed.cashLedgerCredited && !claimed.cashLedgerRefunded) {
+            const flagClaim = await OrderModel.findOneAndUpdate(
+              { _id: claimed._id, cashLedgerRefunded: { $ne: true } },
+              {
+                $set: {
+                  cashLedgerRefunded: true,
+                  refundedUsd: (claimed.refundedUsd || 0) + refundAmount,
+                  updatedAt: now,
+                },
+              }
+            );
+            if (flagClaim) {
+              await this.debitCashLedgerIdempotent({
+                idempotencyKey: `refund_order:${claimed._id}`,
+                eventType: 'REFUND_OUT',
+                amountPkr: round2(refundAmount / 100),
+                note: `Refund for cancelled direct order ${claimed.orderCode}`,
+                actorId: adminId,
+              }).catch(() => {});
+            }
+          }
+        } else if (refundAmount > 0) {
           await this.verifyAndReadWalletIntegrity(claimed.customerId);
           const txId = uuidv4();
           const refundKey = `refund_${claimed._id}`;
@@ -1978,10 +2399,24 @@ export const store = {
                 );
               } else if (claimed.paymentMethod === 'CREDIT_LEDGER') {
                 await decrementUnpaidLedgerFloorZero(claimed.customerId, refundAmount);
+              } else if (claimed.paymentMethod === 'DIRECT_PAYMENT_VERIFY' && claimed.cashLedgerCredited && !claimed.cashLedgerRefunded) {
+                await this.debitCashLedgerIdempotent({
+                  idempotencyKey: `refund_order:${claimed._id}`,
+                  eventType: 'REFUND_OUT',
+                  amountPkr: round2(refundAmount / 100),
+                  note: `Refund for cancelled direct payment order ${claimed.orderCode}`,
+                  actorId: adminId,
+                }).catch(() => {});
               }
               await OrderModel.updateOne(
                 { _id: claimed._id },
-                { $set: { refundedUsd: (claimed.refundedUsd || 0) + refundAmount, updatedAt: now } }
+                {
+                  $set: {
+                    refundedUsd: (claimed.refundedUsd || 0) + refundAmount,
+                    ...(claimed.cashLedgerCredited ? { cashLedgerRefunded: true } : {}),
+                    updatedAt: now,
+                  },
+                }
               );
               await this.syncWalletIntegrityFromDb(claimed.customerId);
             } catch (refundApplyErr) {
@@ -2019,6 +2454,42 @@ export const store = {
       adminNotesEnc: notesEnc,
       updatedAt: now,
     };
+    if (orderStatus === 'COMPLETED') {
+      updateFields.dispatchState = 'COMPLETED';
+      updateFields.completionSource = 'MANUAL_ADMIN';
+      updateFields.nextSyncAfter = null;
+      const hadErrorOrManual =
+        order.orderStatus === 'MANUAL_PROCESSING' ||
+        order.dispatchState === 'PENDING_MANUAL_PROCESSING' ||
+        Boolean(order.dispatchErrorCode);
+      if (hadErrorOrManual) {
+        updateFields.manualResolutionStatus = 'RESOLVED_MANUALLY';
+        updateFields.dispatchErrorCode = null;
+      }
+      if (Array.isArray(order.supplierAttempts) && order.supplierAttempts.length > 0) {
+        const attemptsCopy = order.supplierAttempts.map((a: any) => ({ ...a }));
+        const lastIdx = attemptsCopy.length - 1;
+        const last = attemptsCopy[lastIdx];
+        if (
+          last &&
+          (last.status === 'UNKNOWN_TIMEOUT' ||
+            last.status === 'FAILED' ||
+            last.status === 'PRECHECK_FAILED')
+        ) {
+          attemptsCopy[lastIdx] = {
+            ...last,
+            previousErrorCode: last.previousErrorCode || last.errorCode || order.dispatchErrorCode || null,
+            errorCode: null,
+            status: 'RESOLVED_MANUALLY',
+            resolvedAt: now,
+          };
+          updateFields.supplierAttempts = attemptsCopy;
+        }
+      }
+    } else if (orderStatus === 'MANUAL_PROCESSING') {
+      updateFields.dispatchState = 'PENDING_MANUAL_PROCESSING';
+      updateFields.routingTarget = 'MANUAL_DASHBOARD';
+    }
     if (deliveryCodesEnc !== undefined) {
       updateFields.deliveryCodesEnc = deliveryCodesEnc;
     }
@@ -2028,8 +2499,86 @@ export const store = {
       { $set: updateFields },
       { returnDocument: 'after' }
     ).lean()) as any;
+
+    if (orderStatus === 'COMPLETED' && updatedDoc) {
+      await this.resolveManualQueueByOrderId(orderId).catch(() => {});
+      await this.ensureOrderReceiptMeta(orderId, updatedDoc.packageId, now);
+      const refreshedDoc = (await OrderModel.findById(orderId).lean()) as any;
+      const targetDoc = refreshedDoc || updatedDoc;
+      recordCompletedOrderProof({
+        orderId: String(targetDoc._id),
+        packageName: targetDoc.packageNameSnapshot || 'Top-Up Pack',
+        playerIdEnc: targetDoc.playerIdEnc,
+        completedAt: targetDoc.completedAt || now,
+      });
+      const [hydrated] = await this._hydrateMongoOrders([targetDoc]);
+      return hydrated;
+    }
+
     const [hydrated] = await this._hydrateMongoOrders([updatedDoc]);
     return hydrated;
+  },
+
+  async ensureOrderReceiptMeta(
+    orderId: string,
+    packageId: string,
+    completedAtIso: string,
+    options?: { deterministicLegacy?: boolean }
+  ): Promise<{ completedAt: string; receiptOrderNumber: string | null }> {
+    const existing = (await OrderModel.findById(orderId)
+      .select({ completedAt: 1, receiptOrderNumber: 1, packageId: 1 })
+      .lean()) as any;
+    const resolvedCompletedAt = existing?.completedAt || completedAtIso;
+
+    if (existing?.receiptOrderNumber) {
+      if (!existing.completedAt) {
+        await OrderModel.updateOne(
+          { _id: orderId, completedAt: { $in: [null, undefined] } },
+          { $set: { completedAt: resolvedCompletedAt } }
+        );
+      }
+      return { completedAt: resolvedCompletedAt, receiptOrderNumber: existing.receiptOrderNumber };
+    }
+
+    const pkg = (await PackageModel.findById(packageId || existing?.packageId)
+      .select({ receiptType: 1 })
+      .lean()) as any;
+    const rType = normalizeProductReceiptType(pkg?.receiptType);
+
+    let receiptOrderNumber: string | null = null;
+    if (rType !== 'NONE') {
+      receiptOrderNumber = options?.deterministicLegacy
+        ? generateDeterministicLegacyReceiptOrderNumber(rType, orderId, resolvedCompletedAt)
+        : generateReceiptOrderNumber(rType, resolvedCompletedAt);
+    }
+
+    const setObj: Record<string, string> = {};
+    if (!existing?.completedAt) setObj.completedAt = resolvedCompletedAt;
+    if (receiptOrderNumber) setObj.receiptOrderNumber = receiptOrderNumber;
+
+    if (Object.keys(setObj).length > 0) {
+      await OrderModel.updateOne(
+        {
+          _id: orderId,
+          ...(receiptOrderNumber
+            ? { $or: [{ receiptOrderNumber: null }, { receiptOrderNumber: { $exists: false } }] }
+            : {}),
+        },
+        { $set: setObj }
+      );
+    }
+
+    const finalDoc = (await OrderModel.findById(orderId)
+      .select({ completedAt: 1, receiptOrderNumber: 1 })
+      .lean()) as any;
+    return {
+      completedAt: finalDoc?.completedAt || resolvedCompletedAt,
+      receiptOrderNumber: finalDoc?.receiptOrderNumber || receiptOrderNumber,
+    };
+  },
+
+  async saveOrderPlayerNickname(orderId: string, nicknameEnc: string): Promise<void> {
+    await OrderModel.updateOne({ _id: orderId }, { $set: { playerNicknameEnc: nicknameEnc } });
   },
 
   async findOrderById(orderId: string) {
@@ -2049,8 +2598,30 @@ export const store = {
     orderStatus: string;
     deliveryCodesEnc: string | null;
     failoverAttemptsJson: string | null;
+    attempt?: {
+      supplier: string;
+      sku: string;
+      idempotencyKey: string;
+      status:
+        | 'SUCCESS'
+        | 'FAILED'
+        | 'UNKNOWN_TIMEOUT'
+        | 'PRECHECK_FAILED'
+        | 'RESOLVED_BY_SYNC'
+        | 'RESOLVED_MANUALLY';
+      supplierOrderId: string | null;
+      errorCode: string | null;
+      previousErrorCode?: string | null;
+      errorMessage: string | null;
+      attemptedAt: string;
+      resolvedAt?: string | null;
+    };
     now: string;
   }) {
+    const nextSyncAfter =
+      input.orderStatus === 'COMPLETED'
+        ? null
+        : new Date(Date.parse(input.now) + 15_000).toISOString();
     const setObj: any = {
       providerUsed: input.providerUsed,
       providerOrderId: input.providerOrderId,
@@ -2058,11 +2629,147 @@ export const store = {
       providerCostUsd: input.providerCostUsd,
       refundedUsd: input.refundedUsd,
       orderStatus: input.orderStatus,
+      dispatchState: input.orderStatus === 'COMPLETED' ? 'COMPLETED' : 'DISPATCHED',
+      dispatchedSupplier: input.providerUsed,
+      dispatchedAt: input.now,
+      dispatchErrorCode: null,
+      manualResolutionStatus: 'NONE',
+      syncAttempts: 0,
+      nextSyncAfter,
       failoverAttemptsJson: input.failoverAttemptsJson,
       updatedAt: input.now,
     };
+    if (input.orderStatus === 'COMPLETED') {
+      setObj.completionSource = 'DIRECT_DISPATCH';
+    }
     if (input.deliveryCodesEnc) setObj.deliveryCodesEnc = input.deliveryCodesEnc;
-    await OrderModel.updateOne({ _id: input.orderId }, { $set: setObj });
+    if (input.providerCostUsd > 0) {
+      const existingOrd = (await OrderModel.findById(input.orderId)
+        .select({ unitPriceSnapshot: 1, usdRateAtOrder: 1 })
+        .lean()) as any;
+      if (existingOrd) {
+        const rate = existingOrd.usdRateAtOrder > 0
+          ? existingOrd.usdRateAtOrder
+          : (await this.getPricingSettings()).usdToPkrRate;
+        const snap = computeOrderProfitSnapshot({
+          unitPriceMinorUnits: existingOrd.unitPriceSnapshot || 0,
+          costUsd: input.providerCostUsd / 100,
+          usdToPkrRate: rate,
+        });
+        setObj.usdRateAtOrder = snap.usdRateAtOrder;
+        setObj.costPriceUsd = snap.costPriceUsd;
+        setObj.costPricePkr = snap.costPricePkr;
+        setObj.salePricePkr = snap.salePricePkr;
+        setObj.netProfitPkr = snap.netProfitPkr;
+      }
+    }
+    const updateOp: any = { $set: setObj };
+    if (input.attempt) {
+      updateOp.$push = { supplierAttempts: input.attempt };
+    }
+    await OrderModel.updateOne({ _id: input.orderId }, updateOp);
+    if (input.orderStatus === 'COMPLETED') {
+      const ord = (await OrderModel.findById(input.orderId)
+        .select({ packageId: 1, packageNameSnapshot: 1, playerIdEnc: 1, completedAt: 1 })
+        .lean()) as any;
+      if (ord) {
+        await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
+        recordCompletedOrderProof({
+          orderId: input.orderId,
+          packageName: ord.packageNameSnapshot || 'Top-Up Pack',
+          playerIdEnc: ord.playerIdEnc,
+          completedAt: ord.completedAt || input.now,
+        });
+      }
+    }
+  },
+
+  async recordOrderDispatchManual(input: {
+    orderId: string;
+    orderCode: string;
+    idempotencyKey: string;
+    provider: string;
+    errorCode: string;
+    attemptsJson: string;
+    adminNotesEnc: string;
+    attempt?: {
+      supplier: string;
+      sku: string;
+      idempotencyKey: string;
+      status:
+        | 'SUCCESS'
+        | 'FAILED'
+        | 'UNKNOWN_TIMEOUT'
+        | 'PRECHECK_FAILED'
+        | 'RESOLVED_BY_SYNC'
+        | 'RESOLVED_MANUALLY';
+      supplierOrderId: string | null;
+      errorCode: string | null;
+      previousErrorCode?: string | null;
+      errorMessage: string | null;
+      attemptedAt: string;
+      resolvedAt?: string | null;
+    };
+    now: string;
+  }) {
+    const needsVerify =
+      input.errorCode === 'TIMEOUT_NEEDS_VERIFY' || input.errorCode.startsWith('HTTP_409');
+    const nextSyncAfter =
+      input.errorCode === 'TIMEOUT_NEEDS_VERIFY'
+        ? new Date(Date.parse(input.now) + 15_000).toISOString()
+        : null;
+    const updateOp: any = {
+      $set: {
+        routingTarget: 'MANUAL_DASHBOARD',
+        orderStatus: 'MANUAL_PROCESSING',
+        dispatchState: 'PENDING_MANUAL_PROCESSING',
+        dispatchErrorCode: input.errorCode,
+        manualResolutionStatus: needsVerify ? 'NEEDS_VERIFICATION' : 'NONE',
+        providerStatus: input.errorCode,
+        syncAttempts: 0,
+        nextSyncAfter,
+        failoverAttemptsJson: input.attemptsJson,
+        adminNotesEnc: input.adminNotesEnc,
+        updatedAt: input.now,
+      },
+    };
+    if (input.attempt) {
+      updateOp.$push = { supplierAttempts: input.attempt };
+    }
+    await OrderModel.updateOne({ _id: input.orderId }, updateOp);
+
+    // Enqueue idempotently in ManualOrderQueueModel for visibility regardless of supplier
+    try {
+      await ManualOrderQueueModel.updateOne(
+        { idempotencyKey: `${input.idempotencyKey}:${input.errorCode}` },
+        {
+          $setOnInsert: {
+            _id: uuidv4(),
+            orderId: input.orderId,
+            orderCode: input.orderCode,
+            idempotencyKey: `${input.idempotencyKey}:${input.errorCode}`,
+            provider: input.provider || 'NONE',
+            reasonCode: input.errorCode,
+            attemptedProxyIps: [],
+            status: 'pending_manual_processing',
+            createdAt: input.now,
+            resolvedAt: null,
+            expiresAt: null,
+          },
+        },
+        { upsert: true }
+      );
+    } catch {
+      // Non-fatal: authoritative state lives on Order document
+    }
+
+    // Fire-and-forget admin push alert (never blocks or fails order routing)
+    void notifyAdmins({
+      title: `Manual Queue · ${input.errorCode}`,
+      body: `Order ${input.orderCode} (${input.provider || 'Supplier'}) requires manual review.`,
+      url: '/_ops-gate?section=queues',
+      tag: `manual-queue:${input.errorCode}`,
+    });
   },
 
   async recordOrderMoveToManual(orderId: string, attemptsJson: string, adminNotesEnc: string, now: string) {
@@ -2072,12 +2779,19 @@ export const store = {
         $set: {
           routingTarget: 'MANUAL_DASHBOARD',
           orderStatus: 'MANUAL_PROCESSING',
+          dispatchState: 'PENDING_MANUAL_PROCESSING',
           failoverAttemptsJson: attemptsJson,
           adminNotesEnc,
           updatedAt: now,
         },
       }
     );
+    void notifyAdmins({
+      title: 'Order Moved to Manual Queue',
+      body: 'An order needs manual processing in Orders & Chat.',
+      url: '/_ops-gate?section=queues',
+      tag: 'manual-queue:MOVED',
+    });
   },
 
   async recordOrderSyncUpdate(input: {
@@ -2086,16 +2800,239 @@ export const store = {
     orderStatus: string;
     refundedUsd?: number;
     deliveryCodesEnc: string | null;
+    syncAttempts?: number;
+    nextSyncAfter?: string | null;
     now: string;
   }) {
     const setObj: any = {
       providerStatus: input.providerStatus,
       orderStatus: input.orderStatus,
+      lastSyncAt: input.now,
       updatedAt: input.now,
     };
+    if (input.syncAttempts !== undefined) setObj.syncAttempts = input.syncAttempts;
+    if (input.nextSyncAfter !== undefined) setObj.nextSyncAfter = input.nextSyncAfter;
+    if (input.orderStatus === 'COMPLETED') {
+      setObj.dispatchState = 'COMPLETED';
+      setObj.completionSource = 'AUTO_SYNC';
+      setObj.nextSyncAfter = null;
+    }
     if (input.refundedUsd !== undefined) setObj.refundedUsd = input.refundedUsd;
     if (input.deliveryCodesEnc) setObj.deliveryCodesEnc = input.deliveryCodesEnc;
     await OrderModel.updateOne({ _id: input.orderId }, { $set: setObj });
+    if (input.orderStatus === 'COMPLETED') {
+      const ord = (await OrderModel.findById(input.orderId)
+        .select({ packageId: 1, packageNameSnapshot: 1, playerIdEnc: 1, completedAt: 1 })
+        .lean()) as any;
+      if (ord) {
+        await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
+        recordCompletedOrderProof({
+          orderId: input.orderId,
+          packageName: ord.packageNameSnapshot || 'Top-Up Pack',
+          playerIdEnc: ord.playerIdEnc,
+          completedAt: ord.completedAt || input.now,
+        });
+      }
+    }
+  },
+
+  async recordOrderSyncBackoff(input: {
+    orderId: string;
+    syncAttempts: number;
+    nextSyncAfter: string | null;
+    now: string;
+  }) {
+    await OrderModel.updateOne(
+      { _id: input.orderId },
+      {
+        $set: {
+          lastSyncAt: input.now,
+          syncAttempts: input.syncAttempts,
+          nextSyncAfter: input.nextSyncAfter,
+        },
+      }
+    );
+  },
+
+  async linkReconciledSupplierOrder(input: {
+    orderId: string;
+    providerUsed: ProviderCode;
+    sku: string;
+    idempotencyKey: string;
+    providerOrderId: string;
+    providerStatus: string;
+    orderStatus: 'QUEUED' | 'COMPLETED';
+    providerCostUsd?: number;
+    refundedUsd?: number;
+    deliveryCodesEnc: string | null;
+    previousErrorCode: string;
+    now: string;
+  }) {
+    const nextSyncAfter =
+      input.orderStatus === 'COMPLETED'
+        ? null
+        : new Date(Date.parse(input.now) + 15_000).toISOString();
+    const attemptEntry = {
+      supplier: input.providerUsed,
+      sku: input.sku,
+      idempotencyKey: input.idempotencyKey,
+      status: 'RESOLVED_BY_SYNC' as const,
+      supplierOrderId: input.providerOrderId,
+      errorCode: null,
+      previousErrorCode: input.previousErrorCode,
+      errorMessage: `Reconciled existing order on ${input.providerUsed} after ${input.previousErrorCode} (no duplicate order placed).`,
+      attemptedAt: input.now,
+      resolvedAt: input.now,
+    };
+    const setObj: any = {
+      providerUsed: input.providerUsed,
+      providerOrderId: input.providerOrderId,
+      providerStatus: input.providerStatus,
+      orderStatus: input.orderStatus,
+      dispatchState: input.orderStatus === 'COMPLETED' ? 'COMPLETED' : 'DISPATCHED',
+      dispatchedSupplier: input.providerUsed,
+      dispatchedAt: input.now,
+      dispatchErrorCode: null,
+      manualResolutionStatus: 'RESOLVED_BY_SYNC',
+      lastSyncAt: input.now,
+      syncAttempts: 0,
+      nextSyncAfter,
+      failoverAttemptsJson: null,
+      adminNotesEnc: encrypt(
+        `Reconciled with ${input.providerUsed} (${input.providerOrderId}) after ${input.previousErrorCode}.`
+      ),
+      updatedAt: input.now,
+    };
+    if (input.orderStatus === 'COMPLETED') {
+      setObj.completionSource = 'VERIFIED_VIA_SYNC';
+    }
+    if (input.providerCostUsd !== undefined && input.providerCostUsd > 0) {
+      setObj.providerCostUsd = input.providerCostUsd;
+    }
+    if (input.refundedUsd !== undefined) {
+      setObj.refundedUsd = input.refundedUsd;
+    }
+    if (input.deliveryCodesEnc) {
+      setObj.deliveryCodesEnc = input.deliveryCodesEnc;
+    }
+    await OrderModel.updateOne(
+      { _id: input.orderId },
+      { $set: setObj, $push: { supplierAttempts: attemptEntry } }
+    );
+    await this.resolveManualQueueByOrderId(input.orderId).catch(() => {});
+    if (input.orderStatus === 'COMPLETED') {
+      const ord = (await OrderModel.findById(input.orderId)
+        .select({ packageId: 1, packageNameSnapshot: 1, playerIdEnc: 1, completedAt: 1 })
+        .lean()) as any;
+      if (ord) {
+        await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
+        recordCompletedOrderProof({
+          orderId: input.orderId,
+          packageName: ord.packageNameSnapshot || 'Top-Up Pack',
+          playerIdEnc: ord.playerIdEnc,
+          completedAt: ord.completedAt || input.now,
+        });
+      }
+    }
+  },
+
+  async resolveOrderViaVerifiedSync(input: {
+    orderId: string;
+    providerUsed: ProviderCode;
+    providerOrderId: string;
+    providerStatus: string;
+    deliveryCodesEnc: string | null;
+    providerCostUsd?: number;
+    refundedUsd?: number;
+    now: string;
+  }): Promise<boolean> {
+    // Hard safety boundary: ONLY auto-resolve orders stuck due to TIMEOUT_NEEDS_VERIFY
+    // (never HTTP_409_CONFLICT_UNVERIFIED or already-cancelled orders).
+    const existing = (await OrderModel.findOne({
+      _id: input.orderId,
+      dispatchState: 'PENDING_MANUAL_PROCESSING',
+      dispatchErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+      orderStatus: 'MANUAL_PROCESSING',
+    }).lean()) as any;
+    if (!existing) return false;
+
+    const attemptsCopy = Array.isArray(existing.supplierAttempts)
+      ? existing.supplierAttempts.map((a: any) => ({ ...a }))
+      : [];
+    if (attemptsCopy.length > 0) {
+      const lastIdx = attemptsCopy.length - 1;
+      const last = attemptsCopy[lastIdx];
+      attemptsCopy[lastIdx] = {
+        ...last,
+        previousErrorCode: last.previousErrorCode || last.errorCode || 'TIMEOUT_NEEDS_VERIFY',
+        errorCode: null,
+        supplierOrderId: input.providerOrderId,
+        status: 'RESOLVED_BY_SYNC',
+        resolvedAt: input.now,
+      };
+    } else {
+      attemptsCopy.push({
+        supplier: input.providerUsed,
+        sku: '',
+        idempotencyKey: existing.orderCode,
+        status: 'RESOLVED_BY_SYNC',
+        supplierOrderId: input.providerOrderId,
+        errorCode: null,
+        previousErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+        errorMessage: `Verified completed via supplier sync (${input.providerOrderId}).`,
+        attemptedAt: input.now,
+        resolvedAt: input.now,
+      });
+    }
+
+    const setObj: any = {
+      providerUsed: input.providerUsed,
+      providerOrderId: input.providerOrderId,
+      providerStatus: input.providerStatus,
+      orderStatus: 'COMPLETED',
+      dispatchState: 'COMPLETED',
+      dispatchErrorCode: null,
+      completionSource: 'VERIFIED_VIA_SYNC',
+      manualResolutionStatus: 'RESOLVED_BY_SYNC',
+      lastSyncAt: input.now,
+      nextSyncAfter: null,
+      supplierAttempts: attemptsCopy,
+      adminNotesEnc: encrypt(
+        `Verified completed via ${input.providerUsed} sync (${input.providerOrderId}).`
+      ),
+      updatedAt: input.now,
+    };
+    if (input.providerCostUsd !== undefined && input.providerCostUsd > 0) {
+      setObj.providerCostUsd = input.providerCostUsd;
+    }
+    if (input.refundedUsd !== undefined) {
+      setObj.refundedUsd = input.refundedUsd;
+    }
+    if (input.deliveryCodesEnc) {
+      setObj.deliveryCodesEnc = input.deliveryCodesEnc;
+    }
+
+    const updated = await OrderModel.findOneAndUpdate(
+      {
+        _id: input.orderId,
+        dispatchState: 'PENDING_MANUAL_PROCESSING',
+        dispatchErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+        orderStatus: 'MANUAL_PROCESSING',
+      },
+      { $set: setObj },
+      { returnDocument: 'after' }
+    );
+    if (!updated) return false;
+
+    await this.resolveManualQueueByOrderId(input.orderId).catch(() => {});
+    await this.ensureOrderReceiptMeta(input.orderId, existing.packageId, input.now);
+    recordCompletedOrderProof({
+      orderId: input.orderId,
+      packageName: existing.packageNameSnapshot || 'Top-Up Pack',
+      playerIdEnc: existing.playerIdEnc,
+      completedAt: input.now,
+    });
+    return true;
   },
 
   async applyPartialRefund(order: any, refundedCents: number, actorId: string) {
@@ -2212,8 +3149,12 @@ export const store = {
             orderStatus: nextStatus,
             updatedAt: input.now,
           };
+          if (nextStatus === 'COMPLETED') setObj.dispatchState = 'COMPLETED';
           if (input.deliveryEnc) setObj.deliveryCodesEnc = input.deliveryEnc;
           await OrderModel.updateOne({ _id: order._id }, { $set: setObj });
+          if (nextStatus === 'COMPLETED') {
+            await this.ensureOrderReceiptMeta(order._id, order.packageId, input.now);
+          }
         }
 
         await this.logAudit({
@@ -2666,6 +3607,120 @@ export const store = {
     };
   },
 
+  async assignSingleSupplierFromGroup(
+    groupId: string,
+    payload:
+      | { mode: 'EXISTING'; provider: ProviderCode; externalSkuOrPid: string; packageId: string }
+      | {
+          mode: 'NEW';
+          provider: ProviderCode;
+          externalSkuOrPid: string;
+          name: string;
+          categoryId: string;
+          price: number;
+          subtitle?: string;
+          imageUrl?: string;
+          minMarginCents: number;
+          allowBulkIds: boolean;
+          enableNameVerification: boolean;
+          isAvailable: boolean;
+        },
+    now: string
+  ) {
+    const group = (await PriceGroupModel.findById(groupId).lean()) as any;
+    if (!group) throw new Error('GROUP_NOT_FOUND');
+    const items = Array.isArray(group.items) ? group.items : [];
+    const chosen = items.find(
+      (it: any) =>
+        it.provider === payload.provider &&
+        String(it.externalSkuOrPid) === String(payload.externalSkuOrPid)
+    );
+    if (!chosen) throw new Error('ITEM_NOT_IN_GROUP');
+
+    let targetPackageId: string;
+    if (payload.mode === 'EXISTING') {
+      const pkg = (await PackageModel.findById(payload.packageId).lean()) as any;
+      if (!pkg) throw new Error('PACKAGE_NOT_FOUND');
+      targetPackageId = pkg._id;
+      await PackageModel.updateOne(
+        { _id: targetPackageId },
+        {
+          $set: {
+            routingMode: 'AUTO_PROVIDER',
+            preferredProvider: chosen.provider,
+            providerRef: String(chosen.externalSkuOrPid),
+            priceGroupId: null,
+            updatedAt: now,
+          },
+        }
+      );
+    } else {
+      const cat = (await CategoryModel.findById(payload.categoryId).lean()) as any;
+      if (!cat) throw new Error('CATEGORY_NOT_FOUND');
+      targetPackageId = uuidv4();
+      const baseSlug =
+        payload.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 60) || 'product';
+      const slug = `${baseSlug}-${targetPackageId.slice(0, 6)}`;
+      await PackageModel.create({
+        _id: targetPackageId,
+        name: payload.name,
+        slug,
+        category: cat.name,
+        categoryId: cat._id,
+        price: payload.price,
+        isAvailable: payload.isAvailable,
+        routingMode: 'AUTO_PROVIDER',
+        preferredProvider: chosen.provider,
+        minMarginCents: payload.minMarginCents,
+        providerRef: String(chosen.externalSkuOrPid),
+        imageUrl: payload.imageUrl || '',
+        subtitle: payload.subtitle || '',
+        allowBulkIds: Boolean(payload.allowBulkIds),
+        enableNameVerification: payload.enableNameVerification !== false,
+        priceGroupId: null,
+        notes: `Fixed supplier (${chosen.provider}) from comparison group: ${group.name}`,
+        updatedAt: now,
+      });
+    }
+
+    // Strictly map ONLY the single chosen supplier (no secondary/fallback mappings)
+    const pci = (await ProviderCatalogItemModel.findOne({
+      provider: chosen.provider,
+      externalSkuOrPid: String(chosen.externalSkuOrPid),
+    }).lean()) as any;
+
+    await ProviderMappingModel.deleteMany({ catalogItemId: targetPackageId });
+    await ProviderMappingModel.create({
+      _id: uuidv4(),
+      catalogItemId: targetPackageId,
+      provider: chosen.provider,
+      externalSkuOrPid: String(chosen.externalSkuOrPid),
+      priority: 1,
+      lastCostUsd: pci ? Number(pci.effectiveCostUsd) : Number(chosen.lastCostUsd),
+      inStock: pci ? Boolean(pci.inStock) : Boolean(chosen.inStock),
+      regionalPricing: pci ? Boolean(pci.regionalPricing) : false,
+      createdAt: now,
+    });
+
+    // Detach any old linkedPackageId pointing to this package so groups stay comparison-only
+    await PriceGroupModel.updateMany(
+      { linkedPackageId: targetPackageId },
+      { $set: { linkedPackageId: null, updatedAt: now } }
+    );
+
+    const groups = await this.listPriceGroups();
+    return {
+      packageId: targetPackageId,
+      provider: chosen.provider,
+      externalSkuOrPid: String(chosen.externalSkuOrPid),
+      group: groups.find((g) => g.id === groupId)!,
+    };
+  },
+
   async unlinkPriceGroupFromPackage(packageId: string, now: string): Promise<void> {
     await Promise.all([
       PackageModel.updateOne({ _id: packageId }, { $set: { priceGroupId: null, updatedAt: now } }),
@@ -2814,10 +3869,16 @@ export const store = {
     return Boolean(found);
   },
 
-  async revokeSessionJti(jti: string, userId: string, deviceId: string | null, reason: string): Promise<void> {
+  async revokeSessionJti(
+    jti: string,
+    userId: string,
+    deviceId: string | null,
+    reason: string,
+    ttlMs = 13 * 60 * 60 * 1000
+  ): Promise<void> {
     if (!jti || !isMongooseConnected()) return;
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + 13 * 60 * 60 * 1000); // Slightly longer than 12h JWT TTL
+    const expiresAt = new Date(now.getTime() + ttlMs);
     await RevokedSessionModel.updateOne(
       { _id: jti },
       {
@@ -3187,5 +4248,834 @@ export const store = {
         memory,
       };
     }
+  },
+
+  // -------------------------------------------------------------------------
+  // PRICING SETTINGS (USD -> PKR) & PACKAGE COST MAP
+  // -------------------------------------------------------------------------
+  async getPricingSettings() {
+    const now = new Date().toISOString();
+    const existing = (await PricingSettingsModel.findById('default').lean()) as any;
+    if (existing) {
+      let profitTrackingStartAt =
+        typeof existing.profitTrackingStartAt === 'string' && existing.profitTrackingStartAt.trim()
+          ? existing.profitTrackingStartAt.trim()
+          : '';
+      // Auto-initialize cutoff once on upgrade so legacy Cost Rs. 0 orders never inflate profit
+      if (!profitTrackingStartAt) {
+        profitTrackingStartAt = now;
+        await PricingSettingsModel.updateOne(
+          { _id: 'default' },
+          { $set: { profitTrackingStartAt } }
+        );
+      }
+      return {
+        usdToPkrRate: round2(Number(existing.usdToPkrRate) || 292),
+        targetProfitMinPkr: round2(Math.max(0, Number.isFinite(Number(existing.targetProfitMinPkr)) ? Number(existing.targetProfitMinPkr) : 20)),
+        targetProfitMaxPkr: round2(Math.max(0, Number.isFinite(Number(existing.targetProfitMaxPkr)) ? Number(existing.targetProfitMaxPkr) : 30)),
+        profitTrackingStartAt,
+        updatedBy: String(existing.updatedBy || 'SYSTEM'),
+        updatedAt: String(existing.updatedAt || now),
+      };
+    }
+    await PricingSettingsModel.updateOne(
+      { _id: 'default' },
+      {
+        $setOnInsert: {
+          _id: 'default',
+          usdToPkrRate: 292,
+          targetProfitMinPkr: 20,
+          targetProfitMaxPkr: 30,
+          profitTrackingStartAt: now,
+          updatedBy: 'SYSTEM',
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
+    );
+    return {
+      usdToPkrRate: 292,
+      targetProfitMinPkr: 20,
+      targetProfitMaxPkr: 30,
+      profitTrackingStartAt: now,
+      updatedBy: 'SYSTEM',
+      updatedAt: now,
+    };
+  },
+
+  async updatePricingSettings(
+    input: {
+      usdToPkrRate?: number;
+      targetProfitMinPkr?: number;
+      targetProfitMaxPkr?: number;
+      profitTrackingStartAt?: string;
+      resetProfitTrackingFromNow?: boolean;
+    },
+    adminId: string
+  ) {
+    const prev = await this.getPricingSettings();
+    const now = new Date().toISOString();
+    const nextRate =
+      input.usdToPkrRate !== undefined ? round2(input.usdToPkrRate) : prev.usdToPkrRate;
+    const nextMin =
+      input.targetProfitMinPkr !== undefined
+        ? round2(Math.max(0, input.targetProfitMinPkr))
+        : prev.targetProfitMinPkr;
+    const nextMaxRaw =
+      input.targetProfitMaxPkr !== undefined
+        ? round2(Math.max(0, input.targetProfitMaxPkr))
+        : prev.targetProfitMaxPkr;
+    const nextMax = Math.max(nextMin, nextMaxRaw);
+    const nextStartAt = input.resetProfitTrackingFromNow
+      ? now
+      : input.profitTrackingStartAt
+        ? new Date(input.profitTrackingStartAt).toISOString()
+        : prev.profitTrackingStartAt;
+
+    await PricingSettingsModel.updateOne(
+      { _id: 'default' },
+      {
+        $set: {
+          usdToPkrRate: nextRate,
+          targetProfitMinPkr: nextMin,
+          targetProfitMaxPkr: nextMax,
+          profitTrackingStartAt: nextStartAt,
+          updatedBy: adminId,
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
+    );
+    return {
+      previous: prev,
+      current: {
+        usdToPkrRate: nextRate,
+        targetProfitMinPkr: nextMin,
+        targetProfitMaxPkr: nextMax,
+        profitTrackingStartAt: nextStartAt,
+        updatedBy: adminId,
+        updatedAt: now,
+      },
+    };
+  },
+
+  async getPackageCostMap(packageIds?: string[]) {
+    const pkgQuery = packageIds && packageIds.length > 0 ? { _id: { $in: packageIds } } : {};
+    const pkgs = (await PackageModel.find(pkgQuery)
+      .select({ _id: 1, preferredProvider: 1, providerRef: 1, apiCostUsd: 1 })
+      .lean()) as any[];
+    const ids = pkgs.map((p) => String(p._id));
+    const mappings =
+      ids.length > 0
+        ? ((await ProviderMappingModel.find({ catalogItemId: { $in: ids } })
+            .sort({ priority: 1 })
+            .lean()) as any[])
+        : [];
+    const lookupKeys = new Set<string>();
+    const refSkus = new Set<string>();
+    for (const m of mappings) {
+      lookupKeys.add(`${m.provider}::${m.externalSkuOrPid}`);
+    }
+    for (const p of pkgs) {
+      if (p.providerRef) refSkus.add(String(p.providerRef));
+    }
+    const allSkus = Array.from(new Set([...mappings.map((m) => String(m.externalSkuOrPid)), ...refSkus]));
+    const catalogItems =
+      allSkus.length > 0
+        ? ((await ProviderCatalogItemModel.find({ externalSkuOrPid: { $in: allSkus } })
+            .select({ provider: 1, externalSkuOrPid: 1, effectiveCostUsd: 1, priceUsd: 1, costExactUsd: 1 })
+            .lean()) as any[])
+        : [];
+    const catByKey = new Map<string, any>();
+    for (const item of catalogItems) {
+      catByKey.set(`${item.provider}::${item.externalSkuOrPid}`, item);
+    }
+    const mappingsByPkg = new Map<string, any[]>();
+    for (const m of mappings) {
+      const k = String(m.catalogItemId);
+      if (!mappingsByPkg.has(k)) mappingsByPkg.set(k, []);
+      mappingsByPkg.get(k)!.push(m);
+    }
+
+    const extractUsd = (item: any, fallbackCents: number | null | undefined): number => {
+      if (item?.costExactUsd) {
+        const parsed = Number(item.costExactUsd);
+        if (Number.isFinite(parsed) && parsed > 0) return round2(parsed);
+      }
+      const cents =
+        (typeof item?.effectiveCostUsd === 'number' && item.effectiveCostUsd > 0
+          ? item.effectiveCostUsd
+          : typeof item?.priceUsd === 'number' && item.priceUsd > 0
+            ? item.priceUsd
+            : fallbackCents) || 0;
+      return round2(cents / 100);
+    };
+
+    const result = new Map<string, { costUsd: number; supplier: ProviderCode | null }>();
+    for (const pkg of pkgs) {
+      const pkgId = String(pkg._id);
+      const list = mappingsByPkg.get(pkgId) || [];
+      let chosen: { costUsd: number; supplier: ProviderCode | null } | null = null;
+      if (pkg.preferredProvider && pkg.providerRef) {
+        const direct = catByKey.get(`${pkg.preferredProvider}::${pkg.providerRef}`);
+        if (direct) {
+          chosen = { costUsd: extractUsd(direct, null), supplier: pkg.preferredProvider as ProviderCode };
+        }
+      }
+      if (!chosen && pkg.preferredProvider) {
+        const prefMap = list.find((m) => m.provider === pkg.preferredProvider);
+        if (prefMap) {
+          const item = catByKey.get(`${prefMap.provider}::${prefMap.externalSkuOrPid}`);
+          const usd = extractUsd(item, prefMap.lastCostUsd);
+          if (usd > 0) chosen = { costUsd: usd, supplier: prefMap.provider as ProviderCode };
+        }
+      }
+      if (!chosen && list.length > 0) {
+        for (const m of list) {
+          const item = catByKey.get(`${m.provider}::${m.externalSkuOrPid}`);
+          const usd = extractUsd(item, m.lastCostUsd);
+          if (usd > 0) {
+            chosen = { costUsd: usd, supplier: m.provider as ProviderCode };
+            break;
+          }
+        }
+      }
+      if (!chosen && typeof pkg.apiCostUsd === 'number' && Number.isFinite(pkg.apiCostUsd) && pkg.apiCostUsd > 0) {
+        chosen = { costUsd: round2(pkg.apiCostUsd), supplier: (pkg.preferredProvider || null) as ProviderCode | null };
+      }
+      if (chosen && chosen.costUsd > 0) {
+        result.set(pkgId, chosen);
+      }
+    }
+    return result;
+  },
+
+  // -------------------------------------------------------------------------
+  // ADMIN DIRECT ORDERS
+  // -------------------------------------------------------------------------
+  async createAdminDirectOrderAtomic(input: {
+    orderId: string;
+    orderCode: string;
+    clientRequestId: string;
+    packageId: string;
+    unitPriceMinorUnits: number;
+    playerIdEnc: string;
+    directCustomerNote: string;
+    skipWalletDeduction: boolean;
+    routingTarget: RoutingMode;
+    isBulkOrder: boolean;
+    adminId: string;
+    now: string;
+  }) {
+    const [pkgSnap, pricing, costMap] = await Promise.all([
+      PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean() as Promise<any>,
+      this.getPricingSettings(),
+      this.getPackageCostMap([input.packageId]),
+    ]);
+    if (!pkgSnap) throw new Error('PACKAGE_NOT_FOUND');
+
+    const costUsd = costMap.get(input.packageId)?.costUsd || 0;
+    const profitSnap = computeOrderProfitSnapshot({
+      unitPriceMinorUnits: input.unitPriceMinorUnits,
+      costUsd,
+      usdToPkrRate: pricing.usdToPkrRate,
+    });
+
+    const orderStatus = getInitialOrderStatusForApprovedPayment(input.routingTarget);
+    const doc = await OrderModel.create({
+      _id: input.orderId,
+      orderCode: input.orderCode,
+      clientRequestId: input.clientRequestId,
+      customerId: 'ADMIN_DIRECT',
+      packageId: input.packageId,
+      packageNameSnapshot: pkgSnap.name || null,
+      packageCategorySnapshot: pkgSnap.category || null,
+      playerIdEnc: input.playerIdEnc,
+      unitPriceSnapshot: input.unitPriceMinorUnits,
+      paymentMethod: 'DIRECT_PAYMENT_VERIFY',
+      paymentMethodName: input.skipWalletDeduction ? 'Direct External' : 'Direct Internal',
+      paymentRefEnc: encrypt(`DIRECT:${input.orderCode}`),
+      paymentStatus: 'APPROVED',
+      orderStatus,
+      routingTarget: input.routingTarget,
+      dispatchState: input.routingTarget === 'MANUAL_DASHBOARD' ? 'PENDING_MANUAL_PROCESSING' : 'PENDING',
+      isBulkOrder: input.isBulkOrder,
+      orderSource: 'ADMIN_DIRECT',
+      directCustomerNote: input.directCustomerNote || 'Direct Customer',
+      skipWalletDeduction: input.skipWalletDeduction,
+      usdRateAtOrder: profitSnap.usdRateAtOrder,
+      costPriceUsd: profitSnap.costPriceUsd,
+      costPricePkr: profitSnap.costPricePkr,
+      salePricePkr: profitSnap.salePricePkr,
+      netProfitPkr: profitSnap.netProfitPkr,
+      cashLedgerCredited: false,
+      cashLedgerRefunded: false,
+      createdAt: input.now,
+      updatedAt: input.now,
+    });
+
+    if (input.skipWalletDeduction) {
+      const credited = await this.creditCashLedgerIdempotent({
+        idempotencyKey: `direct_order:${input.orderId}`,
+        eventType: 'DIRECT_ORDER_IN',
+        amountPkr: profitSnap.salePricePkr,
+        note: `Direct order ${input.orderCode}${input.directCustomerNote ? ` (${input.directCustomerNote})` : ''}`,
+        actorId: input.adminId,
+      }).catch(() => false);
+      if (credited) {
+        await OrderModel.updateOne({ _id: input.orderId }, { $set: { cashLedgerCredited: true } });
+      }
+    }
+
+    const [hydrated] = await this._hydrateMongoOrders([doc.toObject()]);
+    return hydrated;
+  },
+
+  // -------------------------------------------------------------------------
+  // PROFIT SUMMARY AGGREGATION (STRICTLY COMPLETED ORDERS)
+  // -------------------------------------------------------------------------
+  async getProfitSummary(source: 'all' | 'user' | 'direct' = 'all') {
+    const pricing = await this.getPricingSettings();
+    const trackingCutoff = pricing.profitTrackingStartAt;
+    const nowDate = new Date();
+    const startOfToday = new Date(
+      Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate())
+    ).toISOString();
+    const startOf7Days = new Date(nowDate.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const startOfMonth = new Date(
+      Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)
+    ).toISOString();
+
+    const sourceMatch: Record<string, unknown> = { orderStatus: 'COMPLETED' };
+    if (source === 'user') {
+      sourceMatch.$or = [{ orderSource: 'USER' }, { orderSource: { $exists: false } }, { orderSource: null }];
+    } else if (source === 'direct') {
+      sourceMatch.orderSource = 'ADMIN_DIRECT';
+    }
+
+    // Only count orders with real tracked cost AFTER profitTrackingStartAt
+    const trackedMatch: Record<string, unknown> = {
+      ...sourceMatch,
+      costPricePkr: { $gt: 0 },
+      ...(trackingCutoff ? { createdAt: { $gte: trackingCutoff } } : {}),
+    };
+
+    const effectiveDateExpr = { $ifNull: ['$completedAt', '$updatedAt'] };
+    const saleExpr = {
+      $cond: [
+        { $gt: [{ $ifNull: ['$salePricePkr', 0] }, 0] },
+        '$salePricePkr',
+        { $divide: [{ $ifNull: ['$unitPriceSnapshot', 0] }, 100] },
+      ],
+    };
+    const costExpr = { $ifNull: ['$costPricePkr', 0] };
+    const profitExpr = {
+      $cond: [
+        { $gt: [{ $ifNull: ['$salePricePkr', 0] }, 0] },
+        { $ifNull: ['$netProfitPkr', 0] },
+        { $subtract: [saleExpr, costExpr] },
+      ],
+    };
+
+    const aggPeriod = async (sinceIso?: string) => {
+      const match = sinceIso
+        ? { ...trackedMatch, $and: [{ $expr: { $gte: [effectiveDateExpr, sinceIso] } }] }
+        : trackedMatch;
+      const rows = (await OrderModel.aggregate([
+        { $match: match },
+        {
+          $group: {
+            _id: null,
+            orderCount: { $sum: 1 },
+            totalRevenuePkr: { $sum: saleExpr },
+            totalCostPkr: { $sum: costExpr },
+            netProfitPkr: { $sum: profitExpr },
+          },
+        },
+      ])) as any[];
+      const r = rows[0] || {};
+      return {
+        orderCount: Number(r.orderCount || 0),
+        totalRevenuePkr: round2(Number(r.totalRevenuePkr || 0)),
+        totalCostPkr: round2(Number(r.totalCostPkr || 0)),
+        netProfitPkr: round2(Number(r.netProfitPkr || 0)),
+      };
+    };
+
+    const legacyCountQuery: Record<string, unknown> = trackingCutoff
+      ? {
+          ...sourceMatch,
+          $or: [
+            { createdAt: { $lt: trackingCutoff } },
+            { costPricePkr: { $lte: 0 } },
+            { costPricePkr: { $exists: false } },
+            { costPricePkr: null },
+          ],
+        }
+      : {
+          ...sourceMatch,
+          $or: [
+            { costPricePkr: { $lte: 0 } },
+            { costPricePkr: { $exists: false } },
+            { costPricePkr: null },
+          ],
+        };
+
+    const [today, last7Days, thisMonth, allTime, perPackRaw, validPkgs, excludedLegacyCount] =
+      await Promise.all([
+        aggPeriod(startOfToday),
+        aggPeriod(startOf7Days),
+        aggPeriod(startOfMonth),
+        aggPeriod(undefined),
+        OrderModel.aggregate([
+          { $match: trackedMatch },
+          {
+            $group: {
+              _id: '$packageId',
+              packageName: { $first: '$packageNameSnapshot' },
+              unitsSold: { $sum: 1 },
+              totalRevenuePkr: { $sum: saleExpr },
+              totalCostPkr: { $sum: costExpr },
+              totalProfitPkr: { $sum: profitExpr },
+            },
+          },
+          { $sort: { totalProfitPkr: -1, unitsSold: -1 } },
+          { $limit: 50 },
+        ]),
+        PackageModel.find().select({ _id: 1, name: 1 }).lean(),
+        OrderModel.countDocuments(legacyCountQuery),
+      ]);
+
+    const pkgNameMap = new Map<string, string>();
+    for (const p of validPkgs as any[]) {
+      if (p?._id && p?.name) pkgNameMap.set(String(p._id), String(p.name));
+    }
+
+    // Only include real products/packs — never emit "Unknown Pack" legacy rows
+    const perPack = (perPackRaw as any[])
+      .filter((r) => {
+        const pid = String(r._id || '').trim();
+        return pid.length > 0 && pkgNameMap.has(pid);
+      })
+      .map((r) => {
+        const pid = String(r._id || '');
+        const units = Number(r.unitsSold || 0);
+        const totalProfit = round2(Number(r.totalProfitPkr || 0));
+        return {
+          packageId: pid,
+          packageName: pkgNameMap.get(pid) || String(r.packageName || ''),
+          unitsSold: units,
+          totalRevenuePkr: round2(Number(r.totalRevenuePkr || 0)),
+          totalCostPkr: round2(Number(r.totalCostPkr || 0)),
+          totalProfitPkr: totalProfit,
+          avgProfitPerPackPkr: units > 0 ? round2(totalProfit / units) : 0,
+        };
+      });
+
+    return {
+      source,
+      usdToPkrRate: pricing.usdToPkrRate,
+      profitTrackingStartAt: trackingCutoff,
+      excludedLegacyCount,
+      today,
+      last7Days,
+      thisMonth,
+      allTime,
+      perPack,
+      generatedAt: nowDate.toISOString(),
+    };
+  },
+
+  // -------------------------------------------------------------------------
+  // NET WORTH STATE & IDEMPOTENT CASH LEDGER
+  // -------------------------------------------------------------------------
+  async getNetWorthState() {
+    const existing = (await NetWorthStateModel.findById('default').lean()) as any;
+    if (existing) {
+      return {
+        binanceUsdt: round2(Number(existing.binanceUsdt) || 0),
+        cashLedgerPkr: round2(Number(existing.cashLedgerPkr) || 0),
+        otherPkr: round2(Number(existing.otherPkr) || 0),
+        baselineSetAt: existing.baselineSetAt || null,
+        updatedBy: String(existing.updatedBy || 'SYSTEM'),
+        updatedAt: String(existing.updatedAt || new Date().toISOString()),
+      };
+    }
+    const now = new Date().toISOString();
+    await NetWorthStateModel.updateOne(
+      { _id: 'default' },
+      {
+        $setOnInsert: {
+          _id: 'default',
+          binanceUsdt: 0,
+          cashLedgerPkr: 0,
+          otherPkr: 0,
+          baselineSetAt: null,
+          updatedBy: 'SYSTEM',
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
+    );
+    return {
+      binanceUsdt: 0,
+      cashLedgerPkr: 0,
+      otherPkr: 0,
+      baselineSetAt: null,
+      updatedBy: 'SYSTEM',
+      updatedAt: now,
+    };
+  },
+
+  async _createNetWorthSnapshot(input: {
+    eventType:
+      | 'BASELINE'
+      | 'USDT_CONVERSION'
+      | 'CASH_ADJUSTMENT'
+      | 'DEPOSIT_IN'
+      | 'ORDER_PAYMENT_IN'
+      | 'DIRECT_ORDER_IN'
+      | 'REFUND_OUT';
+    idempotencyKey?: string;
+    binanceUsdt: number;
+    cashLedgerPkr: number;
+    otherPkr: number;
+    usdToPkrRate: number;
+    effectiveRate?: number | null;
+    deltaPkr: number;
+    pkrAmount?: number | null;
+    usdtAmount?: number | null;
+    note?: string;
+    actorId: string;
+    now: string;
+  }) {
+    const binancePkr = round2(input.binanceUsdt * input.usdToPkrRate);
+    const totalPkr = round2(binancePkr + input.cashLedgerPkr + input.otherPkr);
+    const totalUsdtEquivalent = input.usdToPkrRate > 0 ? round2(totalPkr / input.usdToPkrRate) : 0;
+    const doc: Record<string, unknown> = {
+      _id: uuidv4(),
+      eventType: input.eventType,
+      binanceUsdt: round2(input.binanceUsdt),
+      cashLedgerPkr: round2(input.cashLedgerPkr),
+      otherPkr: round2(input.otherPkr),
+      usdToPkrRate: round2(input.usdToPkrRate),
+      binancePkr,
+      totalPkr,
+      totalUsdtEquivalent,
+      effectiveRate: input.effectiveRate ? round2(input.effectiveRate) : null,
+      deltaPkr: round2(input.deltaPkr),
+      pkrAmount: input.pkrAmount !== undefined && input.pkrAmount !== null ? round2(input.pkrAmount) : null,
+      usdtAmount: input.usdtAmount !== undefined && input.usdtAmount !== null ? round2(input.usdtAmount) : null,
+      note: String(input.note || '').slice(0, 240),
+      actorId: input.actorId,
+      createdAt: input.now,
+    };
+    if (input.idempotencyKey) {
+      doc.idempotencyKey = input.idempotencyKey;
+    }
+    await NetWorthSnapshotModel.create(doc);
+  },
+
+  async getNetWorthSummary(apiBalanceInput?: {
+    totalUsdt: number;
+    available: boolean;
+    breakdown: { ragner: number | null; th: number | null; gorib: number | null };
+  }) {
+    const [state, pricing, snapshots] = await Promise.all([
+      this.getNetWorthState(),
+      this.getPricingSettings(),
+      NetWorthSnapshotModel.find().sort({ createdAt: -1 }).limit(15).lean(),
+    ]);
+    const apiUsdtBalance = round2(apiBalanceInput ? apiBalanceInput.totalUsdt : state.binanceUsdt);
+    const apiBalanceAvailable = Boolean(apiBalanceInput?.available);
+    const apiBalanceBreakdown = apiBalanceInput?.breakdown || {
+      ragner: null,
+      th: null,
+      gorib: null,
+    };
+    const apiUsdtPkr = round2(apiUsdtBalance * pricing.usdToPkrRate);
+    const totalPkr = round2(apiUsdtPkr + state.cashLedgerPkr);
+    const totalUsdtEquivalent = pricing.usdToPkrRate > 0 ? round2(totalPkr / pricing.usdToPkrRate) : 0;
+    const lastSnap = (snapshots as any[])[0] || null;
+    const prevSnap = (snapshots as any[])[1] || null;
+    const deltaFromLastSnapshotPkr = lastSnap
+      ? round2(totalPkr - (prevSnap ? Number(prevSnap.totalPkr || 0) : Number(lastSnap.totalPkr || 0)))
+      : 0;
+    return {
+      apiUsdtBalance,
+      apiUsdtPkr,
+      apiBalanceAvailable,
+      apiBalanceBreakdown,
+      binanceUsdt: apiUsdtBalance,
+      cashLedgerPkr: state.cashLedgerPkr,
+      otherPkr: state.otherPkr,
+      usdToPkrRate: pricing.usdToPkrRate,
+      binancePkr: apiUsdtPkr,
+      totalPkr,
+      totalUsdtEquivalent,
+      deltaFromLastSnapshotPkr,
+      baselineSetAt: state.baselineSetAt,
+      updatedAt: state.updatedAt,
+      recentSnapshots: (snapshots as any[]).map((s) => ({
+        id: String(s._id),
+        eventType: s.eventType,
+        binanceUsdt: round2(Number(s.binanceUsdt || 0)),
+        cashLedgerPkr: round2(Number(s.cashLedgerPkr || 0)),
+        otherPkr: round2(Number(s.otherPkr || 0)),
+        usdToPkrRate: round2(Number(s.usdToPkrRate || 0)),
+        binancePkr: round2(Number(s.binancePkr || 0)),
+        totalPkr: round2(Number(s.totalPkr || 0)),
+        totalUsdtEquivalent: round2(Number(s.totalUsdtEquivalent || 0)),
+        effectiveRate: typeof s.effectiveRate === 'number' ? round2(s.effectiveRate) : null,
+        deltaPkr: round2(Number(s.deltaPkr || 0)),
+        pkrAmount: typeof s.pkrAmount === 'number' ? round2(s.pkrAmount) : null,
+        usdtAmount: typeof s.usdtAmount === 'number' ? round2(s.usdtAmount) : null,
+        note: String(s.note || ''),
+        actorId: String(s.actorId || 'SYSTEM'),
+        createdAt: String(s.createdAt || ''),
+      })),
+    };
+  },
+
+  async setNetWorthBaseline(
+    input: { binanceUsdt: number; cashLedgerPkr: number; otherPkr?: number; note?: string },
+    adminId: string
+  ) {
+    const [prev, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
+    const now = new Date().toISOString();
+    const binanceUsdt = round2(Math.max(0, input.binanceUsdt));
+    const cashLedgerPkr = round2(Math.max(0, input.cashLedgerPkr));
+    const otherPkr = round2(Math.max(0, input.otherPkr ?? 0));
+    const prevTotal = round2(prev.binanceUsdt * pricing.usdToPkrRate + prev.cashLedgerPkr + prev.otherPkr);
+    const nextTotal = round2(binanceUsdt * pricing.usdToPkrRate + cashLedgerPkr + otherPkr);
+
+    await NetWorthStateModel.updateOne(
+      { _id: 'default' },
+      {
+        $set: {
+          binanceUsdt,
+          cashLedgerPkr,
+          otherPkr,
+          baselineSetAt: now,
+          updatedBy: adminId,
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
+    );
+    await this._createNetWorthSnapshot({
+      eventType: 'BASELINE',
+      binanceUsdt,
+      cashLedgerPkr,
+      otherPkr,
+      usdToPkrRate: pricing.usdToPkrRate,
+      deltaPkr: round2(nextTotal - prevTotal),
+      note: input.note || 'Baseline set',
+      actorId: adminId,
+      now,
+    });
+    return {
+      previous: prev,
+      summary: await this.getNetWorthSummary(),
+    };
+  },
+
+  async convertCashToUsdt(
+    input: { pkrSpent: number; usdtBought: number; note?: string; allowOverride?: boolean },
+    adminId: string
+  ) {
+    const pkrSpent = round2(input.pkrSpent);
+    const usdtBought = round2(input.usdtBought);
+    if (pkrSpent <= 0 || usdtBought <= 0) throw new Error('INVALID_AMOUNT');
+    const pricing = await this.getPricingSettings();
+    const now = new Date().toISOString();
+    await this.getNetWorthState();
+
+    const filter: Record<string, unknown> = { _id: 'default' };
+    if (!input.allowOverride) {
+      filter.cashLedgerPkr = { $gte: pkrSpent };
+    }
+    const updated = (await NetWorthStateModel.findOneAndUpdate(
+      filter,
+      {
+        $inc: { cashLedgerPkr: -pkrSpent, binanceUsdt: usdtBought },
+        $set: { updatedBy: adminId, updatedAt: now },
+      },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!updated) throw new Error('INSUFFICIENT_CASH_LEDGER');
+
+    const safeCash = round2(Number(updated.cashLedgerPkr || 0));
+    const safeUsdt = round2(Number(updated.binanceUsdt || 0));
+    const safeOther = round2(Number(updated.otherPkr || 0));
+    await NetWorthStateModel.updateOne(
+      { _id: 'default' },
+      { $set: { cashLedgerPkr: safeCash, binanceUsdt: safeUsdt } }
+    );
+
+    const effectiveRate = round2(pkrSpent / usdtBought);
+    const deltaPkr = round2(usdtBought * pricing.usdToPkrRate - pkrSpent);
+    await this._createNetWorthSnapshot({
+      eventType: 'USDT_CONVERSION',
+      binanceUsdt: safeUsdt,
+      cashLedgerPkr: safeCash,
+      otherPkr: safeOther,
+      usdToPkrRate: pricing.usdToPkrRate,
+      effectiveRate,
+      deltaPkr,
+      pkrAmount: pkrSpent,
+      usdtAmount: usdtBought,
+      note: input.note || `Converted Rs. ${pkrSpent} to ${usdtBought} USDT @ ${effectiveRate}`,
+      actorId: adminId,
+      now,
+    });
+    return {
+      effectiveRate,
+      pkrSpent,
+      usdtBought,
+      summary: await this.getNetWorthSummary(),
+    };
+  },
+
+  async adjustCashLedger(
+    input: { direction: 'ADD' | 'SUBTRACT'; amountPkr: number; note: string; allowOverride?: boolean },
+    adminId: string
+  ) {
+    const amountPkr = round2(input.amountPkr);
+    if (amountPkr <= 0) throw new Error('INVALID_AMOUNT');
+    const pricing = await this.getPricingSettings();
+    const now = new Date().toISOString();
+    await this.getNetWorthState();
+
+    const delta = input.direction === 'ADD' ? amountPkr : -amountPkr;
+    const filter: Record<string, unknown> = { _id: 'default' };
+    if (input.direction === 'SUBTRACT' && !input.allowOverride) {
+      filter.cashLedgerPkr = { $gte: amountPkr };
+    }
+    const updated = (await NetWorthStateModel.findOneAndUpdate(
+      filter,
+      {
+        $inc: { cashLedgerPkr: delta },
+        $set: { updatedBy: adminId, updatedAt: now },
+      },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!updated) throw new Error('INSUFFICIENT_CASH_LEDGER');
+
+    const safeCash = round2(Number(updated.cashLedgerPkr || 0));
+    const safeUsdt = round2(Number(updated.binanceUsdt || 0));
+    const safeOther = round2(Number(updated.otherPkr || 0));
+    await NetWorthStateModel.updateOne({ _id: 'default' }, { $set: { cashLedgerPkr: safeCash } });
+
+    await this._createNetWorthSnapshot({
+      eventType: 'CASH_ADJUSTMENT',
+      binanceUsdt: safeUsdt,
+      cashLedgerPkr: safeCash,
+      otherPkr: safeOther,
+      usdToPkrRate: pricing.usdToPkrRate,
+      deltaPkr: delta,
+      pkrAmount: amountPkr,
+      note: input.note,
+      actorId: adminId,
+      now,
+    });
+    return {
+      direction: input.direction,
+      amountPkr,
+      summary: await this.getNetWorthSummary(),
+    };
+  },
+
+  async creditCashLedgerIdempotent(input: {
+    idempotencyKey: string;
+    eventType: 'DEPOSIT_IN' | 'ORDER_PAYMENT_IN' | 'DIRECT_ORDER_IN';
+    amountPkr: number;
+    note: string;
+    actorId: string;
+  }): Promise<boolean> {
+    const amountPkr = round2(input.amountPkr);
+    if (amountPkr <= 0) return false;
+    const [state, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
+    const now = new Date().toISOString();
+    try {
+      await this._createNetWorthSnapshot({
+        eventType: input.eventType,
+        idempotencyKey: input.idempotencyKey,
+        binanceUsdt: state.binanceUsdt,
+        cashLedgerPkr: round2(state.cashLedgerPkr + amountPkr),
+        otherPkr: state.otherPkr,
+        usdToPkrRate: pricing.usdToPkrRate,
+        deltaPkr: amountPkr,
+        pkrAmount: amountPkr,
+        note: input.note,
+        actorId: input.actorId,
+        now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) return false;
+      throw err;
+    }
+    await NetWorthStateModel.updateOne(
+      { _id: 'default' },
+      { $inc: { cashLedgerPkr: amountPkr }, $set: { updatedBy: input.actorId, updatedAt: now } },
+      { upsert: true }
+    );
+    return true;
+  },
+
+  async debitCashLedgerIdempotent(input: {
+    idempotencyKey: string;
+    eventType: 'REFUND_OUT';
+    amountPkr: number;
+    note: string;
+    actorId: string;
+  }): Promise<boolean> {
+    const amountPkr = round2(input.amountPkr);
+    if (amountPkr <= 0) return false;
+    const [state, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
+    const now = new Date().toISOString();
+    try {
+      await this._createNetWorthSnapshot({
+        eventType: input.eventType,
+        idempotencyKey: input.idempotencyKey,
+        binanceUsdt: state.binanceUsdt,
+        cashLedgerPkr: round2(state.cashLedgerPkr - amountPkr),
+        otherPkr: state.otherPkr,
+        usdToPkrRate: pricing.usdToPkrRate,
+        deltaPkr: -amountPkr,
+        pkrAmount: amountPkr,
+        note: input.note,
+        actorId: input.actorId,
+        now,
+      });
+    } catch (err) {
+      if (isUniqueConstraintError(err)) return false;
+      throw err;
+    }
+    await NetWorthStateModel.updateOne(
+      { _id: 'default' },
+      { $inc: { cashLedgerPkr: -amountPkr }, $set: { updatedBy: input.actorId, updatedAt: now } },
+      { upsert: true }
+    );
+    return true;
+  },
+
+  async getAdminNavCounts() {
+    const [pendingOrders, pendingTopups, manualOrders] = await Promise.all([
+      OrderModel.countDocuments({ paymentStatus: 'PENDING_VERIFICATION' }),
+      WalletTransactionModel.countDocuments({
+        status: 'PENDING_VERIFICATION',
+        type: { $in: ['DEPOSIT', 'PAYMENT_CLEAR'] },
+      }),
+      OrderModel.countDocuments({
+        routingTarget: 'MANUAL_DASHBOARD',
+        orderStatus: { $in: ['MANUAL_PROCESSING', 'QUEUED'] },
+        paymentStatus: 'APPROVED',
+      }),
+    ]);
+    return {
+      pendingVerifications: pendingOrders + pendingTopups,
+      manualQueueCount: manualOrders,
+    };
   },
 };

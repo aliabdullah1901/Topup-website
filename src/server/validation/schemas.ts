@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PRODUCT_RECEIPT_TYPES } from '../utils/receipt.ts';
 import { CATEGORY_MODES, PROVIDERS, ROUTING_MODES } from '../utils/routing.ts';
 
 export const adminLoginSchema = z.object({
@@ -101,8 +102,8 @@ export const createOrderMessageSchema = z.object({
 export const createOrderSchema = z.object({
   packageId: z.string().uuid(),
   playerId: z.string().trim().max(64).optional(),
-  playerIds: z.array(z.string().trim().min(3).max(64)).min(1).max(25).optional(),
-  quantity: z.number().int().min(1).max(25).default(1),
+  playerIds: z.array(z.string().trim().min(3).max(64)).min(1).max(100).optional(),
+  quantity: z.number().int().min(1).max(100).default(1),
   paymentMethod: z.enum(['CREDIT_LEDGER', 'WALLET_BALANCE', 'DIRECT_PAYMENT_VERIFY']),
   paymentMethodId: z.string().uuid().optional(),
   paymentMethodName: z.string().trim().max(120).optional(),
@@ -114,11 +115,11 @@ export const createOrderSchema = z.object({
 export const createCartOrderItemSchema = z.object({
   packageId: z.string().uuid(),
   playerId: z.string().trim().max(64).default(''),
-  quantity: z.number().int().min(1).max(25).default(1),
+  quantity: z.number().int().min(1).max(100).default(1),
 });
 
 export const createCartOrderSchema = z.object({
-  items: z.array(createCartOrderItemSchema).min(1).max(50),
+  items: z.array(createCartOrderItemSchema).min(1).max(100),
   paymentMethod: z.enum(['CREDIT_LEDGER', 'WALLET_BALANCE', 'DIRECT_PAYMENT_VERIFY']),
   paymentMethodId: z.string().uuid().optional(),
   paymentMethodName: z.string().trim().max(120).optional(),
@@ -140,7 +141,7 @@ export const adminDecisionSchema = z.object({
 export const adminUpdateOrderStatusSchema = z.object({
   orderStatus: z.enum(['QUEUED', 'MANUAL_PROCESSING', 'COMPLETED', 'CANCELLED']),
   notes: z.string().trim().max(500).optional(),
-  deliveryCodes: z.array(z.string().trim().min(1).max(200)).max(25).optional(),
+  deliveryCodes: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
 });
 
 export const adminDispatchOrderSchema = z.object({
@@ -179,10 +180,10 @@ export const createPackageSchema = z.object({
   slug: z
     .string()
     .trim()
-    .min(2)
+    .min(1)
     .max(120)
     .regex(/^[a-z0-9-]+$/),
-  categoryId: z.string().uuid(),
+  categoryId: z.string().trim().min(1).max(128),
   price: z.number().int().min(1).max(10_000_000),
   isAvailable: z.boolean().default(true),
   routingMode: z.enum(ROUTING_MODES).optional(),
@@ -194,13 +195,22 @@ export const createPackageSchema = z.object({
   allowBulkIds: z.boolean().default(false),
   enableNameVerification: z.boolean().default(true),
   requiresPlayerId: z.boolean().default(true),
-  priceGroupId: z.string().uuid().nullable().optional(),
+  receiptType: z.enum(PRODUCT_RECEIPT_TYPES).default('NONE'),
+  receiptUcAmount: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  receiptGameTitle: z.string().trim().max(60).optional(),
+  receiptProductName: z.string().trim().max(120).optional(),
+  receiptVipPoints: z.number().int().min(0).max(1_000_000).nullable().optional(),
+  priceGroupId: z.string().trim().max(128).nullable().optional(),
+  apiCostUsd: z.number().finite().min(0).max(100_000).nullable().optional(),
+  profitMarginMode: z.enum(['GLOBAL_RANGE', 'FIXED_PKR', 'PERCENT']).optional(),
+  profitMarginValue: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  roundingStep: z.union([z.literal(1), z.literal(5), z.literal(10)]).optional(),
   notes: z.string().trim().max(400).optional(),
 });
 
 export const updatePackageSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
-  categoryId: z.string().uuid().optional(),
+  categoryId: z.string().trim().min(1).max(128).optional(),
   price: z.number().int().min(1).max(10_000_000).optional(),
   isAvailable: z.boolean().optional(),
   routingMode: z.enum(ROUTING_MODES).optional(),
@@ -212,7 +222,16 @@ export const updatePackageSchema = z.object({
   allowBulkIds: z.boolean().optional(),
   enableNameVerification: z.boolean().optional(),
   requiresPlayerId: z.boolean().optional(),
-  priceGroupId: z.string().uuid().nullable().optional(),
+  receiptType: z.enum(PRODUCT_RECEIPT_TYPES).optional(),
+  receiptUcAmount: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  receiptGameTitle: z.string().trim().max(60).optional(),
+  receiptProductName: z.string().trim().max(120).optional(),
+  receiptVipPoints: z.number().int().min(0).max(1_000_000).nullable().optional(),
+  priceGroupId: z.string().trim().max(128).nullable().optional(),
+  apiCostUsd: z.number().finite().min(0).max(100_000).nullable().optional(),
+  profitMarginMode: z.enum(['GLOBAL_RANGE', 'FIXED_PKR', 'PERCENT']).optional(),
+  profitMarginValue: z.number().finite().min(0).max(1_000_000).nullable().optional(),
+  roundingStep: z.union([z.literal(1), z.literal(5), z.literal(10)]).optional(),
   notes: z.string().trim().max(400).optional(),
 });
 
@@ -231,6 +250,11 @@ export const publishSyncedItemSchema = z.object({
   allowBulkIds: z.boolean().default(false),
   enableNameVerification: z.boolean().default(true),
   requiresPlayerId: z.boolean().default(true),
+  receiptType: z.enum(PRODUCT_RECEIPT_TYPES).default('NONE'),
+  receiptUcAmount: z.number().int().min(1).max(1_000_000).nullable().optional(),
+  receiptGameTitle: z.string().trim().max(60).optional(),
+  receiptProductName: z.string().trim().max(120).optional(),
+  receiptVipPoints: z.number().int().min(0).max(1_000_000).nullable().optional(),
   priceGroupId: z.string().uuid().nullable().optional(),
   notes: z.string().trim().max(400).optional(),
 });
@@ -265,6 +289,29 @@ export const applyPriceGroupBestPriceSchema = z.discriminatedUnion('mode', [
     mode: z.literal('NEW'),
     name: z.string().trim().min(2).max(120),
     categoryId: z.string().uuid(),
+    price: z.number().int().min(1).max(10_000_000),
+    subtitle: z.string().trim().max(180).optional(),
+    imageUrl: safeHttpUrl.optional(),
+    minMarginCents: z.number().int().min(0).max(1_000_000).default(0),
+    allowBulkIds: z.boolean().default(false),
+    enableNameVerification: z.boolean().default(true),
+    isAvailable: z.boolean().default(true),
+  }),
+]);
+
+export const assignSingleSupplierFromGroupSchema = z.discriminatedUnion('mode', [
+  z.object({
+    mode: z.literal('EXISTING'),
+    provider: z.enum(PROVIDERS),
+    externalSkuOrPid: z.string().trim().min(1).max(120),
+    packageId: z.string().min(1).max(120),
+  }),
+  z.object({
+    mode: z.literal('NEW'),
+    provider: z.enum(PROVIDERS),
+    externalSkuOrPid: z.string().trim().min(1).max(120),
+    name: z.string().trim().min(2).max(120),
+    categoryId: z.string().min(1).max(120),
     price: z.number().int().min(1).max(10_000_000),
     subtitle: z.string().trim().max(180).optional(),
     imageUrl: safeHttpUrl.optional(),
@@ -335,4 +382,113 @@ export const whitelistProxyIpSchema = z.object({
 
 export const rotateProxySchema = z.object({
   reason: z.string().trim().max(200).optional(),
+});
+
+const finiteNonNegNumber = (max = 1_000_000_000) =>
+  z
+    .number()
+    .finite('Must be a valid finite number')
+    .min(0, 'Must be 0 or greater')
+    .max(max, 'Value exceeds allowed limit');
+
+const finitePosNumber = (max = 1_000_000_000) =>
+  z
+    .number()
+    .finite('Must be a valid finite number')
+    .positive('Must be greater than 0')
+    .max(max, 'Value exceeds allowed limit');
+
+export const pricingSettingsUpdateSchema = z
+  .object({
+    usdToPkrRate: finitePosNumber(5000).refine((v) => v >= 1, 'Rate must be at least 1').optional(),
+    targetProfitMinPkr: finiteNonNegNumber(1_000_000).optional(),
+    targetProfitMaxPkr: finiteNonNegNumber(1_000_000).optional(),
+    profitTrackingStartAt: z
+      .string()
+      .trim()
+      .refine((v) => Number.isFinite(Date.parse(v)), 'Invalid ISO date')
+      .optional(),
+    resetProfitTrackingFromNow: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.usdToPkrRate !== undefined ||
+      data.targetProfitMinPkr !== undefined ||
+      data.targetProfitMaxPkr !== undefined ||
+      data.profitTrackingStartAt !== undefined ||
+      data.resetProfitTrackingFromNow === true,
+    { message: 'Provide at least one pricing setting to update' }
+  );
+
+export const adminDirectOrderSchema = z.object({
+  packageId: z.string().trim().min(1).max(128),
+  playerId: z.string().trim().max(64).default(''),
+  playerIds: z.array(z.string().trim().min(3).max(64)).min(1).max(100).optional(),
+  quantity: z.number().int().min(1).max(100).default(1),
+  salePricePkr: finitePosNumber(10_000_000).optional(),
+  directCustomerNote: z.string().trim().max(160).optional(),
+  skipWalletDeduction: z.boolean().default(true),
+  clientRequestId: z.string().trim().min(6).max(128).optional(),
+});
+
+export const netWorthBaselineSchema = z.object({
+  binanceUsdt: finiteNonNegNumber(100_000_000).optional().default(0),
+  cashLedgerPkr: finiteNonNegNumber(10_000_000_000),
+  otherPkr: finiteNonNegNumber(10_000_000_000).optional().default(0),
+  note: z.string().trim().max(240).optional(),
+});
+
+export const netWorthConvertUsdtSchema = z.object({
+  pkrSpent: finitePosNumber(10_000_000_000),
+  usdtBought: finitePosNumber(100_000_000),
+  note: z.string().trim().max(240).optional(),
+  allowOverride: z.boolean().optional().default(false),
+});
+
+export const netWorthAdjustSchema = z.object({
+  direction: z.enum(['ADD', 'SUBTRACT']),
+  amountPkr: finitePosNumber(10_000_000_000),
+  note: z.string().trim().min(2, 'Reason is required').max(240),
+  allowOverride: z.boolean().optional().default(false),
+});
+
+export const manualNoticeItemSchema = z.object({
+  id: z.string().trim().min(1).max(80).optional(),
+  title: z.string().trim().min(2, 'Title must be at least 2 characters').max(120, 'Title is too long'),
+  message: z.string().trim().min(2, 'Message must be at least 2 characters').max(500, 'Message is too long'),
+  level: z.enum(['INFO', 'DELAY', 'PAUSED']),
+  packIds: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+  active: z.boolean().default(true),
+  updatedAt: z.string().optional(),
+});
+
+export const manualNoticesUpdateSchema = z.object({
+  enabled: z.boolean(),
+  items: z.array(manualNoticeItemSchema).max(30, 'Maximum 30 manual notices allowed'),
+});
+
+const pushEndpointSchema = z
+  .string()
+  .trim()
+  .min(16, 'Invalid push endpoint')
+  .max(2048, 'Push endpoint too long')
+  .refine((val) => {
+    try {
+      const parsed = new URL(val);
+      return parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Push endpoint must be a valid HTTPS URL');
+
+export const adminPushSubscribeSchema = z.object({
+  endpoint: pushEndpointSchema,
+  keys: z.object({
+    p256dh: z.string().trim().min(16, 'Invalid p256dh key').max(512),
+    auth: z.string().trim().min(8, 'Invalid auth key').max(256),
+  }),
+});
+
+export const adminPushUnsubscribeSchema = z.object({
+  endpoint: pushEndpointSchema,
 });

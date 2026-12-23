@@ -519,26 +519,109 @@ export function startPeriodicCatalogSync(): void {
 
 let orderSyncTimer: NodeJS.Timeout | null = null;
 let orderSyncRunning = false;
+let orderSyncRequestedAgain = false;
+
+const SUPPLIER_ORDER_MIN_INTERVAL_MS = 1200; // ~50 orders/min per supplier max to avoid 429 rate limits
+const SUPPLIER_SYNC_MIN_INTERVAL_MS = 350;
+const BALANCE_CACHE_TTL_MS = 20_000;
+
+const lastSupplierOrderAt = new Map<ProviderCode, number>();
+let cachedBalances: Awaited<ReturnType<typeof getProviderBalances>> | null = null;
+let cachedBalancesAt = 0;
+let cachedBalancesInFlight: Promise<Awaited<ReturnType<typeof getProviderBalances>>> | null = null;
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForSupplierOrderSlot(provider: ProviderCode): Promise<void> {
+  const prev = lastSupplierOrderAt.get(provider) || 0;
+  const elapsed = Date.now() - prev;
+  const wait = SUPPLIER_ORDER_MIN_INTERVAL_MS - elapsed;
+  if (wait > 0) {
+    await sleepMs(wait);
+  }
+  lastSupplierOrderAt.set(provider, Date.now());
+}
+
+export async function getProviderBalancesCached(): Promise<Awaited<ReturnType<typeof getProviderBalances>> | null> {
+  const now = Date.now();
+  if (cachedBalances && now - cachedBalancesAt < BALANCE_CACHE_TTL_MS) {
+    return cachedBalances;
+  }
+  if (cachedBalancesInFlight) {
+    return cachedBalancesInFlight.catch(() => null);
+  }
+  cachedBalancesInFlight = getProviderBalances()
+    .then((res) => {
+      cachedBalances = res;
+      cachedBalancesAt = Date.now();
+      return res;
+    })
+    .finally(() => {
+      cachedBalancesInFlight = null;
+    });
+  return cachedBalancesInFlight.catch(() => null);
+}
+
+function deductCachedSupplierBalance(provider: ProviderCode, costCents: number): void {
+  if (!cachedBalances || !Number.isFinite(costCents) || costCents <= 0) return;
+  if (provider === 'RAGNER' && cachedBalances.ragner.balanceCents !== null) {
+    cachedBalances.ragner.balanceCents = Math.max(0, cachedBalances.ragner.balanceCents - costCents);
+  } else if (provider === 'TH_GAMER' && cachedBalances.th.balanceCents !== null) {
+    cachedBalances.th.balanceCents = Math.max(0, cachedBalances.th.balanceCents - costCents);
+  } else if (provider === 'GORIB' && cachedBalances.gorib.balanceCents !== null) {
+    cachedBalances.gorib.balanceCents = Math.max(0, cachedBalances.gorib.balanceCents - costCents);
+  }
+}
+
+export function kickAutomatedOrderCycle(): void {
+  if (orderSyncRunning) {
+    orderSyncRequestedAgain = true;
+    return;
+  }
+  setTimeout(() => {
+    runAutomatedOrderCycle().catch(() => {});
+  }, 50);
+}
 
 async function runAutomatedOrderCycle(): Promise<void> {
-  if (orderSyncRunning) return;
+  if (orderSyncRunning) {
+    orderSyncRequestedAgain = true;
+    return;
+  }
   orderSyncRunning = true;
   try {
-    // 1. Auto-dispatch any approved QUEUED non-manual orders that haven't been sent to a supplier yet
-    const pendingDispatch = await store.listPendingAutoDispatchOrders();
-    for (const item of pendingDispatch) {
-      await dispatchOrderToProvider(item.id, 'SYSTEM_AUTO', false).catch((err) => {
-        console.warn('[auto-dispatch] failed for order', item.id, err?.message || err);
-      });
-    }
+    do {
+      orderSyncRequestedAgain = false;
 
-    // 2. Auto-sync status for all active dispatched orders (completes & refunds automatically)
-    const activeOrders = await store.listActiveDispatchedOrders();
-    for (const item of activeOrders) {
-      await syncProviderOrderStatus(item.id, 'SYSTEM_AUTO_SYNC').catch((err) => {
-        console.warn('[auto-sync] failed for order', item.id, err?.message || err);
-      });
-    }
+      // 1. Auto-dispatch approved QUEUED non-manual orders sequentially (paced per supplier)
+      const pendingDispatch = await store.listPendingAutoDispatchOrders();
+      for (const item of pendingDispatch) {
+        await dispatchOrderToProvider(item.id, 'SYSTEM_AUTO', false).catch((err) => {
+          console.warn('[auto-dispatch] failed for order', item.id, err?.message || err);
+        });
+      }
+
+      // 2. Auto-sync status for active dispatched orders (bounded batch + nextSyncAfter backoff)
+      const activeOrders = await store.listActiveDispatchedOrders(25);
+      for (const item of activeOrders) {
+        await syncProviderOrderStatus(item.id, 'SYSTEM_AUTO_SYNC').catch((err) => {
+          console.warn('[auto-sync] failed for order', item.id, err?.message || err);
+        });
+        await sleepMs(SUPPLIER_SYNC_MIN_INTERVAL_MS);
+      }
+
+      // 3. Read-only verification for TIMEOUT_NEEDS_VERIFY manual-queue orders (bounded + backoff; never HTTP_409)
+      const timeoutVerifyOrders = await store.listTimeoutNeedsVerifyOrders(10);
+      for (const item of timeoutVerifyOrders) {
+        await verifyTimeoutManualOrder(item.id, 'SYSTEM_AUTO_SYNC').catch((err) => {
+          console.warn('[timeout-verify] failed for order', item.id, err?.message || err);
+        });
+        await sleepMs(SUPPLIER_SYNC_MIN_INTERVAL_MS);
+      }
+    } while (orderSyncRequestedAgain);
   } finally {
     orderSyncRunning = false;
   }
@@ -586,6 +669,7 @@ export interface PlayerValidationResult {
 let ragnerValidateQueue: Promise<void> = Promise.resolve();
 let lastRagnerValidateAt = 0;
 let cachedFallbackValidatePids: { pids: number[]; expiresAt: number } | null = null;
+let lastKnownGoodValidatePid: number | null = null;
 const nonValidatingPids = new Set<number>();
 const playerValidationCache = new Map<string, { result: PlayerValidationResult; expiresAt: number }>();
 const playerValidationInFlight = new Map<string, Promise<PlayerValidationResult>>();
@@ -599,11 +683,19 @@ function extractRagnerNickname(payload: any): string {
   const candidates = [
     payload?.data?.nickname,
     payload?.data?.player_name,
+    payload?.data?.user_name,
     payload?.data?.username,
     payload?.data?.ign,
     payload?.data?.name,
+    payload?.data?.player?.nickname,
+    payload?.data?.player?.name,
+    payload?.data?.account?.nickname,
+    payload?.data?.account?.name,
+    payload?.data?.result?.nickname,
+    payload?.result?.nickname,
     payload?.nickname,
     payload?.player_name,
+    payload?.username,
   ];
   for (const raw of candidates) {
     if (raw === null || raw === undefined) continue;
@@ -669,16 +761,21 @@ async function resolveValidationProductIds(packageId?: string): Promise<number[]
     }
   }
 
-  // 2. Prioritized non-regional STANDARD TOPUP PUBG PIDs from synced catalog
+  // 2. Previously confirmed working validating PID (fast path when a product's own PID fails)
+  if (lastKnownGoodValidatePid) {
+    push(lastKnownGoodValidatePid);
+  }
+
+  // 3. Prioritized non-regional STANDARD TOPUP PUBG PIDs from synced catalog
   const catalogPids = await store.findRagnerValidationProductIds();
   for (const pid of catalogPids) push(pid);
 
-  // 3. Optional explicit env override
+  // 4. Optional explicit env override
   if (process.env.RAGNER_VALIDATE_PRODUCT_ID) {
     push(process.env.RAGNER_VALIDATE_PRODUCT_ID);
   }
 
-  if (ordered.length >= 2) return ordered;
+  if (ordered.length >= 3) return ordered;
 
   // 4. Cached live fetch from Ragner topup products list (skipping QR_LOGIN & VOUCHER)
   if (cachedFallbackValidatePids && cachedFallbackValidatePids.expiresAt > Date.now()) {
@@ -760,7 +857,8 @@ async function callRagnerValidatePlayerOnce(
 export async function validatePlayerDirect(
   playerId: string,
   packageId?: string,
-  serverId?: string
+  serverId?: string,
+  options?: { ignoreDisabledFlag?: boolean }
 ): Promise<PlayerValidationResult> {
   const cleanPlayerId = playerId.trim();
   const cleanServerId = serverId?.trim() || '';
@@ -773,7 +871,7 @@ export async function validatePlayerDirect(
     };
   }
 
-  if (packageId) {
+  if (packageId && !options?.ignoreDisabledFlag) {
     const pkg = await store.findPackageById(packageId);
     if (pkg && pkg.enableNameVerification === false) {
       return {
@@ -814,68 +912,119 @@ export async function validatePlayerDirect(
       };
     }
 
-    const firstPid = candidatePids[0];
-    let r = await callRagnerValidatePlayerOnce(
-      keys.ragnerBaseUrl,
-      keys.ragnerApiKey,
-      firstPid,
-      cleanPlayerId,
-      cleanServerId || undefined
-    );
-
+    const maxAttempts = Math.min(3, candidatePids.length);
+    let lastRes: any = null;
     let retried = false;
-    let nickname = r.status === 200 && r.data?.success ? extractRagnerNickname(r.data) : '';
-    const firstOptional = Boolean(r.data?.data?.validation_optional);
+    let nickname = '';
+    let lastOptional = false;
+    let rateLimited = false;
+    let networkTimedOut = false;
 
-    if (r.status === 200 && r.data?.success && !nickname && firstOptional) {
-      // Remember PIDs that skip validation so future checks jump straight to a real validating product
-      nonValidatingPids.add(firstPid);
-    }
-
-    // If Ragner returns null/empty nickname (or a validation_optional PID), retry exactly one more time after minimum cooldown
-    if (r.status === 200 && r.data?.success && !nickname) {
-      retried = true;
-      const retryPid = firstOptional && candidatePids.length > 1 ? candidatePids[1] : firstPid;
-      r = await callRagnerValidatePlayerOnce(
+    for (let i = 0; i < maxAttempts; i++) {
+      const pid = candidatePids[i];
+      if (i > 0) retried = true;
+      const r = await callRagnerValidatePlayerOnce(
         keys.ragnerBaseUrl,
         keys.ragnerApiKey,
-        retryPid,
+        pid,
         cleanPlayerId,
         cleanServerId || undefined
       );
+      lastRes = r;
+
+      if (r.status === 429) {
+        rateLimited = true;
+        break;
+      }
+      if (r.status === 0 || r.status === 502 || r.status === 503 || r.status === 504) {
+        networkTimedOut = true;
+        break;
+      }
+
       if (r.status === 200 && r.data?.success) {
-        nickname = extractRagnerNickname(r.data);
-        if (!nickname && Boolean(r.data?.data?.validation_optional)) {
-          nonValidatingPids.add(retryPid);
+        const found = extractRagnerNickname(r.data);
+        if (found) {
+          nickname = found;
+          lastKnownGoodValidatePid = pid;
+          lastOptional = Boolean(r.data?.data?.validation_optional);
+          break;
         }
+        lastOptional = Boolean(r.data?.data?.validation_optional);
+        if (lastOptional) {
+          // Remember PIDs that skip validation so future checks jump straight to a real validating product
+          nonValidatingPids.add(pid);
+        }
+        // Try next distinct PID (even if validation_optional wasn't set)
+        continue;
+      }
+
+      // If this specific PID rejected validation (e.g., Card/Prime/non-validating product PID),
+      // remember it only on clear product-level rejection and try the next candidate PID.
+      const errText = String(r.data?.error?.message || r.data?.message || '').toLowerCase();
+      if (
+        r.status === 400 ||
+        r.status === 404 ||
+        r.status === 422 ||
+        errText.includes('product') ||
+        errText.includes('not support')
+      ) {
+        if (!errText.includes('player') && !errText.includes('invalid id')) {
+          nonValidatingPids.add(pid);
+        }
+        continue;
       }
     }
 
-    if (r.status === 200 && r.data?.success) {
-      const validationOptional = Boolean(r.data?.data?.validation_optional);
+    if (nickname) {
       const result: PlayerValidationResult = {
         supported: true,
-        validationOptional,
-        nickname: nickname || undefined,
-        verified: Boolean(nickname),
+        validationOptional: lastOptional,
+        nickname,
+        verified: true,
         retried,
-        message: nickname
-          ? nickname
-          : validationOptional
-            ? 'Nickname unavailable for this product.'
-            : 'Player nickname not found.',
+        message: nickname,
       };
-      if (nickname) {
-        playerValidationCache.set(cacheKey, {
-          result,
-          expiresAt: Date.now() + VALIDATE_CACHE_HIT_TTL_MS,
-        });
-      } else {
-        playerValidationCache.set(cacheKey, {
-          result,
-          expiresAt: Date.now() + Math.min(VALIDATE_CACHE_MISS_TTL_MS, 15_000),
-        });
-      }
+      playerValidationCache.set(cacheKey, {
+        result,
+        expiresAt: Date.now() + VALIDATE_CACHE_HIT_TTL_MS,
+      });
+      return result;
+    }
+
+    if (rateLimited) {
+      return {
+        supported: true,
+        validationOptional: false,
+        verified: false,
+        retried,
+        message: 'Player verification is temporarily busy. Please try again in a few seconds.',
+      };
+    }
+
+    if (networkTimedOut) {
+      return {
+        supported: true,
+        validationOptional: false,
+        verified: false,
+        retried,
+        message: 'Player verification timed out. Please try again in a moment.',
+      };
+    }
+
+    if (lastRes && lastRes.status === 200 && lastRes.data?.success) {
+      const result: PlayerValidationResult = {
+        supported: true,
+        validationOptional: lastOptional,
+        verified: false,
+        retried,
+        message: lastOptional
+          ? 'Nickname unavailable for this product.'
+          : 'Player nickname not found.',
+      };
+      playerValidationCache.set(cacheKey, {
+        result,
+        expiresAt: Date.now() + Math.min(VALIDATE_CACHE_MISS_TTL_MS, 15_000),
+      });
       return result;
     }
 
@@ -884,7 +1033,7 @@ export async function validatePlayerDirect(
       validationOptional: false,
       verified: false,
       retried,
-      message: r.data?.error?.message || 'Unable to verify Player ID.',
+      message: lastRes?.data?.error?.message || lastRes?.data?.message || 'Unable to verify Player ID.',
     };
     return errResult;
   })().finally(() => {
@@ -904,9 +1053,32 @@ export async function validatePlayerForPackage(
 }
 
 // ---------------------------------------------------------------------------
-// 4. ORDER DISPATCH WITH PROFIT LOCK & AUTO-FAILOVER
+// 4. STRICT SINGLE-SUPPLIER ORDER DISPATCH (ZERO AUTO-FALLBACK, ATOMIC LOCK)
 // ---------------------------------------------------------------------------
-async function getOrderedCandidates(order: any): Promise<CandidateMapping[]> {
+function isAmbiguousNetworkError(err: any): boolean {
+  const code = String(err?.code || err?.cause?.code || '').toUpperCase();
+  const name = String(err?.name || '').toUpperCase();
+  const msg = String(err?.message || '').toUpperCase();
+  return (
+    name === 'ABORTERROR' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ESOCKETTIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    code === 'EPIPE' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code.startsWith('UND_ERR_') ||
+    msg.includes('ABORT') ||
+    msg.includes('TIMEOUT') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('FETCH FAILED') ||
+    msg.includes('NETWORK')
+  );
+}
+
+async function getPrimaryCandidate(order: any): Promise<CandidateMapping | null> {
   const candidates = await store.getDispatchCandidates(order.package_id);
 
   if (candidates.length === 0 && order.provider_ref) {
@@ -917,45 +1089,50 @@ async function getOrderedCandidates(order: any): Promise<CandidateMapping[]> {
         : order.routing_target === 'GORIB'
           ? 'GORIB'
           : 'RAGNER');
-    candidates.push({
+    return {
       provider: inferredProvider,
       externalSkuOrPid: String(order.provider_ref),
       priority: 1,
       costCents: 0,
       inStock: true,
       regionalPricing: false,
-    });
+    };
   }
+
+  if (candidates.length === 0) return null;
 
   const mode = String(order.routing_target || order.routing_mode || '');
-  if (mode === 'AUTO_BEST_PRICE') {
-    return candidates
-      .filter((c) => c.inStock)
-      .sort((a, b) => a.costCents - b.costCents || a.priority - b.priority);
-  }
 
+  // Strictly pick ONE assigned primary supplier. Never fall back to a second supplier.
   if (mode === 'AUTO_PROVIDER' && order.preferred_provider) {
-    return candidates.filter((c) => c.provider === order.preferred_provider);
+    return candidates.find((c) => c.provider === order.preferred_provider) || null;
   }
 
   if (mode === 'TH_GAMER_QUEUE') {
-    return candidates.filter((c) => c.provider === 'TH_GAMER');
+    return candidates.find((c) => c.provider === 'TH_GAMER') || null;
   }
 
   if (mode === 'RAGNER_QUEUE' || mode === 'PRICE_CHECK_DEFAULT_RAGNER') {
-    return candidates.filter((c) => c.provider === 'RAGNER');
+    return candidates.find((c) => c.provider === 'RAGNER') || null;
   }
 
-  return candidates;
+  if (mode === 'AUTO_BEST_PRICE') {
+    // Select the single primary best-price supplier only (never retry on a second supplier if it fails).
+    const sorted = [...candidates].sort(
+      (a, b) => Number(b.inStock) - Number(a.inStock) || a.costCents - b.costCents || a.priority - b.priority
+    );
+    return sorted[0] || null;
+  }
+
+  const sorted = [...candidates].sort((a, b) => a.priority - b.priority || a.costCents - b.costCents);
+  return sorted[0] || null;
 }
 
-async function attemptSingleProviderDispatch(
-  candidate: CandidateMapping,
-  order: any,
-  playerId: string
-): Promise<{
+interface SingleDispatchOutcome {
   ok: boolean;
-  failoverEligible: boolean;
+  attemptStatus: 'SUCCESS' | 'FAILED' | 'UNKNOWN_TIMEOUT' | 'PRECHECK_FAILED';
+  errorCode?: string;
+  isConflict409?: boolean;
   providerOrderId?: string;
   providerStatus?: string;
   nextOrderStatus?: 'QUEUED' | 'COMPLETED';
@@ -963,186 +1140,711 @@ async function attemptSingleProviderDispatch(
   refundedCents?: number;
   deliveryCodes?: string[];
   errorMessage?: string;
-}> {
-  const keys = getProviderKeys();
-  const isRedeemOrder = playerId === 'REDEEM_CODE' || order.requires_player_id === false;
-  if (candidate.provider === 'TH_GAMER') {
-    if (!keys.thApiKey) {
-      return { ok: false, failoverEligible: true, errorMessage: 'TH Gamers key is not set on server.' };
-    }
-    const thBody: Record<string, unknown> = {
-      pid: candidate.externalSkuOrPid,
-      trxid: order.order_code,
-    };
-    if (!isRedeemOrder) thBody.userId = playerId;
+}
 
-    const r = await thProxyService.thGamersRequestJson(
-      '/orders',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-API-Key': keys.thApiKey },
-        body: JSON.stringify(thBody),
-      },
-      15000,
-      { isOrderPlacement: true }
-    );
-    const b = r.data || {};
-    if (b.orderCreated) {
-      const codes: string[] = [];
-      if (Array.isArray(b.codes)) codes.push(...b.codes.map(String).filter(Boolean));
-      else if (b.code || b.pin || b.voucher) codes.push(String(b.code || b.pin || b.voucher));
+interface ExistingOrderLookupResult {
+  found: boolean;
+  inconclusive: boolean;
+  conflictReason?: string;
+  providerOrderId?: string;
+  providerStatus?: string;
+  nextOrderStatus?: 'QUEUED' | 'COMPLETED' | 'CANCELLED';
+  costCents?: number;
+  refundedCents?: number;
+  deliveryCodes?: string[];
+}
+
+function computeNextSyncAfterIso(
+  nowMs: number,
+  attempts: number,
+  mode: 'ACTIVE' | 'TIMEOUT_VERIFY'
+): string | null {
+  if (mode === 'TIMEOUT_VERIFY') {
+    if (attempts >= 24) return null; // Stop auto-polling after ~1h; admin can still click Verify
+    const delayMs = attempts < 5 ? 15_000 : attempts < 12 ? 45_000 : 180_000;
+    return new Date(nowMs + delayMs).toISOString();
+  }
+  const delayMs = attempts < 3 ? 15_000 : attempts < 8 ? 30_000 : attempts < 15 ? 60_000 : 180_000;
+  return new Date(nowMs + delayMs).toISOString();
+}
+
+function extractSafeErrorDetail(data: any, fallback: string): string {
+  if (!data) return fallback;
+  if (typeof data === 'string') return data.trim().slice(0, 240) || fallback;
+  const parts: string[] = [];
+  const code = data?.error?.code || data?.code;
+  const msg = data?.error?.message || data?.message || (typeof data?.error === 'string' ? data.error : '');
+  const detail = data?.detail || data?.reason || '';
+  if (code) parts.push(String(code));
+  if (msg && String(msg) !== String(code)) parts.push(String(msg));
+  if (detail && !parts.includes(String(detail))) parts.push(String(detail));
+  if (parts.length > 0) return parts.join(' — ').slice(0, 240);
+  try {
+    const raw = JSON.stringify(data);
+    return raw && raw !== '{}' ? `${fallback}: ${raw.slice(0, 180)}` : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function extractGoribCodes(d: any, gStatus: string): string[] {
+  const codes: string[] = [];
+  if (gStatus === 'partial' && Array.isArray(d?.items)) {
+    for (const it of d.items) {
+      if (String(it.status).toLowerCase() === 'done') {
+        if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
+        else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
+      }
+    }
+  } else if (Array.isArray(d?.codes)) {
+    codes.push(...d.codes.map(String).filter(Boolean));
+  } else if (d?.code || d?.voucher || d?.pin) {
+    codes.push(String(d.code || d.voucher || d.pin));
+  }
+  return codes;
+}
+
+function extractGenericCodes(d: any): string[] {
+  const codes: string[] = [];
+  if (Array.isArray(d?.delivery)) codes.push(...d.delivery.map(String).filter(Boolean));
+  else if (Array.isArray(d?.codes)) codes.push(...d.codes.map(String).filter(Boolean));
+  else if (Array.isArray(d?.serials)) codes.push(...d.serials.map(String).filter(Boolean));
+  else if (d?.code || d?.pin || d?.voucher) codes.push(String(d.code || d.pin || d.voucher));
+  return codes;
+}
+
+/**
+ * STRICTLY READ-ONLY lookup on the SAME supplier only.
+ * Never calls POST /order(s), never switches suppliers, never guess-matches by player_id.
+ */
+async function lookupExistingSupplierOrder(
+  provider: ProviderCode,
+  order: any,
+  idempotencyKey: string,
+  expectedSku: string
+): Promise<ExistingOrderLookupResult> {
+  const keys = getProviderKeys();
+  const orderCode = String(order.order_code || '').trim();
+  const existingProviderOrderId = String(order.provider_order_id || '').trim();
+  const normExpectedSku = String(expectedSku || '').trim().toLowerCase();
+
+  try {
+    if (provider === 'GORIB') {
+      if (!keys.goribApiKey) return { found: false, inconclusive: true, conflictReason: 'GORIB API key missing' };
+      const headers = { 'X-API-Key': keys.goribApiKey, Accept: 'application/json' };
+
+      const evaluateGoribRecord = (d: any, matchedByIdOrKey: boolean): ExistingOrderLookupResult | null => {
+        if (!d || typeof d !== 'object') return null;
+        const oid = d.order_id || d.id;
+        if (!oid) return null;
+        const itemKey = String(d.idempotency_key || d.idempotencyKey || '').trim();
+        const extRef = String(d.external_id || d.client_ref || d.reference || d.trxid || '').trim();
+        const exactMatch =
+          matchedByIdOrKey ||
+          (existingProviderOrderId && String(oid) === existingProviderOrderId) ||
+          (itemKey && (itemKey === idempotencyKey || itemKey === orderCode)) ||
+          (extRef && extRef === orderCode);
+        if (!exactMatch) return null;
+
+        const returnedSku = String(d.sku || d.product_sku || d.items?.[0]?.sku || '').trim().toLowerCase();
+        if (normExpectedSku && returnedSku && returnedSku !== normExpectedSku) {
+          return {
+            found: false,
+            inconclusive: false,
+            conflictReason: `Supplier SKU mismatch (expected ${expectedSku}, got ${returnedSku})`,
+          };
+        }
+
+        const gStatus = String(d.status || 'processing').toLowerCase();
+        const nextOrderStatus: 'QUEUED' | 'COMPLETED' | 'CANCELLED' =
+          gStatus === 'completed' || gStatus === 'done' || gStatus === 'partial'
+            ? 'COMPLETED'
+            : gStatus === 'failed' || gStatus === 'cancelled'
+              ? 'CANCELLED'
+              : 'QUEUED';
+        return {
+          found: true,
+          inconclusive: false,
+          providerOrderId: String(oid),
+          providerStatus: gStatus,
+          nextOrderStatus,
+          costCents: d.total_price_usd != null || d.unit_price_usd != null ? toCents(d.total_price_usd ?? d.unit_price_usd) : undefined,
+          refundedCents: toCents(d.refunded_usd || 0),
+          deliveryCodes: extractGoribCodes(d, gStatus),
+        };
+      };
+
+      // 1. Direct lookup if providerOrderId already known
+      if (existingProviderOrderId) {
+        const direct = await fetchJsonWithTimeout(
+          `${keys.goribBaseUrl}/api/v2/orders/${encodeURIComponent(existingProviderOrderId)}`,
+          { method: 'GET', headers },
+          10000
+        );
+        if (direct.status === 200 && direct.data) {
+          const parsed = evaluateGoribRecord(direct.data.data || direct.data, true);
+          if (parsed) return parsed;
+        }
+      }
+
+      // 2. Read-only list query matching strictly on idempotency_key / external_id / order_code
+      const listRes = await fetchJsonWithTimeout(
+        `${keys.goribBaseUrl}/api/v2/orders?limit=25`,
+        { method: 'GET', headers },
+        10000
+      );
+      if (listRes.status === 200 && listRes.data) {
+        const rawList =
+          Array.isArray(listRes.data?.data)
+            ? listRes.data.data
+            : Array.isArray(listRes.data?.orders)
+              ? listRes.data.orders
+              : Array.isArray(listRes.data)
+                ? listRes.data
+                : [];
+        const matches: ExistingOrderLookupResult[] = [];
+        for (const rec of rawList) {
+          const m = evaluateGoribRecord(rec, false);
+          if (m) {
+            if (m.conflictReason) return m;
+            matches.push(m);
+          }
+        }
+        if (matches.length === 1) return matches[0];
+        if (matches.length > 1) {
+          return {
+            found: false,
+            inconclusive: false,
+            conflictReason: `Multiple matching orders (${matches.length}) found on GORIB for ${orderCode}`,
+          };
+        }
+        return {
+          found: false,
+          inconclusive: true,
+          conflictReason: 'GORIB order lookup returned no exact idempotency-key match (may be a conflicting order).',
+        };
+      }
       return {
-        ok: true,
-        failoverEligible: false,
-        providerOrderId: String(b.orderId),
-        providerStatus: String(b.status || 'processing'),
-        nextOrderStatus: b.status === 'completed' ? 'COMPLETED' : 'QUEUED',
-        costCents: toCents(b.amountUsd ?? candidate.costCents / 100),
-        deliveryCodes: codes,
+        found: false,
+        inconclusive: true,
+        conflictReason: `GORIB read-only lookup unavailable (HTTP ${listRes.status}).`,
       };
     }
-    const errText = String(b.error || b.message || `TH HTTP ${r.status}`);
-    const isProxyHold =
-      r.errorCode === 'NEEDS_WHITELIST' ||
-      r.errorCode === 'DEGRADED_NO_PROXY' ||
-      r.errorCode === 'PENDING_PROXY' ||
-      Boolean(r.transportError);
-    if (isProxyHold) {
-      await thProxyService.enqueueManualOrderIfNeeded({
-        orderId: order.id,
-        orderCode: order.order_code,
-        idempotencyKey: order.client_request_id || `${order.id}:TH_GAMER`,
-        reasonCode: r.errorCode || `HTTP_${r.status}`,
-      });
-    }
-    const failoverEligible =
-      isProxyHold ||
-      r.status === 409 ||
-      errText.includes('STOCK') ||
-      errText.includes('DISABLED') ||
-      errText.includes('BALANCE');
-    return { ok: false, failoverEligible, errorMessage: errText };
-  }
 
-  if (candidate.provider === 'GORIB') {
-    if (!keys.goribApiKey) {
-      return { ok: false, failoverEligible: true, errorMessage: 'GORIB key is not set on server.' };
+    if (provider === 'TH_GAMER') {
+      if (!keys.thApiKey) return { found: false, inconclusive: true, conflictReason: 'TH Gamers API key missing' };
+
+      const evaluateThRecord = (d: any, matchedById: boolean): ExistingOrderLookupResult | null => {
+        if (!d || typeof d !== 'object') return null;
+        const oid = d.orderId || d.order_id || d.id;
+        if (!oid) return null;
+        const itemTrx = String(d.trxid || d.trxId || d.external_id || d.client_ref || '').trim();
+        const exactMatch =
+          matchedById ||
+          (existingProviderOrderId && String(oid) === existingProviderOrderId) ||
+          (itemTrx && itemTrx === orderCode);
+        if (!exactMatch) return null;
+
+        const returnedPid = String(d.pid || d.productId || d.sku || '').trim().toLowerCase();
+        if (normExpectedSku && returnedPid && returnedPid !== normExpectedSku) {
+          return {
+            found: false,
+            inconclusive: false,
+            conflictReason: `TH Gamers PID mismatch (expected ${expectedSku}, got ${returnedPid})`,
+          };
+        }
+
+        const pStatus = String(d.status || 'processing').toLowerCase();
+        const nextOrderStatus: 'QUEUED' | 'COMPLETED' | 'CANCELLED' =
+          pStatus === 'completed' || pStatus === 'done'
+            ? 'COMPLETED'
+            : pStatus === 'cancelled' || pStatus === 'failed'
+              ? 'CANCELLED'
+              : 'QUEUED';
+        return {
+          found: true,
+          inconclusive: false,
+          providerOrderId: String(oid),
+          providerStatus: pStatus,
+          nextOrderStatus,
+          costCents: d.amountUsd != null ? toCents(d.amountUsd) : undefined,
+          deliveryCodes: extractGenericCodes(d),
+        };
+      };
+
+      if (existingProviderOrderId) {
+        const direct = await thProxyService.thGamersRequestJson(
+          `/orders/${encodeURIComponent(existingProviderOrderId)}`,
+          { method: 'GET', headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' } },
+          10000,
+          { allowWhenNeedsWhitelist: true }
+        );
+        if (direct.status === 200 && direct.data) {
+          const parsed = evaluateThRecord(direct.data.data || direct.data, true);
+          if (parsed) return parsed;
+        }
+      }
+
+      if (orderCode) {
+        const byTrx = await thProxyService.thGamersRequestJson(
+          `/orders?trxid=${encodeURIComponent(orderCode)}`,
+          { method: 'GET', headers: { 'X-API-Key': keys.thApiKey, Accept: 'application/json' } },
+          10000,
+          { allowWhenNeedsWhitelist: true }
+        );
+        if (byTrx.status === 200 && byTrx.data) {
+          const body = byTrx.data;
+          const rawList = Array.isArray(body.orders)
+            ? body.orders
+            : Array.isArray(body.data)
+              ? body.data
+              : Array.isArray(body)
+                ? body
+                : body.orderId || body.order_id || body.id
+                  ? [body]
+                  : [];
+          const matches: ExistingOrderLookupResult[] = [];
+          for (const rec of rawList) {
+            const m = evaluateThRecord(rec, false);
+            if (m) {
+              if (m.conflictReason) return m;
+              matches.push(m);
+            }
+          }
+          if (matches.length === 1) return matches[0];
+          if (matches.length > 1) {
+            return {
+              found: false,
+              inconclusive: false,
+              conflictReason: `Multiple TH Gamers orders (${matches.length}) matched trxid ${orderCode}`,
+            };
+          }
+          return {
+            found: false,
+            inconclusive: true,
+            conflictReason: `No exact TH Gamers order matched trxid ${orderCode}.`,
+          };
+        }
+        return {
+          found: false,
+          inconclusive: true,
+          conflictReason: `TH Gamers lookup failed (${byTrx.errorCode || `HTTP ${byTrx.status}`}).`,
+        };
+      }
+      return { found: false, inconclusive: true, conflictReason: 'Missing orderCode for TH Gamers lookup.' };
     }
+
+    // RAGNER (Direct, no proxy)
+    if (!keys.ragnerApiKey) return { found: false, inconclusive: true, conflictReason: 'Ragner API key missing' };
+    const headers = { 'X-API-KEY': keys.ragnerApiKey, Accept: 'application/json' };
+
+    const evaluateRagnerRecord = (d: any, matchedById: boolean): ExistingOrderLookupResult | null => {
+      if (!d || typeof d !== 'object') return null;
+      const oid = d.order_id || d.id;
+      if (!oid) return null;
+      const itemKey = String(d.idempotency_key || d.client_ref || '').trim();
+      const exactMatch =
+        matchedById ||
+        (existingProviderOrderId && String(oid) === existingProviderOrderId) ||
+        (itemKey && (itemKey === idempotencyKey || itemKey === orderCode));
+      if (!exactMatch) return null;
+
+      const returnedPid = String(d.product_id || d.sku || '').trim().toLowerCase();
+      if (normExpectedSku && returnedPid && returnedPid !== normExpectedSku) {
+        return {
+          found: false,
+          inconclusive: false,
+          conflictReason: `Ragner product_id mismatch (expected ${expectedSku}, got ${returnedPid})`,
+        };
+      }
+
+      const pStatus = String(d.status || 'PENDING');
+      const upper = pStatus.toUpperCase();
+      const nextOrderStatus: 'QUEUED' | 'COMPLETED' | 'CANCELLED' =
+        upper === 'COMPLETED'
+          ? 'COMPLETED'
+          : upper === 'FAILED' || upper === 'CANCELED' || upper === 'CANCELLED'
+            ? 'CANCELLED'
+            : 'QUEUED';
+      return {
+        found: true,
+        inconclusive: false,
+        providerOrderId: String(oid),
+        providerStatus: pStatus,
+        nextOrderStatus,
+        costCents: d.price != null ? toCents(d.price) : undefined,
+        deliveryCodes: extractGenericCodes(d),
+      };
+    };
+
+    if (existingProviderOrderId) {
+      const direct = await fetchJsonWithTimeout(
+        `${keys.ragnerBaseUrl}/order/${encodeURIComponent(existingProviderOrderId)}`,
+        { method: 'GET', headers },
+        10000
+      );
+      if (direct.status === 200 && direct.data?.success && direct.data?.data) {
+        const parsed = evaluateRagnerRecord(direct.data.data, true);
+        if (parsed) return parsed;
+      }
+    }
+
+    const listRes = await fetchJsonWithTimeout(
+      `${keys.ragnerBaseUrl}/orders?per_page=25`,
+      { method: 'GET', headers },
+      10000
+    );
+    if (listRes.status === 200 && listRes.data) {
+      const rawList = Array.isArray(listRes.data?.data?.orders)
+        ? listRes.data.data.orders
+        : Array.isArray(listRes.data?.data)
+          ? listRes.data.data
+          : Array.isArray(listRes.data?.orders)
+            ? listRes.data.orders
+            : [];
+      const matches: ExistingOrderLookupResult[] = [];
+      for (const rec of rawList) {
+        const m = evaluateRagnerRecord(rec, false);
+        if (m) {
+          if (m.conflictReason) return m;
+          matches.push(m);
+        }
+      }
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) {
+        return {
+          found: false,
+          inconclusive: false,
+          conflictReason: `Multiple matching orders (${matches.length}) found on Ragner`,
+        };
+      }
+    }
+    return {
+      found: false,
+      inconclusive: true,
+      conflictReason: 'Ragner read-only lookup returned no exact idempotency-key match.',
+    };
+  } catch (err: any) {
+    return {
+      found: false,
+      inconclusive: true,
+      conflictReason: `Read-only lookup failed: ${err?.message || String(err)}`.slice(0, 200),
+    };
+  }
+}
+
+async function attemptSingleProviderDispatch(
+  candidate: CandidateMapping,
+  order: any,
+  playerId: string,
+  idempotencyKey: string
+): Promise<SingleDispatchOutcome> {
+  const keys = getProviderKeys();
+  const isRedeemOrder = playerId === 'REDEEM_CODE' || order.requires_player_id === false;
+
+  try {
+    if (candidate.provider === 'TH_GAMER') {
+      if (!keys.thApiKey) {
+        return {
+          ok: false,
+          attemptStatus: 'PRECHECK_FAILED',
+          errorCode: 'MISSING_API_KEY',
+          errorMessage: 'TH Gamers key is not set on server.',
+        };
+      }
+      const thBody: Record<string, unknown> = {
+        pid: candidate.externalSkuOrPid,
+        trxid: order.order_code,
+      };
+      if (!isRedeemOrder) thBody.userId = playerId;
+
+      const r = await thProxyService.thGamersRequestJson(
+        '/orders',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-API-Key': keys.thApiKey },
+          body: JSON.stringify(thBody),
+        },
+        15000,
+        { isOrderPlacement: true }
+      );
+      const b = r.data || {};
+      if (b.orderCreated && b.orderId) {
+        const codes: string[] = [];
+        if (Array.isArray(b.codes)) codes.push(...b.codes.map(String).filter(Boolean));
+        else if (b.code || b.pin || b.voucher) codes.push(String(b.code || b.pin || b.voucher));
+        return {
+          ok: true,
+          attemptStatus: 'SUCCESS',
+          providerOrderId: String(b.orderId),
+          providerStatus: String(b.status || 'processing'),
+          nextOrderStatus: b.status === 'completed' ? 'COMPLETED' : 'QUEUED',
+          costCents: toCents(b.amountUsd ?? candidate.costCents / 100),
+          deliveryCodes: codes,
+        };
+      }
+
+      const isGatewayOrTimeout =
+        Boolean(r.transportError) ||
+        r.status === 0 ||
+        r.status === 502 ||
+        r.status === 503 ||
+        r.status === 504;
+      const errText = extractSafeErrorDetail(b, `TH HTTP ${r.status}`);
+      const isProxyHold =
+        r.errorCode === 'NEEDS_WHITELIST' ||
+        r.errorCode === 'DEGRADED_NO_PROXY' ||
+        r.errorCode === 'PENDING_PROXY';
+
+      if (isGatewayOrTimeout && !isProxyHold) {
+        return {
+          ok: false,
+          attemptStatus: 'UNKNOWN_TIMEOUT',
+          errorCode: 'TIMEOUT_NEEDS_VERIFY',
+          errorMessage: `TH Gamers response uncertain (${r.errorCode || `HTTP_${r.status}`}). Verify on supplier dashboard before manual fulfillment. ${errText}`,
+        };
+      }
+
+      if (isProxyHold) {
+        await thProxyService.enqueueManualOrderIfNeeded({
+          orderId: order.id,
+          orderCode: order.order_code,
+          idempotencyKey,
+          reasonCode: r.errorCode || `HTTP_${r.status}`,
+        });
+        return {
+          ok: false,
+          attemptStatus: 'PRECHECK_FAILED',
+          errorCode: r.errorCode || 'TH_PROXY_HOLD',
+          errorMessage: errText,
+        };
+      }
+
+      if (r.status === 409) {
+        return {
+          ok: false,
+          attemptStatus: 'FAILED',
+          isConflict409: true,
+          errorCode: 'HTTP_409',
+          errorMessage: errText,
+        };
+      }
+
+      const derivedCode =
+        errText.toUpperCase().includes('STOCK')
+          ? 'OUT_OF_STOCK'
+          : errText.toUpperCase().includes('BALANCE')
+            ? 'INSUFFICIENT_BALANCE'
+            : !r.data
+              ? 'EMPTY_RESPONSE'
+              : `HTTP_${r.status}`;
+      return {
+        ok: false,
+        attemptStatus: 'FAILED',
+        errorCode: derivedCode,
+        errorMessage: errText,
+      };
+    }
+
+    if (candidate.provider === 'GORIB') {
+      if (!keys.goribApiKey) {
+        return {
+          ok: false,
+          attemptStatus: 'PRECHECK_FAILED',
+          errorCode: 'MISSING_API_KEY',
+          errorMessage: 'GORIB key is not set on server.',
+        };
+      }
+      const r = await fetchJsonWithTimeout(
+        `${keys.goribBaseUrl}/api/v2/orders`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-API-Key': keys.goribApiKey,
+            'Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            sku: candidate.externalSkuOrPid,
+            quantity: 1,
+            fields: isRedeemOrder ? {} : { player_id: playerId },
+          }),
+        },
+        15000
+      );
+      const d = r.data?.data || r.data || {};
+      const resolvedId = d.order_id || d.id;
+      if (r.status >= 200 && r.status < 300 && resolvedId) {
+        const gStatus = String(d.status || 'processing').toLowerCase();
+        const codes: string[] = [];
+        if (gStatus === 'partial' && Array.isArray(d.items)) {
+          for (const it of d.items) {
+            if (String(it.status).toLowerCase() === 'done') {
+              if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
+              else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
+            }
+          }
+        } else if (Array.isArray(d.codes)) {
+          codes.push(...d.codes.map(String).filter(Boolean));
+        } else if (d.code || d.voucher || d.pin) {
+          codes.push(String(d.code || d.voucher || d.pin));
+        }
+        const refundedCents = toCents(d.refunded_usd || 0);
+        return {
+          ok: true,
+          attemptStatus: 'SUCCESS',
+          providerOrderId: String(resolvedId),
+          providerStatus: gStatus,
+          nextOrderStatus:
+            gStatus === 'completed' || gStatus === 'done' || gStatus === 'partial' ? 'COMPLETED' : 'QUEUED',
+          costCents: toCents(d.total_price_usd ?? d.unit_price_usd ?? candidate.costCents / 100),
+          refundedCents,
+          deliveryCodes: codes,
+        };
+      }
+
+      if (r.status === 502 || r.status === 503 || r.status === 504) {
+        return {
+          ok: false,
+          attemptStatus: 'UNKNOWN_TIMEOUT',
+          errorCode: 'TIMEOUT_NEEDS_VERIFY',
+          errorMessage: `GORIB returned HTTP ${r.status}. Order may have been created — verify before fulfilling manually.`,
+        };
+      }
+
+      const codeStr = extractSafeErrorDetail(r.data, `GORIB HTTP ${r.status}`);
+      if (r.status === 409) {
+        return {
+          ok: false,
+          attemptStatus: 'FAILED',
+          isConflict409: true,
+          errorCode: 'HTTP_409',
+          errorMessage: codeStr,
+        };
+      }
+      const derivedCode = !r.data
+        ? 'EMPTY_RESPONSE'
+        : codeStr.toUpperCase().includes('OUT_OF_STOCK')
+          ? 'OUT_OF_STOCK'
+          : codeStr.toUpperCase().includes('INSUFFICIENT') || r.status === 402
+            ? 'INSUFFICIENT_BALANCE'
+            : r.data?.error?.code
+              ? String(r.data.error.code).toUpperCase().slice(0, 48)
+              : `HTTP_${r.status}`;
+      return {
+        ok: false,
+        attemptStatus: 'FAILED',
+        errorCode: derivedCode,
+        errorMessage: codeStr,
+      };
+    }
+
+    // RAGNER
+    if (!keys.ragnerApiKey) {
+      return {
+        ok: false,
+        attemptStatus: 'PRECHECK_FAILED',
+        errorCode: 'MISSING_API_KEY',
+        errorMessage: 'Ragner key is not set on server.',
+      };
+    }
+    const numericPid = Number(candidate.externalSkuOrPid);
+    if (!Number.isInteger(numericPid) || numericPid <= 0) {
+      return {
+        ok: false,
+        attemptStatus: 'PRECHECK_FAILED',
+        errorCode: 'INVALID_SKU',
+        errorMessage: 'Invalid numeric Ragner product_id.',
+      };
+    }
+
+    const callbackUrl = env.appUrl.startsWith('https://') ? `${env.appUrl}/api/v1/webhooks/ragner` : undefined;
     const r = await fetchJsonWithTimeout(
-      `${keys.goribBaseUrl}/api/v2/orders`,
+      `${keys.ragnerBaseUrl}/order`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
-          'X-API-Key': keys.goribApiKey,
-          'Idempotency-Key': order.order_code,
+          'X-API-KEY': keys.ragnerApiKey,
+          'X-Idempotency-Key': idempotencyKey,
         },
         body: JSON.stringify({
-          sku: candidate.externalSkuOrPid,
-          quantity: 1,
-          fields: isRedeemOrder ? {} : { player_id: playerId },
+          product_id: numericPid,
+          qty: 1,
+          ...(isRedeemOrder ? {} : { player_id: playerId }),
+          ...(callbackUrl ? { callback_url: callbackUrl, callback_mode: 'events' } : {}),
         }),
       },
       15000
     );
-    const d = r.data?.data || r.data || {};
-    if (r.status >= 200 && r.status < 300 && (d.order_id || d.id || r.data?.success)) {
-      const gStatus = String(d.status || 'processing').toLowerCase();
+
+    if (r.status >= 200 && r.status < 300 && r.data?.success && r.data?.data?.order_id) {
+      const rd = r.data.data || {};
       const codes: string[] = [];
-      if (gStatus === 'partial' && Array.isArray(d.items)) {
-        for (const it of d.items) {
-          if (String(it.status).toLowerCase() === 'done') {
-            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
-            else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
-          }
-        }
-      } else if (Array.isArray(d.codes)) {
-        codes.push(...d.codes.map(String).filter(Boolean));
-      } else if (d.code || d.voucher || d.pin) {
-        codes.push(String(d.code || d.voucher || d.pin));
-      }
-      const refundedCents = toCents(d.refunded_usd || 0);
+      if (Array.isArray(rd.codes)) codes.push(...rd.codes.map(String).filter(Boolean));
+      else if (Array.isArray(rd.serials)) codes.push(...rd.serials.map(String).filter(Boolean));
+      else if (rd.code || rd.pin || rd.voucher) codes.push(String(rd.code || rd.pin || rd.voucher));
       return {
         ok: true,
-        failoverEligible: false,
-        providerOrderId: String(d.order_id || d.id),
-        providerStatus: gStatus,
-        nextOrderStatus:
-          gStatus === 'completed' || gStatus === 'done' || gStatus === 'partial' ? 'COMPLETED' : 'QUEUED',
-        costCents: toCents(d.total_price_usd ?? d.unit_price_usd ?? candidate.costCents / 100),
-        refundedCents,
+        attemptStatus: 'SUCCESS',
+        providerOrderId: String(rd.order_id),
+        providerStatus: String(rd.status || 'PENDING'),
+        nextOrderStatus: rd.status === 'COMPLETED' ? 'COMPLETED' : 'QUEUED',
+        costCents: toCents(rd.price ?? candidate.costCents / 100),
         deliveryCodes: codes,
       };
     }
-    const codeStr = String(r.data?.error?.code || r.data?.message || `GORIB HTTP ${r.status}`);
-    const failoverEligible =
-      r.status === 409 ||
-      r.status === 402 ||
-      codeStr.includes('OUT_OF_STOCK') ||
-      codeStr.includes('INSUFFICIENT') ||
-      codeStr.includes('UNAVAILABLE');
-    return { ok: false, failoverEligible, errorMessage: codeStr };
-  }
 
-  // RAGNER
-  if (!keys.ragnerApiKey) {
-    return { ok: false, failoverEligible: true, errorMessage: 'Ragner key is not set on server.' };
-  }
-  const numericPid = Number(candidate.externalSkuOrPid);
-  if (!Number.isInteger(numericPid) || numericPid <= 0) {
-    return { ok: false, failoverEligible: false, errorMessage: 'Invalid numeric Ragner product_id.' };
-  }
+    if (r.status === 502 || r.status === 503 || r.status === 504) {
+      return {
+        ok: false,
+        attemptStatus: 'UNKNOWN_TIMEOUT',
+        errorCode: 'TIMEOUT_NEEDS_VERIFY',
+        errorMessage: `Ragner returned HTTP ${r.status}. Order may have been created — verify before fulfilling manually.`,
+      };
+    }
 
-  const callbackUrl = env.appUrl.startsWith('https://') ? `${env.appUrl}/api/v1/webhooks/ragner` : undefined;
-  const r = await fetchJsonWithTimeout(
-    `${keys.ragnerBaseUrl}/order`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-API-KEY': keys.ragnerApiKey,
-        'X-Idempotency-Key': order.order_code,
-      },
-      body: JSON.stringify({
-        product_id: numericPid,
-        qty: 1,
-        ...(isRedeemOrder ? {} : { player_id: playerId }),
-        ...(callbackUrl ? { callback_url: callbackUrl, callback_mode: 'events' } : {}),
-      }),
-    },
-    15000
-  );
-
-  if (r.status >= 200 && r.status < 300 && r.data?.success) {
-    const rd = r.data.data || {};
-    const codes: string[] = [];
-    if (Array.isArray(rd.codes)) codes.push(...rd.codes.map(String).filter(Boolean));
-    else if (Array.isArray(rd.serials)) codes.push(...rd.serials.map(String).filter(Boolean));
-    else if (rd.code || rd.pin || rd.voucher) codes.push(String(rd.code || rd.pin || rd.voucher));
+    const ragnerErrDetail = extractSafeErrorDetail(r.data, `Ragner HTTP ${r.status}`);
+    if (r.status === 409) {
+      return {
+        ok: false,
+        attemptStatus: 'FAILED',
+        isConflict409: true,
+        errorCode: 'HTTP_409',
+        errorMessage: ragnerErrDetail,
+      };
+    }
+    const rawErrCode = String(r.data?.error?.code || '').toUpperCase();
+    const derivedCode = !r.data
+      ? 'EMPTY_RESPONSE'
+      : rawErrCode
+        ? rawErrCode.slice(0, 48)
+        : `HTTP_${r.status}`;
     return {
-      ok: true,
-      failoverEligible: false,
-      providerOrderId: String(rd.order_id),
-      providerStatus: String(rd.status || 'PENDING'),
-      nextOrderStatus: rd.status === 'COMPLETED' ? 'COMPLETED' : 'QUEUED',
-      costCents: toCents(rd.price ?? candidate.costCents / 100),
-      deliveryCodes: codes,
+      ok: false,
+      attemptStatus: 'FAILED',
+      errorCode: derivedCode,
+      errorMessage: ragnerErrDetail,
+    };
+  } catch (err: any) {
+    const errText = err?.message || String(err || 'Unknown dispatch error');
+    if (isAmbiguousNetworkError(err)) {
+      return {
+        ok: false,
+        attemptStatus: 'UNKNOWN_TIMEOUT',
+        errorCode: 'TIMEOUT_NEEDS_VERIFY',
+        errorMessage: `${candidate.provider} network/timeout error (${err?.code || err?.name || 'TIMEOUT'}). Order status is UNKNOWN — verify on supplier dashboard before fulfilling manually. (${errText})`,
+      };
+    }
+    return {
+      ok: false,
+      attemptStatus: 'FAILED',
+      errorCode: 'DISPATCH_EXCEPTION',
+      errorMessage: errText,
     };
   }
-
-  const errCode = String(r.data?.error?.code || '');
-  const failoverEligible =
-    r.status === 409 ||
-    errCode === 'OUT_OF_STOCK' ||
-    errCode === 'INSUFFICIENT_FUNDS' ||
-    errCode === 'REGION_NOT_AVAILABLE';
-  return {
-    ok: false,
-    failoverEligible,
-    errorMessage: r.data?.error?.message || `Ragner HTTP ${r.status}`,
-  };
 }
 
 export async function dispatchOrderToProvider(
@@ -1156,10 +1858,11 @@ export async function dispatchOrderToProvider(
   providerStatus?: string;
   movedToManual?: boolean;
   priceLocked?: boolean;
+  errorCode?: string;
   message: string;
 }> {
   if (activeDispatchLocks.has(orderId)) {
-    return { ok: false, message: 'Order dispatch is already in progress.' };
+    return { ok: false, errorCode: 'IN_FLIGHT', message: 'Order dispatch is already in progress.' };
   }
   activeDispatchLocks.add(orderId);
   try {
@@ -1167,6 +1870,83 @@ export async function dispatchOrderToProvider(
   } finally {
     activeDispatchLocks.delete(orderId);
   }
+}
+
+async function moveOrderToManualStrict(input: {
+  order: any;
+  adminId: string;
+  provider: string;
+  sku: string;
+  idempotencyKey: string;
+  attemptStatus: 'FAILED' | 'UNKNOWN_TIMEOUT' | 'PRECHECK_FAILED';
+  errorCode: string;
+  reason: string;
+  auditAction: string;
+  priceLocked?: boolean;
+}) {
+  const now = new Date().toISOString();
+  const attemptRecord = {
+    supplier: input.provider,
+    sku: input.sku,
+    idempotencyKey: input.idempotencyKey,
+    status: input.attemptStatus,
+    supplierOrderId: null,
+    errorCode: input.errorCode,
+    errorMessage: input.reason,
+    attemptedAt: now,
+  };
+  const legacyAttempts = [{ provider: input.provider, sku: input.sku, error: `[${input.errorCode}] ${input.reason}` }];
+
+  await store.recordOrderDispatchManual({
+    orderId: input.order.id,
+    orderCode: input.order.order_code,
+    idempotencyKey: input.idempotencyKey,
+    provider: input.provider,
+    errorCode: input.errorCode,
+    attemptsJson: JSON.stringify(legacyAttempts),
+    adminNotesEnc: encrypt(
+      input.attemptStatus === 'UNKNOWN_TIMEOUT'
+        ? `[${input.errorCode}] VERIFY ON ${input.provider} BEFORE MANUAL FULFILLMENT: ${input.reason}`
+        : `[${input.errorCode}] Manual processing required (${input.provider}): ${input.reason}`
+    ),
+    attempt: attemptRecord,
+    now,
+  });
+
+  // Customer-safe message (zero supplier/API jargon)
+  await store.createOrderMessage({
+    id: uuidv4(),
+    orderId: input.order.id,
+    senderRole: 'SYSTEM',
+    senderId: 'SYSTEM',
+    message: 'Your order has been queued for manual processing by our team. We will send updates here shortly.',
+    now,
+  });
+
+  await logAudit({
+    actorType: input.adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
+    actorId: input.adminId,
+    action: input.auditAction,
+    entityType: 'Order',
+    entityId: input.order.id,
+    metadata: {
+      orderCode: input.order.order_code,
+      supplier: input.provider,
+      sku: input.sku,
+      idempotencyKey: input.idempotencyKey,
+      errorCode: input.errorCode,
+      attemptStatus: input.attemptStatus,
+      reason: input.reason,
+    },
+  });
+
+  return {
+    ok: false as const,
+    movedToManual: true,
+    priceLocked: Boolean(input.priceLocked),
+    errorCode: input.errorCode,
+    message: `Moved to Manual Processing [${input.errorCode}]: ${input.reason}`,
+  };
 }
 
 async function _dispatchOrderToProviderUnlocked(
@@ -1180,15 +1960,16 @@ async function _dispatchOrderToProviderUnlocked(
   providerStatus?: string;
   movedToManual?: boolean;
   priceLocked?: boolean;
+  errorCode?: string;
   message: string;
 }> {
   const order = await store.findOrderById(orderId);
 
   if (!order) {
-    return { ok: false, message: 'Order not found.' };
+    return { ok: false, errorCode: 'NOT_FOUND', message: 'Order not found.' };
   }
   if (order.payment_status !== 'APPROVED') {
-    return { ok: false, message: 'Order payment must be approved before dispatch.' };
+    return { ok: false, errorCode: 'PAYMENT_NOT_APPROVED', message: 'Order payment must be approved before dispatch.' };
   }
   if (order.provider_order_id) {
     return {
@@ -1199,111 +1980,120 @@ async function _dispatchOrderToProviderUnlocked(
       message: `Order already dispatched (${order.provider_order_id}).`,
     };
   }
+  const existingState = String(order.dispatch_state || 'PENDING');
+  if (
+    existingState === 'IN_FLIGHT' ||
+    existingState === 'COMPLETED' ||
+    existingState === 'DISPATCHED' ||
+    existingState === 'PENDING_MANUAL_PROCESSING' ||
+    order.order_status === 'MANUAL_PROCESSING' ||
+    order.routing_target === 'MANUAL_DASHBOARD'
+  ) {
+    return {
+      ok: false,
+      errorCode: existingState,
+      message: `Dispatch aborted: order state is ${existingState}. No supplier API call was made.`,
+    };
+  }
 
-  // Atomically claim this order before calling any upstream supplier API so concurrent clicks cannot double-dispatch
-  const claimed = await store.claimOrderForDispatch(order.id);
+  // Select strictly ONE primary assigned supplier (ZERO group fallback)
+  const candidate = await getPrimaryCandidate(order);
+  const idempotencyKey = String(order.order_code || order.client_request_id || order.id);
+
+  if (!candidate) {
+    return moveOrderToManualStrict({
+      order,
+      adminId,
+      provider: 'NONE',
+      sku: '',
+      idempotencyKey,
+      attemptStatus: 'PRECHECK_FAILED',
+      errorCode: 'NO_SUPPLIER_MAPPED',
+      reason: 'No primary supplier linked for this product.',
+      auditAction: 'DISPATCH_MANUAL_NO_SUPPLIER',
+    });
+  }
+
+  // Atomically claim dispatch lock (PENDING -> IN_FLIGHT) in MongoDB BEFORE any supplier call
+  const claimed = await store.claimOrderForDispatch(order.id, candidate.provider);
   if (!claimed) {
     return {
       ok: false,
-      message: 'This order is already being dispatched or is no longer eligible for dispatch.',
+      errorCode: 'LOCK_ALREADY_CLAIMED',
+      message: 'This order is already IN_FLIGHT, COMPLETED, or PENDING_MANUAL_PROCESSING. Dispatch aborted.',
     };
   }
 
-  let recordedProviderOrder = false;
   try {
-    const candidates = await getOrderedCandidates(order);
-  if (candidates.length === 0) {
-    const now = new Date().toISOString();
-    await store.recordOrderMoveToManual(
-      order.id,
-      JSON.stringify([]),
-      encrypt('No supplier linked — routed to manual processing.'),
-      now
-    );
-    await store.createOrderMessage({
-      id: uuidv4(),
-      orderId: order.id,
-      senderRole: 'SYSTEM',
-      senderId: 'SYSTEM',
-      message: 'Your order is being handled manually by our team. We will update you shortly.',
-      now,
-    });
-    return {
-      ok: false,
-      movedToManual: true,
-      message: 'No supplier linked for this item — moved to Manual Processing.',
-    };
-  }
-
-  // Check live balances once before automatic dispatch to enforce low-balance fallback
-  const liveBalances = await getProviderBalances().catch(() => null);
-  const balanceMap: Record<ProviderCode, { balanceCents: number | null; lowBalance: boolean }> = {
-    RAGNER: {
-      balanceCents: liveBalances?.ragner.balanceCents ?? null,
-      lowBalance: Boolean(liveBalances?.ragner.lowBalance),
-    },
-    TH_GAMER: {
-      balanceCents: liveBalances?.th.balanceCents ?? null,
-      lowBalance: Boolean(liveBalances?.th.lowBalance),
-    },
-    GORIB: {
-      balanceCents: liveBalances?.gorib.balanceCents ?? null,
-      lowBalance: Boolean(liveBalances?.gorib.lowBalance),
-    },
-  };
-
-  const playerId = safeDecrypt(order.player_id_enc);
-  const attempts: Array<{ provider: string; sku: string; error: string }> = [];
-  let sawPriceLock = false;
-  let sawOutOfStock = false;
-  let sawLowBalance = false;
-
-  for (const candidate of candidates) {
-    // 1. Auto-fallback if item went out of stock after order
+    // 1. Out-of-stock pre-check -> straight to Manual Processing (no fallback)
     if (!forceOverride && !candidate.inStock) {
-      sawOutOfStock = true;
-      attempts.push({
+      return await moveOrderToManualStrict({
+        order,
+        adminId,
         provider: candidate.provider,
         sku: candidate.externalSkuOrPid,
-        error: 'Item out of stock — falling back to next supplier or manual processing.',
+        idempotencyKey,
+        attemptStatus: 'PRECHECK_FAILED',
+        errorCode: 'OUT_OF_STOCK',
+        reason: `Primary supplier ${candidate.provider} item is out of stock.`,
+        auditAction: 'OUT_OF_STOCK_MANUAL_QUEUE',
       });
-      continue;
     }
 
-    // 2. Auto-fallback ONLY if supplier balance cannot actually cover this item cost
-    // (lowBalance is a dashboard warning threshold and must NOT block affordable orders like $1.46 >= $0.88)
-    const balInfo = balanceMap[candidate.provider];
-    const cannotAfford =
-      balInfo.balanceCents !== null &&
-      ((candidate.costCents > 0 && balInfo.balanceCents < candidate.costCents) ||
-        (candidate.costCents <= 0 && balInfo.balanceCents <= 0));
-    if (!forceOverride && cannotAfford) {
-      sawLowBalance = true;
-      const costNote = candidate.costCents > 0 ? ` < $${(candidate.costCents / 100).toFixed(2)} cost` : '';
-      attempts.push({
-        provider: candidate.provider,
-        sku: candidate.externalSkuOrPid,
-        error: `Insufficient supplier balance ($${(balInfo.balanceCents! / 100).toFixed(2)}${costNote}) — falling back.`,
-      });
-      continue;
-    }
-
-    // 3. Profit lock safety ceiling
+    // 2. Profit lock ceiling pre-check -> straight to Manual Processing (no fallback)
     const minMargin = Number(order.min_margin_cents || 0);
     if (!forceOverride && candidate.costCents > 0 && candidate.costCents > order.unit_price_snapshot - minMargin) {
-      sawPriceLock = true;
-      attempts.push({
+      return await moveOrderToManualStrict({
+        order,
+        adminId,
         provider: candidate.provider,
         sku: candidate.externalSkuOrPid,
-        error: `Cost $${(candidate.costCents / 100).toFixed(2)} exceeds selling limit $${((order.unit_price_snapshot - minMargin) / 100).toFixed(2)}`,
+        idempotencyKey,
+        attemptStatus: 'PRECHECK_FAILED',
+        errorCode: 'PRICE_LOCK',
+        reason: `Cost $${(candidate.costCents / 100).toFixed(2)} exceeds selling limit $${((order.unit_price_snapshot - minMargin) / 100).toFixed(2)}.`,
+        auditAction: 'PRICE_LOCK_TRIGGERED',
+        priceLocked: true,
       });
-      continue;
     }
 
-    const res = await attemptSingleProviderDispatch(candidate, order, playerId);
+    // 3. Live balance pre-check (cached 20s to avoid burning supplier API rate limits on bulk batches)
+    if (!forceOverride) {
+      const liveBalances = await getProviderBalancesCached();
+      const balanceCents =
+        candidate.provider === 'RAGNER'
+          ? liveBalances?.ragner.balanceCents ?? null
+          : candidate.provider === 'TH_GAMER'
+            ? liveBalances?.th.balanceCents ?? null
+            : liveBalances?.gorib.balanceCents ?? null;
+      const cannotAfford =
+        balanceCents !== null &&
+        ((candidate.costCents > 0 && balanceCents < candidate.costCents) ||
+          (candidate.costCents <= 0 && balanceCents <= 0));
+      if (cannotAfford) {
+        const costNote = candidate.costCents > 0 ? ` < $${(candidate.costCents / 100).toFixed(2)} cost` : '';
+        return await moveOrderToManualStrict({
+          order,
+          adminId,
+          provider: candidate.provider,
+          sku: candidate.externalSkuOrPid,
+          idempotencyKey,
+          attemptStatus: 'PRECHECK_FAILED',
+          errorCode: 'INSUFFICIENT_BALANCE',
+          reason: `Insufficient ${candidate.provider} balance ($${(balanceCents! / 100).toFixed(2)}${costNote}).`,
+          auditAction: 'LOW_BALANCE_MANUAL_QUEUE',
+        });
+      }
+    }
+
+    // 4. Pace per-supplier order calls (~50/min max) and execute SINGLE HTTP dispatch (NO retries, NO switching)
+    await waitForSupplierOrderSlot(candidate.provider);
+    const playerId = safeDecrypt(order.player_id_enc);
+    const res = await attemptSingleProviderDispatch(candidate, order, playerId, idempotencyKey);
     const now = new Date().toISOString();
 
-    if (res.ok) {
+    if (res.ok && res.providerOrderId) {
+      deductCachedSupplierBalance(candidate.provider, res.costCents ?? candidate.costCents);
       const deliveryEnc =
         res.deliveryCodes && res.deliveryCodes.length > 0 ? encrypt(JSON.stringify(res.deliveryCodes)) : null;
       const refunded = res.refundedCents || 0;
@@ -1311,16 +2101,25 @@ async function _dispatchOrderToProviderUnlocked(
       await store.recordOrderDispatchSuccess({
         orderId: order.id,
         providerUsed: candidate.provider,
-        providerOrderId: res.providerOrderId || null,
+        providerOrderId: res.providerOrderId,
         providerStatus: res.providerStatus || null,
         providerCostUsd: res.costCents ?? candidate.costCents,
         refundedUsd: refunded,
         orderStatus: res.nextOrderStatus || 'QUEUED',
         deliveryCodesEnc: deliveryEnc,
-        failoverAttemptsJson: attempts.length > 0 ? JSON.stringify(attempts) : null,
+        failoverAttemptsJson: null,
+        attempt: {
+          supplier: candidate.provider,
+          sku: candidate.externalSkuOrPid,
+          idempotencyKey,
+          status: 'SUCCESS',
+          supplierOrderId: res.providerOrderId,
+          errorCode: null,
+          errorMessage: null,
+          attemptedAt: now,
+        },
         now,
       });
-      recordedProviderOrder = true;
 
       if (refunded > 0) {
         await store.applyPartialRefund(order, refunded, adminId);
@@ -1336,9 +2135,9 @@ async function _dispatchOrderToProviderUnlocked(
           orderCode: order.order_code,
           provider: candidate.provider,
           providerOrderId: res.providerOrderId,
+          idempotencyKey,
           status: res.providerStatus,
           refundedCents: refunded,
-          failoverCount: attempts.length,
         },
       });
 
@@ -1351,68 +2150,261 @@ async function _dispatchOrderToProviderUnlocked(
       };
     }
 
-    if ((res.errorMessage || '').toUpperCase().includes('STOCK')) sawOutOfStock = true;
-    if ((res.errorMessage || '').toUpperCase().includes('BALANCE') || (res.errorMessage || '').toUpperCase().includes('FUND')) {
-      sawLowBalance = true;
+    // Smart HTTP_409 Reconciliation: read-only lookup on the SAME supplier BEFORE manual queue
+    if (res.isConflict409) {
+      const lookup = await lookupExistingSupplierOrder(
+        candidate.provider,
+        order,
+        idempotencyKey,
+        candidate.externalSkuOrPid
+      );
+      if (
+        lookup.found &&
+        lookup.providerOrderId &&
+        (lookup.nextOrderStatus === 'QUEUED' || lookup.nextOrderStatus === 'COMPLETED')
+      ) {
+        const deliveryEnc =
+          lookup.deliveryCodes && lookup.deliveryCodes.length > 0
+            ? encrypt(JSON.stringify(lookup.deliveryCodes))
+            : null;
+        const refunded = lookup.refundedCents || 0;
+        const costCents = lookup.costCents ?? candidate.costCents;
+        await store.linkReconciledSupplierOrder({
+          orderId: order.id,
+          providerUsed: candidate.provider,
+          sku: candidate.externalSkuOrPid,
+          idempotencyKey,
+          providerOrderId: lookup.providerOrderId,
+          providerStatus: lookup.providerStatus || 'processing',
+          orderStatus: lookup.nextOrderStatus,
+          providerCostUsd: costCents,
+          refundedUsd: refunded,
+          deliveryCodesEnc: deliveryEnc,
+          previousErrorCode: 'HTTP_409',
+          now,
+        });
+        deductCachedSupplierBalance(candidate.provider, costCents);
+        if (refunded > 0) {
+          await store.applyPartialRefund(order, refunded, adminId);
+        }
+        await logAudit({
+          actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
+          actorId: adminId,
+          action: 'HTTP_409_RECONCILED',
+          entityType: 'Order',
+          entityId: order.id,
+          metadata: {
+            orderCode: order.order_code,
+            supplier: candidate.provider,
+            providerOrderId: lookup.providerOrderId,
+            providerStatus: lookup.providerStatus,
+            orderStatus: lookup.nextOrderStatus,
+            idempotencyKey,
+            previousErrorCode: 'HTTP_409',
+          },
+        });
+        return {
+          ok: true,
+          provider: candidate.provider,
+          providerOrderId: lookup.providerOrderId,
+          providerStatus: lookup.providerStatus,
+          message: `HTTP 409 reconciled cleanly with existing ${candidate.provider} order (${lookup.providerOrderId}).`,
+        };
+      }
+
+      const unverifiedReason = `${res.errorMessage || `${candidate.provider} HTTP 409`} | Lookup: ${lookup.conflictReason || 'no unambiguous match'}`;
+      return await moveOrderToManualStrict({
+        order,
+        adminId,
+        provider: candidate.provider,
+        sku: candidate.externalSkuOrPid,
+        idempotencyKey,
+        attemptStatus: 'FAILED',
+        errorCode: 'HTTP_409_CONFLICT_UNVERIFIED',
+        reason: unverifiedReason,
+        auditAction: 'DISPATCH_FAILED_MANUAL_QUEUE',
+      });
     }
 
-    attempts.push({
+    // Any error, empty response, or timeout -> straight to Manual Processing. Never retry, never fallback.
+    const errorCode = res.errorCode || 'DISPATCH_FAILED';
+    const isUnknownTimeout = res.attemptStatus === 'UNKNOWN_TIMEOUT';
+    return await moveOrderToManualStrict({
+      order,
+      adminId,
       provider: candidate.provider,
       sku: candidate.externalSkuOrPid,
-      error: res.errorMessage || 'Dispatch rejected',
+      idempotencyKey,
+      attemptStatus: res.attemptStatus === 'SUCCESS' ? 'UNKNOWN_TIMEOUT' : res.attemptStatus,
+      errorCode,
+      reason: res.errorMessage || 'Primary supplier dispatch failed.',
+      auditAction: isUnknownTimeout ? 'DISPATCH_TIMEOUT_NEEDS_VERIFY' : 'DISPATCH_FAILED_MANUAL_QUEUE',
     });
+  } catch (unexpectedErr: any) {
+    // Safety net: NEVER release IN_FLIGHT back to PENDING after claiming.
+    const msg = unexpectedErr?.message || String(unexpectedErr || 'Unexpected error during dispatch');
+    return await moveOrderToManualStrict({
+      order,
+      adminId,
+      provider: candidate.provider,
+      sku: candidate.externalSkuOrPid,
+      idempotencyKey,
+      attemptStatus: 'UNKNOWN_TIMEOUT',
+      errorCode: 'TIMEOUT_NEEDS_VERIFY',
+      reason: `Dispatch interrupted (${msg}). Verify on ${candidate.provider} before manual fulfillment.`,
+      auditAction: 'DISPATCH_EXCEPTION_NEEDS_VERIFY',
+    });
+  }
+}
 
-    if (!res.failoverEligible) {
-      break;
-    }
+export async function verifyTimeoutManualOrder(
+  orderId: string,
+  actorId: string
+): Promise<{ ok: boolean; resolved?: boolean; status?: string; message: string }> {
+  const order = await store.findOrderById(orderId);
+  if (!order) return { ok: false, message: 'Order not found.' };
+
+  // Strict safety boundary: auto-verification only resolves TIMEOUT_NEEDS_VERIFY
+  // (never auto-completes HTTP_409_CONFLICT_UNVERIFIED or other hard conflicts).
+  const isTimeoutVerify =
+    order.dispatch_state === 'PENDING_MANUAL_PROCESSING' &&
+    order.dispatch_error_code === 'TIMEOUT_NEEDS_VERIFY' &&
+    order.order_status === 'MANUAL_PROCESSING';
+  const isManualAdminCheck = !actorId.startsWith('SYSTEM_');
+  const isConflictCheck =
+    isManualAdminCheck &&
+    order.order_status === 'MANUAL_PROCESSING' &&
+    String(order.dispatch_error_code || '').startsWith('HTTP_409');
+
+  if (!isTimeoutVerify && !isConflictCheck) {
+    return { ok: false, message: 'Order is not eligible for read-only verification.' };
   }
 
-  // Fallback to MANUAL_DASHBOARD if all candidates failed, went out of stock, low balance, or hit price lock
+  const attempts = Array.isArray(order.supplier_attempts) ? order.supplier_attempts : [];
+  const lastAttempt = attempts.length > 0 ? attempts[attempts.length - 1] : null;
+  const rawSupplier = String(
+    order.dispatched_supplier || order.provider_used || lastAttempt?.supplier || ''
+  ).toUpperCase();
+  const provider: ProviderCode | null =
+    rawSupplier === 'TH_GAMER' || rawSupplier === 'GORIB' || rawSupplier === 'RAGNER'
+      ? (rawSupplier as ProviderCode)
+      : order.routing_target === 'TH_GAMER_QUEUE'
+        ? 'TH_GAMER'
+        : order.routing_target === 'RAGNER_QUEUE'
+          ? 'RAGNER'
+          : null;
+  if (!provider) {
+    return { ok: false, message: 'Cannot determine original supplier for read-only verification.' };
+  }
+
   const now = new Date().toISOString();
-  const reason = attempts.map((a) => `${a.provider}: ${a.error}`).join(' | ');
-  await store.recordOrderMoveToManual(
-    order.id,
-    JSON.stringify(attempts),
-    encrypt(`Auto fallback to manual: ${reason}`),
-    now
-  );
+  const nowMs = Date.parse(now);
+  const nextAttempts = Number(order.sync_attempts || 0) + 1;
+  const idempotencyKey = String(lastAttempt?.idempotencyKey || order.order_code || order.id);
+  const expectedSku = String(lastAttempt?.sku || '');
 
-  // Customer-safe system message (zero supplier/API jargon)
-  await store.createOrderMessage({
-    id: uuidv4(),
-    orderId: order.id,
-    senderRole: 'SYSTEM',
-    senderId: 'SYSTEM',
-    message: 'Your order has been queued for manual processing by our team. We will send updates here shortly.',
-    now,
-  });
+  const lookup = await lookupExistingSupplierOrder(provider, order, idempotencyKey, expectedSku);
 
-  await logAudit({
-    actorType: 'SYSTEM',
-    actorId: adminId,
-    action: sawLowBalance
-      ? 'LOW_BALANCE_FALLBACK_MANUAL'
-      : sawOutOfStock
-        ? 'OUT_OF_STOCK_FALLBACK_MANUAL'
-        : sawPriceLock
-          ? 'PRICE_LOCK_TRIGGERED'
-          : 'AUTO_FAILOVER_TO_MANUAL',
-    entityType: 'Order',
-    entityId: order.id,
-    metadata: { attempts },
-  });
+  if (lookup.found && lookup.providerOrderId) {
+    const deliveryEnc =
+      lookup.deliveryCodes && lookup.deliveryCodes.length > 0
+        ? encrypt(JSON.stringify(lookup.deliveryCodes))
+        : null;
 
+    if (isTimeoutVerify && lookup.nextOrderStatus === 'COMPLETED') {
+      const resolved = await store.resolveOrderViaVerifiedSync({
+        orderId: order.id,
+        providerUsed: provider,
+        providerOrderId: lookup.providerOrderId,
+        providerStatus: lookup.providerStatus || 'completed',
+        deliveryCodesEnc: deliveryEnc,
+        providerCostUsd: lookup.costCents,
+        refundedUsd: lookup.refundedCents,
+        now,
+      });
+      if (resolved) {
+        await logAudit({
+          actorType: actorId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
+          actorId,
+          action: 'VERIFIED_VIA_SYNC',
+          entityType: 'Order',
+          entityId: order.id,
+          metadata: {
+            orderCode: order.order_code,
+            provider,
+            providerOrderId: lookup.providerOrderId,
+            providerStatus: lookup.providerStatus,
+            previousErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+          },
+        });
+        return {
+          ok: true,
+          resolved: true,
+          status: 'COMPLETED',
+          message: `Verified completed via ${provider} (${lookup.providerOrderId}). Manual queue resolved.`,
+        };
+      }
+    }
+
+    if (isTimeoutVerify && lookup.nextOrderStatus === 'QUEUED') {
+      await store.linkReconciledSupplierOrder({
+        orderId: order.id,
+        providerUsed: provider,
+        sku: expectedSku,
+        idempotencyKey,
+        providerOrderId: lookup.providerOrderId,
+        providerStatus: lookup.providerStatus || 'processing',
+        orderStatus: 'QUEUED',
+        providerCostUsd: lookup.costCents,
+        refundedUsd: lookup.refundedCents,
+        deliveryCodesEnc: deliveryEnc,
+        previousErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+        now,
+      });
+      await logAudit({
+        actorType: actorId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
+        actorId,
+        action: 'TIMEOUT_ORDER_LINKED',
+        entityType: 'Order',
+        entityId: order.id,
+        metadata: {
+          orderCode: order.order_code,
+          provider,
+          providerOrderId: lookup.providerOrderId,
+          providerStatus: lookup.providerStatus,
+          previousErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+        },
+      });
+      return {
+        ok: true,
+        resolved: true,
+        status: 'QUEUED',
+        message: `Found active ${provider} order (${lookup.providerOrderId}, ${lookup.providerStatus}). Linked for auto-sync.`,
+      };
+    }
+
+    // For manual admin check on HTTP_409_CONFLICT_UNVERIFIED: report finding without auto-completing
+    return {
+      ok: true,
+      resolved: false,
+      status: lookup.nextOrderStatus,
+      message: `Found matching ${provider} order ${lookup.providerOrderId} (status: ${lookup.providerStatus}). Review and confirm manually.`,
+    };
+  }
+
+  // Not found / inconclusive: bump backoff silently (no audit spam)
+  if (isTimeoutVerify) {
+    await store.recordOrderSyncBackoff({
+      orderId: order.id,
+      syncAttempts: nextAttempts,
+      nextSyncAfter: computeNextSyncAfterIso(nowMs, nextAttempts, 'TIMEOUT_VERIFY'),
+      now,
+    });
+  }
   return {
     ok: false,
-    movedToManual: true,
-    priceLocked: sawPriceLock,
-    message: `Moved to Manual Processing: ${reason}`,
+    message: lookup.conflictReason || `No confirmed match found on ${provider} yet.`,
   };
-  } finally {
-    if (!recordedProviderOrder) {
-      await store.releaseOrderDispatchClaim(order.id).catch(() => undefined);
-    }
-  }
 }
 
 export async function syncProviderOrderStatus(orderId: string, adminId: string): Promise<{
@@ -1421,13 +2413,32 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
   message: string;
 }> {
   const order = await store.findOrderById(orderId);
-  if (!order || !order.provider_order_id) {
+  if (!order) {
+    return { ok: false, message: 'Order not found.' };
+  }
+
+  const isSystem = adminId.startsWith('SYSTEM_');
+
+  if (!order.provider_order_id) {
+    if (
+      order.order_status === 'MANUAL_PROCESSING' &&
+      (order.dispatch_error_code === 'TIMEOUT_NEEDS_VERIFY' ||
+        (!isSystem && String(order.dispatch_error_code || '').startsWith('HTTP_409')))
+    ) {
+      return verifyTimeoutManualOrder(orderId, adminId);
+    }
     return { ok: false, message: 'Order has not been dispatched to an upstream provider yet.' };
   }
 
   const provider: ProviderCode =
     order.provider_used || (order.routing_target === 'TH_GAMER_QUEUE' ? 'TH_GAMER' : 'RAGNER');
   const now = new Date().toISOString();
+  const nowMs = Date.parse(now);
+  const nextAttempts = Number(order.sync_attempts || 0) + 1;
+  const nextSyncAfter = computeNextSyncAfterIso(nowMs, nextAttempts, 'ACTIVE');
+  const prevProviderStatus = String(order.provider_status || '');
+  const prevOrderStatus = String(order.order_status || '');
+  const prevRefunded = Number(order.refunded_usd || 0);
 
   const keys = getProviderKeys();
   if (provider === 'TH_GAMER') {
@@ -1447,34 +2458,60 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
         thCodes.push(String(r.data.code || r.data.pin || r.data.voucher));
       }
       const deliveryEnc = thCodes.length > 0 ? encrypt(JSON.stringify(thCodes)) : null;
+      const changed =
+        pStatus !== prevProviderStatus ||
+        nextOrderStatus !== prevOrderStatus ||
+        Boolean(deliveryEnc && !order.delivery_codes_enc);
+
       if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
         await store.recordOrderSyncUpdate({
           orderId: order.id,
           providerStatus: pStatus,
           orderStatus: order.order_status,
           deliveryCodesEnc: deliveryEnc,
+          syncAttempts: nextAttempts,
+          nextSyncAfter: null,
           now,
         });
         await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by TH Gamers sync (${pStatus})`, adminId);
-      } else {
+      } else if (changed || nextOrderStatus === 'COMPLETED') {
         await store.recordOrderSyncUpdate({
           orderId: order.id,
           providerStatus: pStatus,
           orderStatus: nextOrderStatus,
           deliveryCodesEnc: deliveryEnc,
+          syncAttempts: nextAttempts,
+          nextSyncAfter: nextOrderStatus === 'COMPLETED' ? null : nextSyncAfter,
+          now,
+        });
+      } else {
+        await store.recordOrderSyncBackoff({
+          orderId: order.id,
+          syncAttempts: nextAttempts,
+          nextSyncAfter,
           now,
         });
       }
 
-      await logAudit({
-        actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
-        actorId: adminId,
-        action: 'ORDER_PROVIDER_SYNCED',
-        entityType: 'Order',
-        entityId: order.id,
-        metadata: { provider, providerStatus: pStatus, orderStatus: nextOrderStatus },
-      });
+      if (changed || !isSystem) {
+        await logAudit({
+          actorType: isSystem ? 'SYSTEM' : 'ADMIN',
+          actorId: adminId,
+          action: 'ORDER_PROVIDER_SYNCED',
+          entityType: 'Order',
+          entityId: order.id,
+          metadata: { provider, providerStatus: pStatus, orderStatus: nextOrderStatus },
+        });
+      }
       return { ok: true, status: nextOrderStatus, message: `TH Gamers status: ${pStatus}` };
+    }
+    if (isSystem) {
+      await store.recordOrderSyncBackoff({
+        orderId: order.id,
+        syncAttempts: nextAttempts,
+        nextSyncAfter,
+        now,
+      });
     }
     return { ok: false, message: r.data?.error || `HTTP ${r.status}` };
   }
@@ -1489,19 +2526,7 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
     if (r.status === 200 && r.data) {
       const d = r.data.data || r.data;
       const gStatus = String(d.status || 'processing').toLowerCase();
-      const codes: string[] = [];
-      if (gStatus === 'partial' && Array.isArray(d.items)) {
-        for (const it of d.items) {
-          if (String(it.status).toLowerCase() === 'done') {
-            if (Array.isArray(it.codes)) codes.push(...it.codes.map(String).filter(Boolean));
-            else if (it.code || it.voucher || it.pin) codes.push(String(it.code || it.voucher || it.pin));
-          }
-        }
-      } else if (Array.isArray(d.codes)) {
-        codes.push(...d.codes.map(String).filter(Boolean));
-      } else if (d.code || d.voucher || d.pin) {
-        codes.push(String(d.code || d.voucher || d.pin));
-      }
+      const codes = extractGoribCodes(d, gStatus);
       const nextOrderStatus =
         gStatus === 'completed' || gStatus === 'done' || gStatus === 'partial'
           ? 'COMPLETED'
@@ -1510,6 +2535,11 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
             : 'QUEUED';
       const refunded = toCents(d.refunded_usd || 0);
       const deliveryEnc = codes.length > 0 ? encrypt(JSON.stringify(codes)) : null;
+      const changed =
+        gStatus !== prevProviderStatus ||
+        nextOrderStatus !== prevOrderStatus ||
+        refunded > prevRefunded ||
+        Boolean(deliveryEnc && !order.delivery_codes_enc);
 
       if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
         await store.recordOrderSyncUpdate({
@@ -1517,33 +2547,54 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
           providerStatus: gStatus,
           orderStatus: order.order_status,
           deliveryCodesEnc: deliveryEnc,
+          syncAttempts: nextAttempts,
+          nextSyncAfter: null,
           now,
         });
         await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by GORIB sync (${gStatus})`, adminId);
-      } else {
+      } else if (changed || nextOrderStatus === 'COMPLETED') {
         await store.recordOrderSyncUpdate({
           orderId: order.id,
           providerStatus: gStatus,
           orderStatus: nextOrderStatus,
           refundedUsd: refunded,
           deliveryCodesEnc: deliveryEnc,
+          syncAttempts: nextAttempts,
+          nextSyncAfter: nextOrderStatus === 'COMPLETED' ? null : nextSyncAfter,
           now,
         });
 
         if (refunded > 0 && order.refunded_usd === 0) {
           await store.applyPartialRefund(order, refunded, adminId);
         }
+      } else {
+        await store.recordOrderSyncBackoff({
+          orderId: order.id,
+          syncAttempts: nextAttempts,
+          nextSyncAfter,
+          now,
+        });
       }
 
-      await logAudit({
-        actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
-        actorId: adminId,
-        action: 'ORDER_PROVIDER_SYNCED',
-        entityType: 'Order',
-        entityId: order.id,
-        metadata: { provider, providerStatus: gStatus, orderStatus: nextOrderStatus, refundedCents: refunded },
-      });
+      if (changed || !isSystem) {
+        await logAudit({
+          actorType: isSystem ? 'SYSTEM' : 'ADMIN',
+          actorId: adminId,
+          action: 'ORDER_PROVIDER_SYNCED',
+          entityType: 'Order',
+          entityId: order.id,
+          metadata: { provider, providerStatus: gStatus, orderStatus: nextOrderStatus, refundedCents: refunded },
+        });
+      }
       return { ok: true, status: nextOrderStatus, message: `GORIB status: ${gStatus}` };
+    }
+    if (isSystem) {
+      await store.recordOrderSyncBackoff({
+        orderId: order.id,
+        syncAttempts: nextAttempts,
+        nextSyncAfter,
+        now,
+      });
     }
     return { ok: false, message: r.data?.message || `HTTP ${r.status}` };
   }
@@ -1559,41 +2610,62 @@ export async function syncProviderOrderStatus(orderId: string, adminId: string):
     const pStatus = String(r.data.data?.status || 'PENDING');
     const nextOrderStatus =
       pStatus === 'COMPLETED' ? 'COMPLETED' : pStatus === 'FAILED' || pStatus === 'CANCELED' ? 'CANCELLED' : 'QUEUED';
-    const rd = r.data.data || {};
-    const ragnerCodes: string[] = [];
-    if (Array.isArray(rd.delivery)) ragnerCodes.push(...rd.delivery.map(String).filter(Boolean));
-    else if (Array.isArray(rd.codes)) ragnerCodes.push(...rd.codes.map(String).filter(Boolean));
-    else if (Array.isArray(rd.serials)) ragnerCodes.push(...rd.serials.map(String).filter(Boolean));
-    else if (rd.code || rd.pin || rd.voucher) ragnerCodes.push(String(rd.code || rd.pin || rd.voucher));
+    const ragnerCodes = extractGenericCodes(r.data.data || {});
     const deliveryEnc = ragnerCodes.length > 0 ? encrypt(JSON.stringify(ragnerCodes)) : null;
+    const changed =
+      pStatus !== prevProviderStatus ||
+      nextOrderStatus !== prevOrderStatus ||
+      Boolean(deliveryEnc && !order.delivery_codes_enc);
+
     if (nextOrderStatus === 'CANCELLED' && order.order_status !== 'CANCELLED' && order.order_status !== 'COMPLETED') {
       await store.recordOrderSyncUpdate({
         orderId: order.id,
         providerStatus: pStatus,
         orderStatus: order.order_status,
         deliveryCodesEnc: deliveryEnc,
+        syncAttempts: nextAttempts,
+        nextSyncAfter: null,
         now,
       });
       await store.updateOrderStatusAtomic(order.id, 'CANCELLED', `Cancelled by Ragner sync (${pStatus})`, adminId);
-    } else {
+    } else if (changed || nextOrderStatus === 'COMPLETED') {
       await store.recordOrderSyncUpdate({
         orderId: order.id,
         providerStatus: pStatus,
         orderStatus: nextOrderStatus,
         deliveryCodesEnc: deliveryEnc,
+        syncAttempts: nextAttempts,
+        nextSyncAfter: nextOrderStatus === 'COMPLETED' ? null : nextSyncAfter,
+        now,
+      });
+    } else {
+      await store.recordOrderSyncBackoff({
+        orderId: order.id,
+        syncAttempts: nextAttempts,
+        nextSyncAfter,
         now,
       });
     }
 
-    await logAudit({
-      actorType: adminId.startsWith('SYSTEM_') ? 'SYSTEM' : 'ADMIN',
-      actorId: adminId,
-      action: 'ORDER_PROVIDER_SYNCED',
-      entityType: 'Order',
-      entityId: order.id,
-      metadata: { provider: 'RAGNER', providerStatus: pStatus, orderStatus: nextOrderStatus },
-    });
+    if (changed || !isSystem) {
+      await logAudit({
+        actorType: isSystem ? 'SYSTEM' : 'ADMIN',
+        actorId: adminId,
+        action: 'ORDER_PROVIDER_SYNCED',
+        entityType: 'Order',
+        entityId: order.id,
+        metadata: { provider: 'RAGNER', providerStatus: pStatus, orderStatus: nextOrderStatus },
+      });
+    }
     return { ok: true, status: nextOrderStatus, message: `Ragner status: ${pStatus}` };
+  }
+  if (isSystem) {
+    await store.recordOrderSyncBackoff({
+      orderId: order.id,
+      syncAttempts: nextAttempts,
+      nextSyncAfter,
+      now,
+    });
   }
   return { ok: false, message: r.data?.error?.message || `HTTP ${r.status}` };
 }

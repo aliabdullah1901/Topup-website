@@ -10,17 +10,20 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr } from '../lib/api';
+import { getPausedNoticeForPack } from '../lib/noticeUtils';
 import type {
   CartItem,
   CustomerOrder,
   CustomerSessionUser,
   PaymentMethodRecord,
+  PublicManualNoticesResponse,
 } from '../types/portal';
 
 interface CartViewProps {
   user: CustomerSessionUser;
   cart: CartItem[];
   paymentMethods: PaymentMethodRecord[];
+  manualNotices?: PublicManualNoticesResponse | null;
   onUpdateQty: (itemId: string, nextQty: number) => void;
   onRemoveItem: (itemId: string) => void;
   onRemovePlayerIdGroup: (playerId: string) => void;
@@ -50,6 +53,7 @@ export function CartView({
   user,
   cart,
   paymentMethods,
+  manualNotices,
   onUpdateQty,
   onRemoveItem,
   onRemovePlayerIdGroup,
@@ -117,6 +121,23 @@ export function CartView({
   const skipNameCheck = uniquePlayerIds.length > 2;
   const availableCredit = Math.max(0, user.creditLimit - user.unpaidLedgerBalance);
 
+  const pausedCartNotices = useMemo(() => {
+    const map = new Map<string, { title: string; message: string; packageName: string }>();
+    for (const item of cart) {
+      if (map.has(item.packageId)) continue;
+      const paused = getPausedNoticeForPack(manualNotices, item.packageId);
+      if (paused) {
+        map.set(item.packageId, {
+          title: paused.title,
+          message: paused.message,
+          packageName: item.packageName,
+        });
+      }
+    }
+    return map;
+  }, [cart, manualNotices]);
+  const hasPausedCartItems = pausedCartNotices.size > 0;
+
   async function handleVerifyGroup(playerId: string, samplePkgId: string) {
     if (skipNameCheck || checkingId) return;
     setCheckingId(playerId);
@@ -157,6 +178,17 @@ export function CartView({
     e.preventDefault();
     if (submittingRef.current || cart.length === 0) return;
 
+    if (hasPausedCartItems) {
+      const first = pausedCartNotices.values().next().value;
+      onNotify(
+        'error',
+        first
+          ? `${first.packageName} is paused — ${first.title}: ${first.message}`
+          : 'One or more packs in your cart are currently paused.'
+      );
+      return;
+    }
+
     const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
     if (isDirect && !directScreenshotUrl) {
       onNotify('error', 'Please upload your payment receipt screenshot before confirming.');
@@ -166,7 +198,7 @@ export function CartView({
   }
 
   async function executeCheckoutCart() {
-    if (submittingRef.current || cart.length === 0) return;
+    if (submittingRef.current || cart.length === 0 || hasPausedCartItems) return;
 
     const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
     const activeMethodId =
@@ -387,7 +419,7 @@ export function CartView({
                               </span>
                               <button
                                 type="button"
-                                disabled={item.quantity >= 25 || totalOrdersCount >= 50}
+                                disabled={item.quantity >= 100 || totalOrdersCount >= 100}
                                 onClick={() => onUpdateQty(item.id, item.quantity + 1)}
                                 aria-label="Increase quantity"
                                 className="w-7 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
@@ -459,7 +491,7 @@ export function CartView({
                               </span>
                               <button
                                 type="button"
-                                disabled={item.quantity >= 25 || totalOrdersCount >= 50}
+                                disabled={item.quantity >= 100 || totalOrdersCount >= 100}
                                 onClick={() => onUpdateQty(item.id, item.quantity + 1)}
                                 className="w-6 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
                               >
@@ -687,19 +719,40 @@ export function CartView({
               </p>
             )}
 
+            {hasPausedCartItems && (
+              <div className="p-3 rounded-[4px] border border-[#EF4444]/40 bg-[#261414] space-y-1.5 text-[12px] text-[#FEE2E2]">
+                <div className="font-semibold text-[#FCA5A5]">
+                  Checkout paused for {pausedCartNotices.size}{' '}
+                  {pausedCartNotices.size === 1 ? 'pack' : 'packs'} in your cart
+                </div>
+                {Array.from(pausedCartNotices.entries()).map(([pkgId, info]) => (
+                  <div key={pkgId} className="leading-snug break-words">
+                    <span className="font-medium text-white">{info.packageName}:</span>{' '}
+                    {info.title} — {info.message}
+                  </div>
+                ))}
+                <div className="text-[11px] text-[#FCA5A5]/90">
+                  Remove the paused pack(s) from your cart to continue.
+                </div>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={
                 submitting ||
+                hasPausedCartItems ||
                 (user.customerType === 'NON_REGULAR' &&
                   paymentMethod === 'DIRECT_PAYMENT_VERIFY' &&
                   (uploadingScreenshot || !directScreenshotUrl))
               }
               className="w-full h-10 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[4px] transition-colors"
             >
-              {submitting
-                ? `Placing ${totalOrdersCount} Orders...`
-                : `Review ${totalOrdersCount} Order${totalOrdersCount === 1 ? '' : 's'} · ${formatPkr(cartTotalPkr)}`}
+              {hasPausedCartItems
+                ? 'Remove Paused Pack(s) to Checkout'
+                : submitting
+                  ? `Placing ${totalOrdersCount} Orders...`
+                  : `Review ${totalOrdersCount} Order${totalOrdersCount === 1 ? '' : 's'} · ${formatPkr(cartTotalPkr)}`}
             </button>
           </form>
         </div>

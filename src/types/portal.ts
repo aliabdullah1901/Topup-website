@@ -1,7 +1,11 @@
+import type { ProductReceiptType } from './receipt';
+
 export type CustomerType = 'REGULAR' | 'NON_REGULAR';
 export type CustomerStatus = 'ACTIVE' | 'BLOCKED';
 export type ProviderCode = 'RAGNER' | 'TH_GAMER' | 'GORIB';
 export type CategoryMode = 'AUTO' | 'MANUAL' | 'MIXED';
+
+export type ProfitMarginMode = 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
 
 export type RoutingMode =
   | 'AUTO_BEST_PRICE'
@@ -71,6 +75,11 @@ export interface CustomerPackage {
   allowBulkIds?: boolean;
   enableNameVerification?: boolean;
   requiresPlayerId?: boolean;
+  receiptType?: ProductReceiptType;
+  receiptUcAmount?: number | null;
+  receiptGameTitle?: string;
+  receiptProductName?: string;
+  receiptVipPoints?: number | null;
   notes: string;
   updatedAt: string;
 }
@@ -96,6 +105,17 @@ export interface AdminPackage extends CustomerPackage {
   providerRef: string;
   priceGroupId?: string | null;
   priceGroupName?: string | null;
+  apiCostUsd?: number | null;
+  manualApiCostUsd?: number | null;
+  profitMarginMode?: ProfitMarginMode;
+  profitMarginValue?: number | null;
+  roundingStep?: 1 | 5 | 10;
+  convertedCostPkr?: number | null;
+  suggestedMinPkr?: number | null;
+  suggestedMaxPkr?: number | null;
+  suggestedTargetPkr?: number | null;
+  currentProfitPkr?: number | null;
+  costSupplier?: ProviderCode | null;
 }
 
 export interface SyncedProviderItem {
@@ -188,8 +208,49 @@ export interface CustomerOrder {
   orderStatus: OrderStatus;
   refundedUsd: number;
   deliveryCodes: string[];
+  receiptType?: ProductReceiptType;
+  isBulkOrder?: boolean;
+  completedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type DispatchState =
+  | 'PENDING'
+  | 'IN_FLIGHT'
+  | 'DISPATCHED'
+  | 'COMPLETED'
+  | 'PENDING_MANUAL_PROCESSING';
+
+export type CompletionSource =
+  | 'AUTO_SYNC'
+  | 'VERIFIED_VIA_SYNC'
+  | 'MANUAL_ADMIN'
+  | 'DIRECT_DISPATCH';
+
+export type ManualResolutionStatus =
+  | 'NONE'
+  | 'NEEDS_VERIFICATION'
+  | 'RESOLVED_BY_SYNC'
+  | 'RESOLVED_MANUALLY';
+
+export interface SupplierAttempt {
+  supplier: string;
+  sku: string;
+  idempotencyKey: string;
+  status:
+    | 'SUCCESS'
+    | 'FAILED'
+    | 'UNKNOWN_TIMEOUT'
+    | 'PRECHECK_FAILED'
+    | 'RESOLVED_BY_SYNC'
+    | 'RESOLVED_MANUALLY';
+  supplierOrderId: string | null;
+  errorCode: string | null;
+  previousErrorCode?: string | null;
+  errorMessage: string | null;
+  attemptedAt: string;
+  resolvedAt?: string | null;
 }
 
 export interface AdminOrder extends CustomerOrder {
@@ -199,10 +260,28 @@ export interface AdminOrder extends CustomerOrder {
   customerType: CustomerType;
   providerRef: string;
   routingTarget: RoutingMode;
+  dispatchState?: DispatchState;
+  dispatchedSupplier?: string | null;
+  dispatchedAt?: string | null;
+  dispatchErrorCode?: string | null;
+  completionSource?: CompletionSource | null;
+  manualResolutionStatus?: ManualResolutionStatus;
+  lastSyncAt?: string | null;
+  syncAttempts?: number;
+  nextSyncAfter?: string | null;
+  supplierAttempts?: SupplierAttempt[];
   providerUsed: ProviderCode | null;
   providerOrderId: string | null;
   providerStatus: string | null;
   providerCostUsd: number | null;
+  orderSource?: OrderSource;
+  directCustomerNote?: string | null;
+  skipWalletDeduction?: boolean;
+  usdRateAtOrder?: number;
+  costPriceUsd?: number;
+  costPricePkr?: number;
+  salePricePkr?: number;
+  netProfitPkr?: number;
   failoverAttempts: Array<{ provider: string; sku: string; error: string }>;
   adminNotes: string;
 }
@@ -403,4 +482,134 @@ export interface DeviceAuditLogRecord {
   inviteCodeId: string | null;
   reason: string;
   createdAt: string;
+}
+
+export type OrderSource = 'USER' | 'ADMIN_DIRECT';
+export type ProfitSourceFilter = 'all' | 'user' | 'direct';
+
+export interface PricingSettings {
+  usdToPkrRate: number;
+  targetProfitMinPkr: number;
+  targetProfitMaxPkr: number;
+  profitTrackingStartAt: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface ProfitPeriodSummary {
+  orderCount: number;
+  totalRevenuePkr: number;
+  totalCostPkr: number;
+  netProfitPkr: number;
+}
+
+export interface ProfitPackBreakdown {
+  packageId: string;
+  packageName: string;
+  unitsSold: number;
+  totalRevenuePkr: number;
+  totalCostPkr: number;
+  totalProfitPkr: number;
+  avgProfitPerPackPkr: number;
+}
+
+export interface ProfitSummaryResponse {
+  source: ProfitSourceFilter;
+  usdToPkrRate: number;
+  profitTrackingStartAt: string | null;
+  excludedLegacyCount: number;
+  today: ProfitPeriodSummary;
+  last7Days: ProfitPeriodSummary;
+  thisMonth: ProfitPeriodSummary;
+  allTime: ProfitPeriodSummary;
+  perPack: ProfitPackBreakdown[];
+  generatedAt: string;
+}
+
+export interface NetWorthSnapshotRecord {
+  id: string;
+  eventType:
+    | 'BASELINE'
+    | 'USDT_CONVERSION'
+    | 'CASH_ADJUSTMENT'
+    | 'DEPOSIT_IN'
+    | 'ORDER_PAYMENT_IN'
+    | 'DIRECT_ORDER_IN'
+    | 'REFUND_OUT';
+  binanceUsdt: number;
+  cashLedgerPkr: number;
+  otherPkr: number;
+  usdToPkrRate: number;
+  binancePkr: number;
+  totalPkr: number;
+  totalUsdtEquivalent: number;
+  effectiveRate: number | null;
+  deltaPkr: number;
+  pkrAmount: number | null;
+  usdtAmount: number | null;
+  note: string;
+  actorId: string;
+  createdAt: string;
+}
+
+export interface ApiBalanceBreakdown {
+  ragner: number | null;
+  th: number | null;
+  gorib: number | null;
+}
+
+export interface NetWorthSummary {
+  apiUsdtBalance: number;
+  apiUsdtPkr: number;
+  apiBalanceAvailable: boolean;
+  apiBalanceBreakdown: ApiBalanceBreakdown;
+  binanceUsdt: number;
+  cashLedgerPkr: number;
+  otherPkr: number;
+  usdToPkrRate: number;
+  binancePkr: number;
+  totalPkr: number;
+  totalUsdtEquivalent: number;
+  deltaFromLastSnapshotPkr: number;
+  baselineSetAt: string | null;
+  updatedAt: string;
+  recentSnapshots: NetWorthSnapshotRecord[];
+}
+
+export interface RecentProofItem {
+  id: string;
+  maskedPlayerId: string;
+  packageLabel: string;
+  completedAt: string;
+  relativeTime: string;
+}
+
+export interface PublicRecentProofResponse {
+  items: RecentProofItem[];
+  updatedAt: string;
+}
+
+export type ManualNoticeLevel = 'INFO' | 'DELAY' | 'PAUSED';
+
+export interface ManualNoticeItem {
+  id: string;
+  title: string;
+  message: string;
+  level: ManualNoticeLevel;
+  packIds?: string[];
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface ManualNoticesConfig {
+  enabled: boolean;
+  items: ManualNoticeItem[];
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface PublicManualNoticesResponse {
+  enabled: boolean;
+  items: ManualNoticeItem[];
+  updatedAt: string;
 }

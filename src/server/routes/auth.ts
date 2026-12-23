@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { store } from '../db/store.ts';
 import {
+  ADMIN_SESSION_MAX_AGE_MS,
   clearDeviceCache,
   clearSessionCookie,
   extractDeviceId,
@@ -93,7 +94,7 @@ authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
   });
 
   const token = signSessionToken(admin.id, 'ADMIN');
-  setSessionCookie(req, res, token);
+  setSessionCookie(req, res, token, ADMIN_SESSION_MAX_AGE_MS);
   res.json({
     role: 'ADMIN',
     token,
@@ -231,7 +232,11 @@ authRouter.post('/logout', requireAuth, async (req, res) => {
   const session = req.authSession;
   if (session?.jti) {
     markJtiRevokedInCache(session.jti);
-    await store.revokeSessionJti(session.jti, session.sub, session.did || null, 'LOGOUT').catch(() => null);
+    const ttlMs =
+      session.role === 'ADMIN'
+        ? ADMIN_SESSION_MAX_AGE_MS + 60 * 60 * 1000
+        : 13 * 60 * 60 * 1000;
+    await store.revokeSessionJti(session.jti, session.sub, session.did || null, 'LOGOUT', ttlMs).catch(() => null);
   }
   clearSessionCookie(req, res);
   res.json({ ok: true });

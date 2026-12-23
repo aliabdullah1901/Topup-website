@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { CreditCard, Download, ImagePlus, MessageSquare, QrCode, RefreshCw, Search, Send, X } from 'lucide-react';
 import { apiFetch, ApiError, apiUrl, formatPkr, formatTimestamp, formatUsd, getAuthHeaders } from '../../lib/api';
 import type {
@@ -65,7 +65,13 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     try {
       const params = new URLSearchParams();
       if (routeFilter !== 'ALL') params.set('routing_target', routeFilter);
-      if (statusFilter !== 'ALL') params.set('order_status', statusFilter);
+      if (statusFilter !== 'ALL' && statusFilter !== 'NEEDS_VERIFICATION' && statusFilter !== 'VERIFIED_COMPLETED' && statusFilter !== 'MANUAL_COMPLETED') {
+        params.set('order_status', statusFilter);
+      } else if (statusFilter === 'NEEDS_VERIFICATION') {
+        params.set('order_status', 'MANUAL_PROCESSING');
+      } else if (statusFilter === 'VERIFIED_COMPLETED' || statusFilter === 'MANUAL_COMPLETED') {
+        params.set('order_status', 'COMPLETED');
+      }
 
       const res = await apiFetch<{ orders: AdminOrder[] }>(`/api/v1/admin/orders?${params.toString()}`);
       setOrders(res.orders);
@@ -89,9 +95,60 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
     }
   }, []);
 
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesSnapRef = useRef<string>('');
+  const activeChatOrderId = chatOrder?.id || null;
+
+  useEffect(() => {
+    messagesSnapRef.current = messages.map((m) => m.id).join('|');
+  }, [messages]);
+
+  useEffect(() => {
+    if (!activeChatOrderId) return;
+    let cancelled = false;
+    let fetching = false;
+
+    const refreshQuietly = async () => {
+      if (cancelled || fetching || document.hidden) return;
+      fetching = true;
+      try {
+        const res = await apiFetch<{ messages: OrderMessage[] }>(
+          `/api/v1/admin/orders/${activeChatOrderId}/messages`
+        );
+        if (cancelled) return;
+        const next = res.messages || [];
+        const nextSnap = next.map((m) => m.id).join('|');
+        if (nextSnap !== messagesSnapRef.current) {
+          messagesSnapRef.current = nextSnap;
+          setMessages(next);
+          window.setTimeout(() => {
+            chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          }, 50);
+        }
+      } catch {
+        // Silent retry on next poll tick
+      } finally {
+        fetching = false;
+      }
+    };
+
+    const timer = window.setInterval(refreshQuietly, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) refreshQuietly();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [activeChatOrderId]);
+
   const openChatDrawer = useCallback(
     async (order: AdminOrder) => {
       setChatOrder(order);
+      setMessages([]);
+      messagesSnapRef.current = '';
       setChatText('');
       setReqAmountPkr('');
       setQrUrl('');
@@ -100,7 +157,12 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
       loadPaymentMethods();
       try {
         const res = await apiFetch<{ messages: OrderMessage[] }>(`/api/v1/admin/orders/${order.id}/messages`);
-        setMessages(res.messages);
+        const list = res.messages || [];
+        messagesSnapRef.current = list.map((m) => m.id).join('|');
+        setMessages(list);
+        window.setTimeout(() => {
+          chatEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+        }, 50);
       } catch (err) {
         onNotify('error', err instanceof ApiError ? err.message : 'Failed to load messages.');
       } finally {
@@ -173,11 +235,19 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
           qrImageUrl: qrUrl.trim() || null,
         }),
       });
-      setMessages((prev) => [...prev, res.message]);
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === res.message.id)) return prev;
+        const next = [...prev, res.message];
+        messagesSnapRef.current = next.map((m) => m.id).join('|');
+        return next;
+      });
       setChatText('');
       setReqAmountPkr('');
       setQrUrl('');
       onNotify('success', 'Message sent to customer.');
+      window.setTimeout(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }, 50);
     } catch (err) {
       onNotify('error', err instanceof ApiError ? err.message : 'Failed to send message.');
     } finally {
@@ -308,17 +378,36 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return orders;
-    return orders.filter(
-      (o) =>
+    return orders.filter((o) => {
+      if (statusFilter === 'NEEDS_VERIFICATION') {
+        const isVerify =
+          o.orderStatus === 'MANUAL_PROCESSING' &&
+          (o.dispatchErrorCode === 'TIMEOUT_NEEDS_VERIFY' ||
+            String(o.dispatchErrorCode || '').startsWith('HTTP_409') ||
+            o.manualResolutionStatus === 'NEEDS_VERIFICATION');
+        if (!isVerify) return false;
+      } else if (statusFilter === 'VERIFIED_COMPLETED') {
+        const isVerified =
+          o.orderStatus === 'COMPLETED' &&
+          (o.completionSource === 'AUTO_SYNC' ||
+            o.completionSource === 'VERIFIED_VIA_SYNC' ||
+            o.completionSource === 'DIRECT_DISPATCH');
+        if (!isVerified) return false;
+      } else if (statusFilter === 'MANUAL_COMPLETED') {
+        if (o.orderStatus !== 'COMPLETED' || o.completionSource !== 'MANUAL_ADMIN') return false;
+      }
+      if (!q) return true;
+      return (
         o.orderCode.toLowerCase().includes(q) ||
         o.customerName.toLowerCase().includes(q) ||
         o.packageName.toLowerCase().includes(q) ||
         o.playerId.toLowerCase().includes(q) ||
         (o.playerNickname || '').toLowerCase().includes(q) ||
-        (o.paymentMethodName || '').toLowerCase().includes(q)
-    );
-  }, [orders, searchQuery]);
+        (o.paymentMethodName || '').toLowerCase().includes(q) ||
+        (o.providerOrderId || '').toLowerCase().includes(q)
+      );
+    });
+  }, [orders, searchQuery, statusFilter]);
 
   return (
     <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden">
@@ -370,7 +459,10 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
             <option value="PENDING_PAYMENT">Pending Payment</option>
             <option value="QUEUED">Queued</option>
             <option value="MANUAL_PROCESSING">Manual Processing</option>
-            <option value="COMPLETED">Completed</option>
+            <option value="NEEDS_VERIFICATION">Needs Verification (Timeout / 409)</option>
+            <option value="COMPLETED">Completed (All)</option>
+            <option value="VERIFIED_COMPLETED">Verified Completed (Auto-Synced)</option>
+            <option value="MANUAL_COMPLETED">Completed Manually</option>
             <option value="CANCELLED">Cancelled</option>
           </select>
 
@@ -424,11 +516,28 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
             ) : (
               filteredOrders.map((o) => {
                 const canMutate = o.orderStatus !== 'COMPLETED' && o.orderStatus !== 'CANCELLED';
+                const dispatchState = o.dispatchState || 'PENDING';
+                const isNeedsVerification =
+                  o.orderStatus === 'MANUAL_PROCESSING' &&
+                  (o.dispatchErrorCode === 'TIMEOUT_NEEDS_VERIFY' ||
+                    String(o.dispatchErrorCode || '').startsWith('HTTP_409') ||
+                    o.manualResolutionStatus === 'NEEDS_VERIFICATION');
+                const isVerifiedAutoCompleted =
+                  o.orderStatus === 'COMPLETED' &&
+                  (o.completionSource === 'AUTO_SYNC' ||
+                    o.completionSource === 'VERIFIED_VIA_SYNC' ||
+                    o.completionSource === 'DIRECT_DISPATCH');
+                const isManualCompleted =
+                  o.orderStatus === 'COMPLETED' && o.completionSource === 'MANUAL_ADMIN';
                 const canDispatch =
                   canMutate &&
                   o.paymentStatus === 'APPROVED' &&
                   o.routingTarget !== 'MANUAL_DASHBOARD' &&
-                  !o.providerOrderId;
+                  !o.providerOrderId &&
+                  dispatchState === 'PENDING';
+                const canVerifyOrSync =
+                  canMutate && (Boolean(o.providerOrderId) || isNeedsVerification);
+                const attempts = Array.isArray(o.supplierAttempts) ? o.supplierAttempts : [];
 
                 return (
                   <tr key={o.id} className="hover:bg-[#1A1C21]">
@@ -437,6 +546,24 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                       {o.providerOrderId && (
                         <div className="font-mono text-[11px] text-[#60A5FA] mt-0.5">
                           Ref: {o.providerOrderId}
+                        </div>
+                      )}
+                      {dispatchState === 'IN_FLIGHT' && (
+                        <div className="font-mono text-[10px] text-[#FBBF24] mt-0.5">
+                          LOCK: IN_FLIGHT ({o.dispatchedSupplier || '...'})
+                        </div>
+                      )}
+                      {o.dispatchErrorCode && o.orderStatus !== 'COMPLETED' && (
+                        <div
+                          className={`font-mono text-[10px] mt-0.5 ${
+                            o.dispatchErrorCode === 'TIMEOUT_NEEDS_VERIFY'
+                              ? 'text-[#F87171] font-semibold'
+                              : String(o.dispatchErrorCode).startsWith('HTTP_409')
+                                ? 'text-[#FB923C] font-semibold'
+                                : 'text-[#FBBF24]'
+                          }`}
+                        >
+                          Code: {o.dispatchErrorCode}
                         </div>
                       )}
                     </td>
@@ -461,8 +588,73 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                       {o.playerNickname && (
                         <div className="text-[11px] text-[#4ADE80]">Player: {o.playerNickname}</div>
                       )}
+                      {attempts.length > 0 && (
+                        <div className="mt-1 space-y-0.5 max-w-[270px]">
+                          {attempts.map((a, idx) => {
+                            const isResolvedSync = a.status === 'RESOLVED_BY_SYNC';
+                            const isResolvedManual = a.status === 'RESOLVED_MANUALLY';
+                            const toneClass =
+                              a.status === 'SUCCESS' || isResolvedSync
+                                ? 'text-[#4ADE80]'
+                                : isResolvedManual
+                                  ? 'text-[#60A5FA]'
+                                  : a.status === 'UNKNOWN_TIMEOUT'
+                                    ? 'text-[#F87171]'
+                                    : 'text-[#FBBF24]';
+                            const displayStatus = isResolvedSync
+                              ? 'VERIFIED_SYNC'
+                              : isResolvedManual
+                                ? 'RESOLVED_MANUAL'
+                                : a.status;
+                            const tooltipParts = [
+                              `${a.supplier} [${a.status}]`,
+                              `key=${a.idempotencyKey}`,
+                              a.supplierOrderId ? `ref=${a.supplierOrderId}` : '',
+                              a.previousErrorCode ? `previousError=${a.previousErrorCode}` : '',
+                              a.errorCode ? `code=${a.errorCode}` : '',
+                              a.resolvedAt ? `resolved=${a.resolvedAt}` : '',
+                              a.errorMessage ? `— ${a.errorMessage}` : '',
+                            ].filter(Boolean);
+                            return (
+                              <div
+                                key={`${a.idempotencyKey}-${idx}`}
+                                className={`text-[10px] font-mono leading-snug truncate ${toneClass}`}
+                                title={tooltipParts.join(' ')}
+                              >
+                                #{idx + 1} {a.supplier} · {displayStatus}
+                                {a.supplierOrderId
+                                  ? ` · ${a.supplierOrderId}`
+                                  : a.errorCode
+                                    ? ` · ${a.errorCode}`
+                                    : ''}
+                                {(isResolvedSync || isResolvedManual) && a.previousErrorCode && (
+                                  <span className="text-[#8E929E]"> (was {a.previousErrorCode})</span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {attempts.length === 0 && o.failoverAttempts && o.failoverAttempts.length > 0 && (
+                        <div className="mt-1 space-y-0.5 max-w-[250px]">
+                          {o.failoverAttempts.map((a, idx) => (
+                            <div
+                              key={`${a.provider}-${idx}`}
+                              className="text-[10px] font-mono text-[#FBBF24] truncate"
+                              title={`${a.provider} (${a.sku}): ${a.error}`}
+                            >
+                              Legacy #{idx + 1} {a.provider}: {a.error}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {o.adminNotes && (
-                        <div className="text-[11px] text-[#FBBF24] mt-0.5 max-w-[230px] truncate" title={o.adminNotes}>
+                        <div
+                          className={`text-[11px] mt-0.5 max-w-[230px] truncate ${
+                            o.orderStatus === 'COMPLETED' ? 'text-[#8E929E]' : 'text-[#FBBF24]'
+                          }`}
+                          title={o.adminNotes}
+                        >
                           {o.adminNotes}
                         </div>
                       )}
@@ -482,7 +674,31 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                     <td className="py-2.5 px-3">
                       <div className="flex flex-col gap-0.5 items-start">
                         <StatusTag label={formatLabel(o.paymentStatus)} tone={paymentStatusTone(o.paymentStatus)} />
-                        <StatusTag label={formatLabel(o.orderStatus)} tone={orderStatusTone(o.orderStatus)} />
+                        {isVerifiedAutoCompleted ? (
+                          <StatusTag
+                            label={
+                              o.completionSource === 'VERIFIED_VIA_SYNC'
+                                ? 'Verified (Auto-Synced)'
+                                : o.completionSource === 'AUTO_SYNC'
+                                  ? 'Auto-Synced Completed'
+                                  : 'Completed (API)'
+                            }
+                            tone="success"
+                          />
+                        ) : isManualCompleted ? (
+                          <StatusTag label="Completed Manually" tone="accent" />
+                        ) : isNeedsVerification ? (
+                          <StatusTag
+                            label={
+                              o.dispatchErrorCode === 'TIMEOUT_NEEDS_VERIFY'
+                                ? 'Needs Verification (Timeout)'
+                                : 'Needs Verification (409 Conflict)'
+                            }
+                            tone="warning"
+                          />
+                        ) : (
+                          <StatusTag label={formatLabel(o.orderStatus)} tone={orderStatusTone(o.orderStatus)} />
+                        )}
                         {o.paymentMethodName && (
                           <div className="text-[11px] text-[#A1A5B0] mt-0.5">{o.paymentMethodName}</div>
                         )}
@@ -521,14 +737,18 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                             Dispatch
                           </button>
                         )}
-                        {o.providerOrderId && canMutate && (
+                        {canVerifyOrSync && (
                           <button
                             type="button"
                             disabled={busyId === o.id}
                             onClick={() => syncProviderStatus(o.id)}
-                            className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#22242A] text-[#A1A5B0] hover:text-[#F4F4F5] whitespace-nowrap"
+                            className={`px-2 py-1 text-[11px] font-medium rounded-[4px] border whitespace-nowrap ${
+                              isNeedsVerification && !o.providerOrderId
+                                ? 'border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10'
+                                : 'border-[#22242A] text-[#A1A5B0] hover:text-[#F4F4F5]'
+                            }`}
                           >
-                            Sync
+                            {isNeedsVerification && !o.providerOrderId ? 'Verify' : 'Sync'}
                           </button>
                         )}
                         {canMutate && o.orderStatus !== 'MANUAL_PROCESSING' && (
@@ -545,14 +765,16 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                           <button
                             type="button"
                             disabled={busyId === o.id}
-                            onClick={() =>
+                            onClick={() => {
+                              const rawNote = o.adminNotes || '';
+                              const isSystemErrorNote = /^\[(HTTP_409|TIMEOUT_NEEDS_VERIFY|DISPATCH_|OUT_OF_STOCK|INSUFFICIENT_BALANCE|PRICE_LOCK)/.test(rawNote.trim());
                               setNoteModalOrder({
                                 order: o,
                                 targetStatus: 'COMPLETED',
-                                notes: o.adminNotes || '',
+                                notes: isSystemErrorNote ? '' : rawNote,
                                 deliveryCodesText: (o.deliveryCodes || []).join('\n'),
-                              })
-                            }
+                              });
+                            }}
                             className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10 whitespace-nowrap"
                           >
                             Complete
@@ -675,6 +897,7 @@ export function AdminOrdersQueue({ onNotify, onSyncPendingCount }: AdminOrdersQu
                   </div>
                 ))
               )}
+              <div ref={chatEndRef} />
             </div>
 
             <form onSubmit={handleSendMessage} className="p-4 border-t border-[#22242A] bg-[#0F1013] space-y-2.5">

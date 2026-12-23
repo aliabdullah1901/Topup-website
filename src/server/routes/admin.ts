@@ -8,10 +8,22 @@ import { isImageKitConfigured, uploadImageToImageKit } from '../services/imageki
 import {
   dispatchOrderToProvider,
   getProviderBalances,
+  getProviderBalancesCached,
   proxyRagnerQrAction,
   syncAllProviderCatalogs,
   syncProviderOrderStatus,
+  validatePlayerForPackage,
 } from '../services/providers.ts';
+import {
+  getAdminManualNotices,
+  saveAdminManualNotices,
+} from '../services/manualNotices.ts';
+import {
+  getAdminPushPublicKey,
+  removeAdminPushSubscription,
+  saveAdminPushSubscription,
+  sendTestAdminPush,
+} from '../services/adminPush.ts';
 import { thProxyService } from '../services/thProxyService.ts';
 import { logAudit } from '../utils/audit.ts';
 import {
@@ -28,9 +40,13 @@ import {
   addProviderMappingSchema,
   adjustCustomerBalanceSchema,
   adminDecisionSchema,
+  adminDirectOrderSchema,
   adminDispatchOrderSchema,
+  adminPushSubscribeSchema,
+  adminPushUnsubscribeSchema,
   adminUpdateOrderStatusSchema,
   applyPriceGroupBestPriceSchema,
+  assignSingleSupplierFromGroupSchema,
   createCategorySchema,
   createCustomerSchema,
   createInviteCodeSchema,
@@ -40,6 +56,11 @@ import {
   createPriceGroupSchema,
   generateInviteSchema,
   imageUploadSchema,
+  manualNoticesUpdateSchema,
+  netWorthAdjustSchema,
+  netWorthBaselineSchema,
+  netWorthConvertUsdtSchema,
+  pricingSettingsUpdateSchema,
   publishSyncedItemSchema,
   revokeDeviceSchema,
   rotateProxySchema,
@@ -49,6 +70,7 @@ import {
   updatePackageSchema,
   updatePaymentMethodSchema,
   updatePriceGroupSchema,
+  validatePlayerSchema,
   whitelistProxyIpSchema,
 } from '../validation/schemas.ts';
 
@@ -93,13 +115,24 @@ function formatAdminOrder(row: any) {
       failoverAttempts = [];
     }
   }
+  const isDirect = row.order_source === 'ADMIN_DIRECT' || row.customer_id === 'ADMIN_DIRECT';
   return {
     id: row.id,
     orderCode: row.order_code,
     customerId: row.customer_id,
-    customerName: safeDecrypt(row.display_name_enc),
-    customerContact: safeDecrypt(row.contact_enc),
+    customerName: isDirect
+      ? row.direct_customer_note || 'Direct Customer'
+      : safeDecrypt(row.display_name_enc),
+    customerContact: isDirect ? 'Direct Order' : safeDecrypt(row.contact_enc),
     customerType: row.customer_type,
+    orderSource: isDirect ? 'ADMIN_DIRECT' : 'USER',
+    directCustomerNote: row.direct_customer_note || null,
+    skipWalletDeduction: Boolean(row.skip_wallet_deduction),
+    usdRateAtOrder: typeof row.usd_rate_at_order === 'number' ? row.usd_rate_at_order : 0,
+    costPriceUsd: typeof row.cost_price_usd === 'number' ? row.cost_price_usd : 0,
+    costPricePkr: typeof row.cost_price_pkr === 'number' ? row.cost_price_pkr : 0,
+    salePricePkr: typeof row.sale_price_pkr === 'number' ? row.sale_price_pkr : 0,
+    netProfitPkr: typeof row.net_profit_pkr === 'number' ? row.net_profit_pkr : 0,
     packageId: row.package_id,
     packageName: row.package_name,
     packageCategory: row.package_category,
@@ -114,6 +147,16 @@ function formatAdminOrder(row: any) {
     paymentStatus: row.payment_status,
     orderStatus: row.order_status,
     routingTarget: row.routing_target,
+    dispatchState: row.dispatch_state || 'PENDING',
+    dispatchedSupplier: row.dispatched_supplier || row.provider_used || null,
+    dispatchedAt: row.dispatched_at || null,
+    dispatchErrorCode: row.dispatch_error_code || null,
+    completionSource: row.completion_source || null,
+    manualResolutionStatus: row.manual_resolution_status || 'NONE',
+    lastSyncAt: row.last_sync_at || null,
+    syncAttempts: typeof row.sync_attempts === 'number' ? row.sync_attempts : 0,
+    nextSyncAfter: row.next_sync_after || null,
+    supplierAttempts: Array.isArray(row.supplier_attempts) ? row.supplier_attempts : [],
     providerUsed: row.provider_used || null,
     providerOrderId: row.provider_order_id || null,
     providerStatus: row.provider_status || null,
@@ -233,6 +276,11 @@ adminRouter.post('/catalog/publish', async (req, res) => {
     allowBulkIds: Boolean(d.allowBulkIds),
     enableNameVerification: d.enableNameVerification !== false,
     requiresPlayerId: d.requiresPlayerId !== false,
+    receiptType: d.receiptType || 'NONE',
+    receiptUcAmount: d.receiptUcAmount ?? null,
+    receiptGameTitle: d.receiptGameTitle || 'PUBG MOBILE',
+    receiptProductName: d.receiptProductName || '',
+    receiptVipPoints: d.receiptVipPoints ?? null,
     notes: d.notes || null,
     now,
   });
@@ -437,6 +485,53 @@ adminRouter.post('/price-groups/:id/apply-best-price', async (req, res) => {
   }
 });
 
+adminRouter.post('/price-groups/:id/assign-supplier', async (req, res) => {
+  const parsed = assignSingleSupplierFromGroupSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid supplier assignment details.' });
+    return;
+  }
+  try {
+    const result = await store.assignSingleSupplierFromGroup(
+      req.params.id,
+      parsed.data,
+      new Date().toISOString()
+    );
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: req.adminUser!.id,
+      action: 'PRICE_GROUP_ASSIGNED_SINGLE_SUPPLIER',
+      entityType: 'PriceGroup',
+      entityId: req.params.id,
+      metadata: {
+        mode: parsed.data.mode,
+        packageId: result.packageId,
+        provider: result.provider,
+        externalSkuOrPid: result.externalSkuOrPid,
+      },
+    });
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    if (err?.message === 'GROUP_NOT_FOUND') {
+      res.status(404).json({ error: 'GROUP_NOT_FOUND', message: 'Price group not found.' });
+      return;
+    }
+    if (err?.message === 'ITEM_NOT_IN_GROUP') {
+      res.status(400).json({ error: 'ITEM_NOT_IN_GROUP', message: 'Selected supplier item is not in this group.' });
+      return;
+    }
+    if (err?.message === 'PACKAGE_NOT_FOUND') {
+      res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Target store product not found.' });
+      return;
+    }
+    if (err?.message === 'CATEGORY_NOT_FOUND') {
+      res.status(404).json({ error: 'CATEGORY_NOT_FOUND', message: 'Selected category not found.' });
+      return;
+    }
+    throw err;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 1. DYNAMIC CATEGORIES CRUD
 // ---------------------------------------------------------------------------
@@ -583,10 +678,14 @@ adminRouter.delete('/categories/:id', async (req, res) => {
 // 2. PAYMENT & TOP-UP VERIFICATIONS
 // ---------------------------------------------------------------------------
 adminRouter.get('/verifications/pending', async (_req, res) => {
-  const { pendingOrders, pendingTopups } = await store.listPendingVerifications();
+  const [{ pendingOrders, pendingTopups }, navCounts] = await Promise.all([
+    store.listPendingVerifications(),
+    store.getAdminNavCounts(),
+  ]);
   res.json({
     pendingOrders: pendingOrders.map(formatAdminOrder),
     pendingTopups,
+    navCounts,
   });
 });
 
@@ -599,7 +698,7 @@ adminRouter.post('/verifications/orders/:orderId/approve', async (req, res) => {
   }
 
   try {
-    const result = await store.approveOrderPayment(req.params.orderId, parsed.data.notes);
+    const result = await store.approveOrderPayment(req.params.orderId, parsed.data.notes, admin.id);
     await logAudit({
       actorType: 'ADMIN',
       actorId: admin.id,
@@ -779,7 +878,8 @@ adminRouter.post('/orders/:orderId/dispatch', async (req, res) => {
   const result = await dispatchOrderToProvider(req.params.orderId, req.adminUser!.id, forceOverride);
   if (!result.ok) {
     res.status(422).json({
-      error: result.priceLocked ? 'PRICE_LOCK_TRIGGERED' : 'DISPATCH_FAILED',
+      error: result.priceLocked ? 'PRICE_LOCK_TRIGGERED' : result.errorCode || 'DISPATCH_FAILED',
+      errorCode: result.errorCode || 'DISPATCH_FAILED',
       movedToManual: Boolean(result.movedToManual),
       priceLocked: Boolean(result.priceLocked),
       message: result.message,
@@ -828,6 +928,7 @@ adminRouter.get('/orders/:orderId/messages', async (req, res) => {
     return;
   }
   const messages = await store.listOrderMessages(order.id);
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ messages });
 });
 
@@ -962,14 +1063,23 @@ adminRouter.delete('/payment-methods/:id', async (req, res) => {
 // 4. RATE & STOCK UP/DOWN
 // ---------------------------------------------------------------------------
 adminRouter.get('/packages', async (_req, res) => {
-  const packages = await store.listAdminPackages();
-  res.json({ packages });
+  const [packages, pricingSettings] = await Promise.all([
+    store.listAdminPackages(),
+    store.getPricingSettings(),
+  ]);
+  res.json({ packages, pricingSettings });
 });
 
 adminRouter.post('/packages', async (req, res) => {
   const parsed = createPackageSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid package fields.' });
+    const issue = parsed.error.issues[0];
+    const field = issue?.path?.join('.') || 'field';
+    const detail = issue?.message || 'Invalid value';
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: `Invalid ${field}: ${detail}`,
+    });
     return;
   }
 
@@ -1002,6 +1112,15 @@ adminRouter.post('/packages', async (req, res) => {
       allowBulkIds: Boolean(d.allowBulkIds),
       enableNameVerification: d.enableNameVerification !== false,
       requiresPlayerId: d.requiresPlayerId !== false,
+      receiptType: d.receiptType || 'NONE',
+      receiptUcAmount: d.receiptUcAmount ?? null,
+      receiptGameTitle: d.receiptGameTitle || 'PUBG MOBILE',
+      receiptProductName: d.receiptProductName || '',
+      receiptVipPoints: d.receiptVipPoints ?? null,
+      apiCostUsd: d.apiCostUsd ?? null,
+      profitMarginMode: d.profitMarginMode || 'GLOBAL_RANGE',
+      profitMarginValue: d.profitMarginValue ?? null,
+      roundingStep: d.roundingStep || 1,
       notes: d.notes || null,
       now,
     });
@@ -1054,8 +1173,17 @@ adminRouter.post('/packages', async (req, res) => {
       allowBulkIds: Boolean(d.allowBulkIds),
       enableNameVerification: d.enableNameVerification !== false,
       requiresPlayerId: d.requiresPlayerId !== false,
+      receiptType: d.receiptType || 'NONE',
+      receiptUcAmount: d.receiptUcAmount ?? null,
+      receiptGameTitle: d.receiptGameTitle || 'PUBG MOBILE',
+      receiptProductName: d.receiptProductName || '',
+      receiptVipPoints: d.receiptVipPoints ?? null,
       priceGroupId: appliedGroup?.id || null,
       priceGroupName: appliedGroup?.name || null,
+      manualApiCostUsd: d.apiCostUsd ?? null,
+      profitMarginMode: d.profitMarginMode || 'GLOBAL_RANGE',
+      profitMarginValue: d.profitMarginValue ?? null,
+      roundingStep: d.roundingStep || 1,
       notes: d.notes || '',
       updatedAt: now,
     },
@@ -1065,7 +1193,13 @@ adminRouter.post('/packages', async (req, res) => {
 adminRouter.patch('/packages/:packageId', async (req, res) => {
   const parsed = updatePackageSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid package update payload.' });
+    const issue = parsed.error.issues[0];
+    const field = issue?.path?.join('.') || 'field';
+    const detail = issue?.message || 'Invalid value';
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: `Invalid ${field}: ${detail}`,
+    });
     return;
   }
 
@@ -1104,6 +1238,21 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     d.enableNameVerification !== undefined ? d.enableNameVerification : existing.enableNameVerification;
   const requiresPlayerId =
     d.requiresPlayerId !== undefined ? d.requiresPlayerId : existing.requiresPlayerId;
+  const receiptType = d.receiptType !== undefined ? d.receiptType : existing.receiptType;
+  const receiptUcAmount =
+    d.receiptUcAmount !== undefined ? d.receiptUcAmount : existing.receiptUcAmount;
+  const receiptGameTitle =
+    d.receiptGameTitle !== undefined ? d.receiptGameTitle : existing.receiptGameTitle;
+  const receiptProductName =
+    d.receiptProductName !== undefined ? d.receiptProductName : existing.receiptProductName;
+  const receiptVipPoints =
+    d.receiptVipPoints !== undefined ? d.receiptVipPoints : existing.receiptVipPoints;
+  const apiCostUsd = d.apiCostUsd !== undefined ? d.apiCostUsd : existing.apiCostUsd;
+  const profitMarginMode =
+    d.profitMarginMode !== undefined ? d.profitMarginMode : existing.profitMarginMode;
+  const profitMarginValue =
+    d.profitMarginValue !== undefined ? d.profitMarginValue : existing.profitMarginValue;
+  const roundingStep = d.roundingStep !== undefined ? d.roundingStep : existing.roundingStep;
   const notes = d.notes !== undefined ? d.notes : existing.notes;
   const now = new Date().toISOString();
 
@@ -1122,6 +1271,15 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     allowBulkIds,
     enableNameVerification,
     requiresPlayerId,
+    receiptType,
+    receiptUcAmount,
+    receiptGameTitle,
+    receiptProductName,
+    receiptVipPoints,
+    apiCostUsd,
+    profitMarginMode,
+    profitMarginValue,
+    roundingStep,
     notes,
     now,
   });
@@ -1186,8 +1344,17 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
       allowBulkIds: Boolean(allowBulkIds),
       enableNameVerification: enableNameVerification !== false,
       requiresPlayerId: requiresPlayerId !== false,
+      receiptType: receiptType || 'NONE',
+      receiptUcAmount: receiptUcAmount ?? null,
+      receiptGameTitle: receiptGameTitle || 'PUBG MOBILE',
+      receiptProductName: receiptProductName || '',
+      receiptVipPoints: receiptVipPoints ?? null,
       priceGroupId: appliedGroup?.id ?? (d.priceGroupId === null ? null : undefined),
       priceGroupName: appliedGroup?.name ?? (d.priceGroupId === null ? null : undefined),
+      manualApiCostUsd: apiCostUsd ?? null,
+      profitMarginMode: profitMarginMode || 'GLOBAL_RANGE',
+      profitMarginValue: profitMarginValue ?? null,
+      roundingStep: roundingStep || 1,
       notes: notes || '',
       updatedAt: now,
     },
@@ -1706,4 +1873,483 @@ adminRouter.get('/device-audit-logs', async (_req, res) => {
   const logs = await store.listDeviceAuditLogs(100);
   res.json({ logs });
 });
+
+// ---------------------------------------------------------------------------
+// PROFIT, PRICING SETTINGS, DIRECT ORDERS & NET WORTH
+// ---------------------------------------------------------------------------
+adminRouter.get('/orders/summary-counts', async (_req, res) => {
+  const counts = await store.getAdminNavCounts();
+  res.json(counts);
+});
+
+adminRouter.get('/profit/summary', async (req, res) => {
+  const rawSource = String(req.query.source || 'all').toLowerCase();
+  const source: 'all' | 'user' | 'direct' =
+    rawSource === 'user' || rawSource === 'direct' ? rawSource : 'all';
+  const summary = await store.getProfitSummary(source);
+  res.json(summary);
+});
+
+adminRouter.get('/pricing/settings', async (_req, res) => {
+  const settings = await store.getPricingSettings();
+  res.json({ settings });
+});
+
+adminRouter.patch('/pricing/settings', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = pricingSettingsUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid pricing settings.',
+    });
+    return;
+  }
+  const { previous, current } = await store.updatePricingSettings(parsed.data, admin.id);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'PRICING_SETTINGS_UPDATED',
+    entityType: 'PricingSettings',
+    entityId: 'default',
+    metadata: { previous, current },
+  });
+  res.json({ ok: true, settings: current });
+});
+
+adminRouter.post('/validate-player', async (req, res) => {
+  const parsed = validatePlayerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Valid packageId and playerId are required.' });
+    return;
+  }
+
+  const result = await validatePlayerForPackage(
+    parsed.data.packageId,
+    parsed.data.playerId,
+    parsed.data.serverId
+  );
+  res.json(result);
+});
+
+adminRouter.post('/orders/direct', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = adminDirectOrderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid direct order request.',
+    });
+    return;
+  }
+
+  const {
+    packageId,
+    playerId,
+    playerIds,
+    quantity,
+    salePricePkr,
+    directCustomerNote,
+    skipWalletDeduction,
+  } = parsed.data;
+  const pkg = await store.findPackageById(packageId);
+  if (!pkg) {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Product not found.' });
+    return;
+  }
+  const requiresPlayerId = pkg.requiresPlayerId !== false;
+  let normalizedIds: string[];
+  if (!requiresPlayerId) {
+    normalizedIds = [playerId.trim() || 'REDEEM_CODE'];
+  } else {
+    const rawList =
+      Array.isArray(playerIds) && playerIds.length > 0
+        ? playerIds
+        : playerId.trim()
+          ? [playerId]
+          : [];
+    normalizedIds = Array.from(
+      new Set(rawList.map((id) => id.trim()).filter((id) => id.length >= 3))
+    );
+    if (normalizedIds.length === 0) {
+      res.status(400).json({
+        error: 'PLAYER_ID_REQUIRED',
+        message: 'Please enter at least one valid Player ID / UID.',
+      });
+      return;
+    }
+  }
+
+  const expandedIds: string[] = [];
+  for (const pid of normalizedIds) {
+    for (let q = 0; q < quantity; q++) {
+      expandedIds.push(pid);
+    }
+  }
+  if (expandedIds.length > 100) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Maximum 100 total top-up orders per checkout.',
+    });
+    return;
+  }
+
+  const unitPriceMinorUnits =
+    salePricePkr !== undefined ? Math.round(salePricePkr * 100) : Math.round(pkg.price);
+  if (!Number.isFinite(unitPriceMinorUnits) || unitPriceMinorUnits <= 0) {
+    res.status(400).json({ error: 'INVALID_PRICE', message: 'Sale price must be greater than 0.' });
+    return;
+  }
+
+  const routingTarget = resolvePackageRouting(pkg.name, pkg.routingMode);
+  const baseRequestId = parsed.data.clientRequestId || `dir_${uuidv4()}`;
+  const now = new Date().toISOString();
+  const createdOrders: any[] = [];
+  const isBulkOrder = expandedIds.length > 1;
+
+  for (let i = 0; i < expandedIds.length; i++) {
+    const targetPlayerId = expandedIds[i];
+    const reqKey = isBulkOrder ? `${baseRequestId}:${i}` : baseRequestId;
+    const existing = await store.findOrderByClientRequestId(reqKey);
+    if (existing) {
+      createdOrders.push(existing);
+      continue;
+    }
+    const orderId = uuidv4();
+    const orderCode = `DIR-${uuidv4().slice(0, 6).toUpperCase()}`;
+    const created = await store.createAdminDirectOrderAtomic({
+      orderId,
+      orderCode,
+      clientRequestId: reqKey,
+      packageId: pkg.id,
+      unitPriceMinorUnits,
+      playerIdEnc: encrypt(targetPlayerId),
+      directCustomerNote: directCustomerNote || 'Direct Customer',
+      skipWalletDeduction,
+      routingTarget,
+      isBulkOrder,
+      adminId: admin.id,
+      now,
+    });
+    createdOrders.push(created);
+
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: admin.id,
+      action: 'ADMIN_DIRECT_ORDER',
+      entityType: 'Order',
+      entityId: orderId,
+      metadata: {
+        orderCode,
+        packageId: pkg.id,
+        packageName: pkg.name,
+        salePricePkr: Number((unitPriceMinorUnits / 100).toFixed(2)),
+        costPriceUsd: created.cost_price_usd,
+        costPricePkr: created.cost_price_pkr,
+        netProfitPkr: created.net_profit_pkr,
+        skipWalletDeduction,
+        directCustomerNote: directCustomerNote || '',
+        bulkIndex: i + 1,
+        bulkTotal: expandedIds.length,
+      },
+    });
+  }
+
+  // Dispatch sequentially with safe pacing through the exact same atomic dispatch lock (no fallback)
+  const dispatchResults: any[] = [];
+  for (let i = 0; i < createdOrders.length; i++) {
+    const ord = createdOrders[i];
+    if (ord.order_status === 'QUEUED' && ord.routing_target !== 'MANUAL_DASHBOARD') {
+      try {
+        const resDispatch = await dispatchOrderToProvider(ord.id, admin.id, false);
+        dispatchResults.push({ orderId: ord.id, orderCode: ord.order_code, ...resDispatch });
+      } catch (err: any) {
+        dispatchResults.push({
+          orderId: ord.id,
+          orderCode: ord.order_code,
+          ok: false,
+          message: err?.message || 'Dispatch queued for manual check',
+        });
+      }
+      if (i < createdOrders.length - 1) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+
+  const freshOrders = await Promise.all(
+    createdOrders.map((o) => store.findOrderById(o.id).catch(() => o))
+  );
+
+  res.status(201).json({
+    ok: true,
+    orders: freshOrders.filter(Boolean).map(formatAdminOrder),
+    dispatchResults,
+    count: createdOrders.length,
+  });
+});
+
+adminRouter.get('/net-worth', async (_req, res) => {
+  const balances = await getProviderBalancesCached();
+  let apiBalanceInput:
+    | {
+        totalUsdt: number;
+        available: boolean;
+        breakdown: { ragner: number | null; th: number | null; gorib: number | null };
+      }
+    | undefined;
+  if (balances) {
+    const ragnerVal =
+      balances.ragner.configured && balances.ragner.balanceCents !== null
+        ? Math.round(balances.ragner.balanceCents) / 100
+        : balances.ragner.configured && balances.ragner.balance !== null && Number.isFinite(Number(balances.ragner.balance))
+          ? Number(balances.ragner.balance)
+          : null;
+    const thVal =
+      balances.th.configured && balances.th.balanceUsd !== null
+        ? balances.th.balanceUsd
+        : balances.th.configured && balances.th.balanceCents !== null
+          ? Math.round(balances.th.balanceCents) / 100
+          : null;
+    const goribVal =
+      balances.gorib.configured && balances.gorib.balanceUsd !== null
+        ? balances.gorib.balanceUsd
+        : balances.gorib.configured && balances.gorib.balanceCents !== null
+          ? Math.round(balances.gorib.balanceCents) / 100
+          : null;
+    const totalUsdt = (ragnerVal || 0) + (thVal || 0) + (goribVal || 0);
+    const available = ragnerVal !== null || thVal !== null || goribVal !== null;
+    apiBalanceInput = {
+      totalUsdt: Math.round((totalUsdt + Number.EPSILON) * 100) / 100,
+      available,
+      breakdown: {
+        ragner: ragnerVal !== null ? Math.round((ragnerVal + Number.EPSILON) * 100) / 100 : null,
+        th: thVal !== null ? Math.round((thVal + Number.EPSILON) * 100) / 100 : null,
+        gorib: goribVal !== null ? Math.round((goribVal + Number.EPSILON) * 100) / 100 : null,
+      },
+    };
+  }
+  const summary = await store.getNetWorthSummary(apiBalanceInput);
+  res.json(summary);
+});
+
+adminRouter.post('/net-worth/baseline', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = netWorthBaselineSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid baseline values.',
+    });
+    return;
+  }
+  const result = await store.setNetWorthBaseline(parsed.data, admin.id);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'NET_WORTH_BASELINE',
+    entityType: 'NetWorthState',
+    entityId: 'default',
+    metadata: {
+      previous: result.previous,
+      next: {
+        binanceUsdt: result.summary.binanceUsdt,
+        cashLedgerPkr: result.summary.cashLedgerPkr,
+        otherPkr: result.summary.otherPkr,
+      },
+      note: parsed.data.note || '',
+    },
+  });
+  res.json({ ok: true, ...result.summary });
+});
+
+adminRouter.post('/net-worth/convert-usdt', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = netWorthConvertUsdtSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid conversion values.',
+    });
+    return;
+  }
+  try {
+    const result = await store.convertCashToUsdt(parsed.data, admin.id);
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: admin.id,
+      action: 'USDT_CONVERSION',
+      entityType: 'NetWorthState',
+      entityId: 'default',
+      metadata: {
+        pkrSpent: result.pkrSpent,
+        usdtBought: result.usdtBought,
+        effectiveRate: result.effectiveRate,
+        allowOverride: Boolean(parsed.data.allowOverride),
+        note: parsed.data.note || '',
+      },
+    });
+    res.json({ ok: true, effectiveRate: result.effectiveRate, ...result.summary });
+  } catch (err: any) {
+    if (err?.message === 'INSUFFICIENT_CASH_LEDGER') {
+      res.status(409).json({
+        error: 'INSUFFICIENT_CASH_LEDGER',
+        message: 'PKR spent exceeds the accumulated cash ledger. Enable override to force record.',
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/net-worth/adjust', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = netWorthAdjustSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid adjustment values.',
+    });
+    return;
+  }
+  try {
+    const result = await store.adjustCashLedger(parsed.data, admin.id);
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: admin.id,
+      action: 'CASH_ADJUSTMENT',
+      entityType: 'NetWorthState',
+      entityId: 'default',
+      metadata: {
+        direction: result.direction,
+        amountPkr: result.amountPkr,
+        note: parsed.data.note,
+        allowOverride: Boolean(parsed.data.allowOverride),
+      },
+    });
+    res.json({ ok: true, ...result.summary });
+  } catch (err: any) {
+    if (err?.message === 'INSUFFICIENT_CASH_LEDGER') {
+      res.status(409).json({
+        error: 'INSUFFICIENT_CASH_LEDGER',
+        message: 'Adjustment exceeds current cash ledger. Enable override to force subtract.',
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.get('/notices', async (_req, res) => {
+  const notices = await getAdminManualNotices();
+  res.json(notices);
+});
+
+adminRouter.put('/notices', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = manualNoticesUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid manual notices payload.',
+    });
+    return;
+  }
+
+  const { previous, next } = await saveAdminManualNotices(parsed.data, admin.id);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'MANUAL_NOTICES_UPDATED',
+    entityType: 'ManualNotices',
+    entityId: 'default',
+    metadata: {
+      previousEnabled: previous.enabled,
+      nextEnabled: next.enabled,
+      previousCount: previous.items.length,
+      nextCount: next.items.length,
+      activeCount: next.items.filter((i) => i.active).length,
+      pausedCount: next.items.filter((i) => i.active && i.level === 'PAUSED').length,
+    },
+  });
+
+  res.json(next);
+});
+
+adminRouter.get('/push/public-key', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getAdminPushPublicKey());
+});
+
+adminRouter.post('/push/subscribe', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = adminPushSubscribeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid push subscription payload.',
+    });
+    return;
+  }
+  try {
+    const saved = await saveAdminPushSubscription({
+      userId: admin.id,
+      subscription: parsed.data,
+      userAgent: req.get('user-agent') || '',
+    });
+    res.status(201).json({ ok: true, id: saved.id });
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.delete('/push/unsubscribe', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = adminPushUnsubscribeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid push endpoint.',
+    });
+    return;
+  }
+  try {
+    const removed = await removeAdminPushSubscription(parsed.data.endpoint, admin.id);
+    res.json({ ok: true, removed });
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/push/test', async (req, res) => {
+  const admin = req.adminUser!;
+  try {
+    const result = await sendTestAdminPush(admin.id);
+    if (!result.configured) {
+      res.status(503).json({
+        error: 'PUSH_NOT_CONFIGURED',
+        message: result.message || 'VAPID keys are not configured on the server.',
+        ...result,
+      });
+      return;
+    }
+    res.json({ ok: true, ...result });
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+
 

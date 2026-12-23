@@ -3,7 +3,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { CustomerPortal } from './components/CustomerPortal';
 import { HiddenAdminModal } from './components/HiddenAdminModal';
 import { LoginGate } from './components/LoginGate';
-import { ServerWakeBanner } from './components/ServerWakeBanner';
+import { BrandedWakeScreen, ServerWakeBanner } from './components/ServerWakeBanner';
 import { apiFetch, clearAuthToken, setUnauthorizedHandler } from './lib/api';
 import { ensureBackendAwake, useBackendWake } from './lib/wakeBackend';
 import type { AuthSession } from './types/portal';
@@ -136,22 +136,11 @@ export default function App() {
     session?.role === 'CUSTOMER' && Boolean(session.requiresDeviceRegistration);
 
   if (checkingAuth) {
-    return (
-      <div className="min-h-screen bg-[#0B0C0E] text-[#8E929E] flex flex-col items-center justify-center gap-3 text-[13px] px-4">
-        <ServerWakeBanner wake={wake} onRetried={refreshSession} />
-        <span>
-          {wake.status === 'waking'
-            ? 'Waking up the server...'
-            : wake.status === 'timeout'
-              ? 'Server is still unavailable. Tap Retry above.'
-              : 'Loading...'}
-        </span>
-      </div>
-    );
+    return <BrandedWakeScreen wake={wake} onRetried={refreshSession} />;
   }
 
   return (
-    <>
+    <div className="overflow-x-hidden min-h-screen bg-[#0B0C0E]">
       <ServerWakeBanner wake={wake} onRetried={refreshSession} />
 
       {!session || needsDeviceActivation ? (
@@ -187,6 +176,6 @@ export default function App() {
           onAuthenticated={handleAuthenticated}
         />
       )}
-    </>
+    </div>
   );
 }

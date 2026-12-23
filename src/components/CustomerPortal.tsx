@@ -1,20 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Check,
+  ClipboardList,
   Copy,
+  CreditCard,
   LogOut,
   MessageSquare,
-  Minus,
   Plus,
+  ReceiptText,
   RefreshCw,
   Search,
   Send,
   ShoppingBag,
   ShoppingCart,
+  Store,
   Upload,
+  User,
   X,
 } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../lib/api';
+import {
+  fetchPublicManualNotices,
+  getPausedNoticeForPack,
+} from '../lib/noticeUtils';
 import type {
   CartItem,
   CustomerOrder,
@@ -23,9 +31,14 @@ import type {
   DynamicCategoryGroup,
   OrderMessage,
   PaymentMethodRecord,
+  PublicManualNoticesResponse,
   WalletTransaction,
 } from '../types/portal';
+import type { ReceiptOrderPayload } from '../types/receipt';
 import { CartView } from './CartView';
+import { CustomerOrderModal } from './CustomerOrderModal';
+import { CustomerReceiptModal } from './CustomerReceiptModal';
+import { ManualNoticesBanner } from './ManualNoticesBanner';
 import { formatLabel, orderStatusTone, paymentStatusTone, StatusTag } from './StatusTag';
 
 interface CustomerPortalProps {
@@ -43,15 +56,29 @@ function generateReqId(): string {
   return `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function dedupeProductLabel(name: string): string {
+  const clean = String(name || '').trim().replace(/\s+/g, ' ');
+  if (!clean) return '';
+  const words = clean.split(' ');
+  const out: string[] = [];
+  for (const w of words) {
+    if (out.length === 0 || out[out.length - 1].toLowerCase() !== w.toLowerCase()) {
+      out.push(w);
+    }
+  }
+  return out.join(' ');
+}
+
 function ProductThumb({ item }: { item: CustomerPackage }) {
   const [imgFailed, setImgFailed] = useState(false);
+  const displayTitle = dedupeProductLabel(item.name);
 
   if (item.imageUrl && !imgFailed) {
     return (
       <div className="aspect-[16/10] w-full bg-[#0B0C0E] overflow-hidden border-b border-[#22242A]">
         <img
           src={item.imageUrl}
-          alt={item.name}
+          alt={displayTitle}
           onError={() => setImgFailed(true)}
           className="w-full h-full object-cover"
           loading="lazy"
@@ -66,7 +93,7 @@ function ProductThumb({ item }: { item: CustomerPackage }) {
         {item.category}
       </div>
       <div className="text-[17px] font-semibold text-[#E4E4E7] tracking-tight leading-snug line-clamp-2">
-        {item.name}
+        {displayTitle}
       </div>
     </div>
   );
@@ -81,41 +108,16 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const [orders, setOrders] = useState<CustomerOrder[]>([]);
   const [transactions, setTransactions] = useState<WalletTransaction[]>([]);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodRecord[]>([]);
+  const [manualNotices, setManualNotices] = useState<PublicManualNoticesResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Checkout Modal State
+  // Checkout Modal State (delegated to shared CustomerOrderModal)
   const [selectedPkg, setSelectedPkg] = useState<CustomerPackage | null>(null);
-  const [playerId, setPlayerId] = useState('');
-  const [bulkPlayerIds, setBulkPlayerIds] = useState<string[]>(['']);
-  const [bulkPasteText, setBulkPasteText] = useState('');
-  const [playerCheckNotes, setPlayerCheckNotes] = useState<Record<string, string>>({});
-  const [checkingPlayerKey, setCheckingPlayerKey] = useState<string | null>(null);
-  const [paymentMethod, setPaymentMethod] = useState<'WALLET_BALANCE' | 'DIRECT_PAYMENT_VERIFY'>(
-    'WALLET_BALANCE'
-  );
   const [selectedPaymentMethodId, setSelectedPaymentMethodId] = useState('');
-  const [directScreenshotUrl, setDirectScreenshotUrl] = useState('');
-  const [uploadingDirectScreenshot, setUploadingDirectScreenshot] = useState(false);
-  const [submittingOrder, setSubmittingOrder] = useState(false);
-  const orderReqIdRef = useRef<string>(generateReqId());
-  const submittingOrderRef = useRef(false);
-  const checkingPlayerRef = useRef(false);
   const [checkoutFocusCart, setCheckoutFocusCart] = useState(false);
-  const [modalQty, setModalQty] = useState(1);
-  const [confirmOrderPayload, setConfirmOrderPayload] = useState<{
-    pkg: CustomerPackage;
-    idsToSend: string[];
-    isRedeem: boolean;
-    quantity: number;
-    totalOrders: number;
-    totalPkr: number;
-    paymentLabel: string;
-    isDirect: boolean;
-    chosenMethod?: PaymentMethodRecord;
-  } | null>(null);
 
   // Cart State (persisted per user in localStorage)
   const cartStorageKey = `topupstore_cart_${user.id}`;
@@ -159,6 +161,38 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const [sendingChat, setSendingChat] = useState(false);
   const [zoomQr, setZoomQr] = useState<string | null>(null);
 
+  // On-demand Receipt Modal State
+  const [receiptModalOpen, setReceiptModalOpen] = useState(false);
+  const [receiptLoading, setReceiptLoading] = useState(false);
+  const [receiptOrderCode, setReceiptOrderCode] = useState('');
+  const [receiptPayload, setReceiptPayload] = useState<ReceiptOrderPayload | null>(null);
+  const [receiptError, setReceiptError] = useState<string | null>(null);
+
+  const handleOpenReceipt = useCallback(async (ord: CustomerOrder) => {
+    if (ord.isBulkOrder || ord.playerId === 'REDEEM_CODE') return;
+    setReceiptModalOpen(true);
+    setReceiptLoading(true);
+    setReceiptOrderCode(ord.orderCode);
+    setReceiptPayload(null);
+    setReceiptError(null);
+    try {
+      const res = await apiFetch<{
+        available: boolean;
+        receipt?: ReceiptOrderPayload;
+        message?: string;
+      }>(`/api/v1/customer/orders/${ord.id}/receipt`, { method: 'POST' });
+      if (res.available && res.receipt) {
+        setReceiptPayload(res.receipt);
+      } else {
+        setReceiptError(res.message || 'Receipt not available.');
+      }
+    } catch (err) {
+      setReceiptError(err instanceof ApiError ? err.message : 'Receipt not available.');
+    } finally {
+      setReceiptLoading(false);
+    }
+  }, []);
+
   const notify = useCallback((tone: 'success' | 'error', text: string) => {
     setNotice({ tone, text });
     window.setTimeout(() => {
@@ -169,15 +203,17 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const loadPortalData = useCallback(async () => {
     setLoading(true);
     try {
-      const [pkgRes, ordRes, txRes, pmRes] = await Promise.all([
+      const [pkgRes, ordRes, txRes, pmRes, noticeRes] = await Promise.all([
         apiFetch<{ categories: DynamicCategoryGroup[] }>('/api/v1/customer/packages'),
         apiFetch<{ orders: CustomerOrder[] }>('/api/v1/customer/orders'),
         apiFetch<{ transactions: WalletTransaction[] }>('/api/v1/customer/wallet/transactions'),
         apiFetch<{ paymentMethods: PaymentMethodRecord[] }>('/api/v1/customer/payment-methods'),
+        fetchPublicManualNotices(),
       ]);
       setCategoryGroups(pkgRes.categories || []);
       setOrders(ordRes.orders || []);
       setTransactions(txRes.transactions || []);
+      setManualNotices(noticeRes);
       const methods = pmRes.paymentMethods || [];
       setPaymentMethods(methods);
       setSelectedPaymentMethodId((prev) =>
@@ -193,6 +229,28 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   useEffect(() => {
     loadPortalData();
   }, [loadPortalData]);
+
+  // Keep manual notices fresh for already-open customer tabs without full reload
+  useEffect(() => {
+    let cancelled = false;
+    const refreshNotices = () => {
+      fetchPublicManualNotices().then((data) => {
+        if (!cancelled) setManualNotices(data);
+      });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') refreshNotices();
+    };
+    window.addEventListener('focus', refreshNotices);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(refreshNotices, 60_000);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refreshNotices);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, []);
 
   // Gently auto-refresh orders while any order is still in progress
   const ordersSnapshotRef = useRef<string>('');
@@ -226,6 +284,55 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     return () => window.clearInterval(timer);
   }, [orders, onRefreshSession]);
 
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatMessagesSnapRef = useRef<string>('');
+  const activeChatOrderId = chatOrder?.id || null;
+
+  useEffect(() => {
+    chatMessagesSnapRef.current = chatMessages.map((m) => m.id).join('|');
+  }, [chatMessages]);
+
+  useEffect(() => {
+    if (!activeChatOrderId) return;
+    let cancelled = false;
+    let fetching = false;
+
+    const refreshQuietly = async () => {
+      if (cancelled || fetching || document.hidden) return;
+      fetching = true;
+      try {
+        const res = await apiFetch<{ messages: OrderMessage[] }>(
+          `/api/v1/customer/orders/${activeChatOrderId}/messages`
+        );
+        if (cancelled) return;
+        const next = res.messages || [];
+        const nextSnap = next.map((m) => m.id).join('|');
+        if (nextSnap !== chatMessagesSnapRef.current) {
+          chatMessagesSnapRef.current = nextSnap;
+          setChatMessages(next);
+          window.setTimeout(() => {
+            chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          }, 50);
+        }
+      } catch {
+        // Silent retry on next poll tick
+      } finally {
+        fetching = false;
+      }
+    };
+
+    const timer = window.setInterval(refreshQuietly, 3000);
+    const onVisibility = () => {
+      if (!document.hidden) refreshQuietly();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [activeChatOrderId]);
+
   const loadOrderChat = useCallback(
     async (orderId: string) => {
       setChatLoading(true);
@@ -233,7 +340,12 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         const res = await apiFetch<{ messages: OrderMessage[] }>(
           `/api/v1/customer/orders/${orderId}/messages`
         );
-        setChatMessages(res.messages || []);
+        const list = res.messages || [];
+        chatMessagesSnapRef.current = list.map((m) => m.id).join('|');
+        setChatMessages(list);
+        window.setTimeout(() => {
+          chatEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+        }, 50);
       } catch (err) {
         notify('error', err instanceof ApiError ? err.message : 'Could not load messages.');
       } finally {
@@ -246,6 +358,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   function openChat(order: CustomerOrder) {
     setChatOrder(order);
     setChatMessages([]);
+    chatMessagesSnapRef.current = '';
     setChatInput('');
     loadOrderChat(order.id);
   }
@@ -262,8 +375,16 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           body: JSON.stringify({ message: chatInput.trim() }),
         }
       );
-      setChatMessages((prev) => [...prev, res.message]);
+      setChatMessages((prev) => {
+        if (prev.some((m) => m.id === res.message.id)) return prev;
+        const next = [...prev, res.message];
+        chatMessagesSnapRef.current = next.map((m) => m.id).join('|');
+        return next;
+      });
       setChatInput('');
+      window.setTimeout(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }, 50);
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'Could not send message.');
     } finally {
@@ -329,7 +450,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           if (existingIdx >= 0) {
             next[existingIdx] = {
               ...next[existingIdx],
-              quantity: Math.min(25, next[existingIdx].quantity + entry.quantity),
+              quantity: Math.min(100, next[existingIdx].quantity + entry.quantity),
               unitPrice: entry.pkg.price,
               packageName: entry.pkg.name,
             };
@@ -344,7 +465,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
               unitPrice: entry.pkg.price,
               imageUrl: entry.pkg.imageUrl,
               playerId: cleanId,
-              quantity: Math.min(25, entry.quantity),
+              quantity: Math.min(100, entry.quantity),
               enableNameVerification: entry.pkg.enableNameVerification,
               requiresPlayerId: entry.pkg.requiresPlayerId !== false,
               playerNickname: knownNick || null,
@@ -361,7 +482,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     setCart((prev) => {
       if (nextQty <= 0) return prev.filter((item) => item.id !== itemId);
       return prev.map((item) =>
-        item.id === itemId ? { ...item, quantity: Math.min(25, nextQty) } : item
+        item.id === itemId ? { ...item, quantity: Math.min(100, nextQty) } : item
       );
     });
   }, []);
@@ -410,263 +531,45 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     [loadPortalData, onRefreshSession, notify]
   );
 
-  function parseBulkIds(text: string): string[] {
-    return Array.from(
-      new Set(
-        text
-          .split(/[\s,;]+/)
-          .map((s) => s.trim())
-          .filter((s) => s.length > 0)
-      )
-    );
-  }
-
-  const effectiveCheckoutIds = useMemo(() => {
-    if (!selectedPkg) return [];
-    if (selectedPkg.requiresPlayerId === false) return ['REDEEM_CODE'];
-    if (!selectedPkg.allowBulkIds) {
-      const one = playerId.trim();
-      return one ? [one] : [];
+  const packNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const group of categoryGroups) {
+      for (const pkg of group.items) {
+        map.set(pkg.id, dedupeProductLabel(pkg.name));
+      }
     }
-    return Array.from(
-      new Set(
-        [
-          ...bulkPlayerIds.map((s) => s.trim()),
-          ...parseBulkIds(bulkPasteText),
-        ].filter((s) => s.length >= 3)
-      )
-    );
-  }, [selectedPkg, playerId, bulkPlayerIds, bulkPasteText]);
-
-  const totalModalOrders = Math.max(1, effectiveCheckoutIds.length) * modalQty;
-  const checkoutTotalPkr = selectedPkg ? selectedPkg.price * totalModalOrders : 0;
-  // Skip name check when more than 2 IDs are entered/added (+1 beyond 2) or for redeem code products
-  const skipModalNameCheck = Boolean(
-    selectedPkg?.requiresPlayerId === false ||
-      (selectedPkg?.allowBulkIds && (effectiveCheckoutIds.length > 2 || bulkPlayerIds.length > 2))
-  );
+    return map;
+  }, [categoryGroups]);
 
   function openCheckout(pkg: CustomerPackage, focusCart = false) {
     setSelectedPkg(pkg);
     setCheckoutFocusCart(focusCart);
-    setModalQty(1);
-    setPlayerId('');
-    setBulkPlayerIds(['']);
-    setBulkPasteText('');
-    setPlayerCheckNotes({});
-    setCheckingPlayerKey(null);
-    setDirectScreenshotUrl('');
-    setUploadingDirectScreenshot(false);
-    setConfirmOrderPayload(null);
     setSelectedPaymentMethodId((prev) =>
       prev && paymentMethods.some((m) => m.id === prev) ? prev : paymentMethods[0]?.id || ''
     );
-    setPaymentMethod('WALLET_BALANCE');
-    orderReqIdRef.current = generateReqId();
-    submittingOrderRef.current = false;
   }
 
-  function handleAddModalToCart() {
-    if (!selectedPkg) return;
-    const isRedeem = selectedPkg.requiresPlayerId === false;
-    const idsToAdd = isRedeem
-      ? ['REDEEM_CODE']
-      : selectedPkg.allowBulkIds
-        ? Array.from(
-            new Set(
-              [
-                ...bulkPlayerIds.map((s) => s.trim()),
-                ...parseBulkIds(bulkPasteText),
-              ].filter((s) => s.length >= 3)
-            )
-          )
-        : playerId.trim().length >= 3
-          ? [playerId.trim()]
-          : [];
-
-    if (idsToAdd.length === 0) {
-      notify('error', 'Enter at least one valid Player ID (minimum 3 characters) to add to cart.');
-      return;
-    }
-
-    const addedOrderCount = idsToAdd.length * modalQty;
-    if (totalCartOrders + addedOrderCount > 50) {
-      notify('error', 'Cart supports up to 50 total orders per checkout.');
-      return;
-    }
-
-    addItemsToCart(
-      idsToAdd.map((pid) => ({
-        pkg: selectedPkg,
-        playerId: pid,
-        quantity: modalQty,
-      }))
-    );
-    setSelectedPkg(null);
-    notify(
-      'success',
-      `Added ${addedOrderCount} order${addedOrderCount === 1 ? '' : 's'} (${selectedPkg.name} × ${modalQty}) to cart.`
-    );
-  }
-
-  function applyBulkPasteList() {
-    const parsed = parseBulkIds(bulkPasteText);
-    if (parsed.length === 0) return;
-    const existingClean = bulkPlayerIds.map((s) => s.trim()).filter(Boolean);
-    const merged = Array.from(new Set([...existingClean, ...parsed])).slice(0, 25);
-    setBulkPlayerIds(merged.length > 0 ? merged : ['']);
-    setBulkPasteText('');
-    notify('success', `Added ${merged.length} Player ID${merged.length === 1 ? '' : 's'} to list.`);
-  }
-
-  async function handleVerifyPlayer(rawId: string, key: string) {
-    const clean = rawId.trim();
-    if (!selectedPkg || clean.length < 3 || checkingPlayerRef.current || skipModalNameCheck) return;
-    checkingPlayerRef.current = true;
-    setCheckingPlayerKey(key);
-    try {
-      const res = await apiFetch<{ nickname?: string; message: string }>(
-        '/api/v1/customer/validate-player',
-        {
-          method: 'POST',
-          body: JSON.stringify({ packageId: selectedPkg.id, playerId: clean }),
-        }
+  async function handleCustomerOrderPlaced(res: {
+    order: CustomerOrder;
+    orders?: CustomerOrder[];
+    insufficientFallback?: boolean;
+  }) {
+    const count = res.orders?.length || 1;
+    await Promise.all([loadPortalData(), onRefreshSession()]);
+    setTab('orders');
+    if (res.insufficientFallback) {
+      notify(
+        'success',
+        count > 1
+          ? `${count} orders received for manual review. Check Messages for payment details.`
+          : `Order ${res.order.orderCode} received for manual review. Check Messages for payment details.`
       );
-      setPlayerCheckNotes((prev) => ({
-        ...prev,
-        [key]: res.nickname ? res.nickname : res.message,
-      }));
-    } catch (err) {
-      setPlayerCheckNotes((prev) => ({
-        ...prev,
-        [key]: err instanceof ApiError ? err.message : 'Unable to check player name right now.',
-      }));
-    } finally {
-      setCheckingPlayerKey(null);
-      checkingPlayerRef.current = false;
-    }
-  }
-
-  function handlePlaceOrder(e: FormEvent) {
-    e.preventDefault();
-    if (submittingOrderRef.current || !selectedPkg) return;
-
-    const isRedeem = selectedPkg.requiresPlayerId === false;
-    const idsToSend = isRedeem
-      ? ['REDEEM_CODE']
-      : selectedPkg.allowBulkIds
-        ? Array.from(
-            new Set(
-              [
-                ...bulkPlayerIds.map((s) => s.trim()),
-                ...parseBulkIds(bulkPasteText),
-              ].filter((s) => s.length >= 3)
-            )
-          )
-        : playerId.trim().length >= 3
-          ? [playerId.trim()]
-          : [];
-
-    if (idsToSend.length === 0) {
-      notify('error', 'Enter at least one valid Player ID (minimum 3 characters).');
-      return;
-    }
-    if (idsToSend.length > 25) {
-      notify('error', 'Maximum 25 Player IDs per bulk order.');
-      return;
-    }
-
-    if (idsToSend.length * modalQty > 50) {
-      notify('error', 'Maximum 50 total orders per checkout. Lower quantity or Player IDs.');
-      return;
-    }
-
-    const isDirect = user.customerType === 'NON_REGULAR' && paymentMethod === 'DIRECT_PAYMENT_VERIFY';
-    if (isDirect && !directScreenshotUrl) {
-      notify('error', 'Please upload your payment receipt screenshot before confirming.');
-      return;
-    }
-    const chosenMethod = isDirect
-      ? paymentMethods.find((m) => m.id === selectedPaymentMethodId) || paymentMethods[0]
-      : undefined;
-
-    const paymentLabel =
-      user.customerType === 'REGULAR'
-        ? 'Credit Ledger'
-        : isDirect
-          ? chosenMethod
-            ? `Direct Transfer (${chosenMethod.name})`
-            : 'Direct Transfer'
-          : 'Wallet Balance';
-
-    setConfirmOrderPayload({
-      pkg: selectedPkg,
-      idsToSend,
-      isRedeem,
-      quantity: modalQty,
-      totalOrders: idsToSend.length * modalQty,
-      totalPkr: selectedPkg.price * idsToSend.length * modalQty,
-      paymentLabel,
-      isDirect,
-      chosenMethod,
-    });
-  }
-
-  async function executePlaceOrder() {
-    if (submittingOrderRef.current || !confirmOrderPayload) return;
-    const { pkg, idsToSend, quantity, isDirect, chosenMethod } = confirmOrderPayload;
-
-    submittingOrderRef.current = true;
-    setSubmittingOrder(true);
-    try {
-      const res = await apiFetch<{
-        order: CustomerOrder;
-        orders?: CustomerOrder[];
-        insufficientFallback?: boolean;
-        shortfallCents?: number;
-      }>('/api/v1/customer/orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          packageId: pkg.id,
-          playerId: idsToSend.length === 1 ? idsToSend[0] : undefined,
-          playerIds: idsToSend.length > 1 ? idsToSend : undefined,
-          quantity,
-          paymentMethod: user.customerType === 'REGULAR' ? 'CREDIT_LEDGER' : paymentMethod,
-          paymentMethodId: isDirect && chosenMethod ? chosenMethod.id : undefined,
-          paymentMethodName:
-            isDirect && chosenMethod
-              ? `${chosenMethod.name} — ${chosenMethod.accountTitle}`
-              : undefined,
-          screenshotUrl: isDirect ? directScreenshotUrl : undefined,
-          clientRequestId: orderReqIdRef.current,
-        }),
-      });
-      const count = res.orders?.length || 1;
-      setConfirmOrderPayload(null);
-      setSelectedPkg(null);
-      setDirectScreenshotUrl('');
-      orderReqIdRef.current = generateReqId();
-      await Promise.all([loadPortalData(), onRefreshSession()]);
-      setTab('orders');
-      if (res.insufficientFallback) {
-        notify(
-          'success',
-          count > 1
-            ? `${count} orders received for manual review. Check Messages for payment details.`
-            : `Order ${res.order.orderCode} received for manual review. Check Messages for payment details.`
-        );
-        openChat(res.order);
-      } else {
-        notify(
-          'success',
-          count > 1 ? `${count} bulk orders placed.` : `Order ${res.order.orderCode} placed.`
-        );
-      }
-    } catch (err) {
-      notify('error', err instanceof ApiError ? err.message : 'Unable to place order.');
-    } finally {
-      setSubmittingOrder(false);
-      submittingOrderRef.current = false;
+      openChat(res.order);
+    } else {
+      notify(
+        'success',
+        count > 1 ? `${count} bulk orders placed.` : `Order ${res.order.orderCode} placed.`
+      );
     }
   }
 
@@ -711,10 +614,6 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   function handleScreenshotUpload(e: ChangeEvent<HTMLInputElement>) {
     uploadReceiptFile(e, setScreenshotUrl, setUploadingScreenshot);
-  }
-
-  function handleDirectScreenshotUpload(e: ChangeEvent<HTMLInputElement>) {
-    uploadReceiptFile(e, setDirectScreenshotUrl, setUploadingDirectScreenshot);
   }
 
   async function handleBillingSubmit(e: FormEvent) {
@@ -793,19 +692,20 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const availableCredit = Math.max(0, user.creditLimit - user.unpaidLedgerBalance);
 
   return (
-    <div className="min-h-screen bg-[#0B0C0E] text-[#FAFAFA] flex flex-col">
-      {/* 3-zone top bar */}
-      <header className="sticky top-0 z-30 h-14 bg-[#0B0C0E]/95 backdrop-blur border-b border-[#22242A]">
-        <div className="max-w-[1200px] h-full mx-auto px-4 md:px-6 flex items-center justify-between gap-4">
+    <div className="min-h-screen bg-[#0B0C0E] text-[#FAFAFA] flex flex-col overflow-x-hidden">
+      {/* Compact minimal header on mobile (h-12), 3-zone top bar on desktop (h-14) */}
+      <header className="sticky top-0 z-30 h-12 md:h-14 bg-[#0B0C0E]/95 backdrop-blur border-b border-[#22242A]">
+        <div className="max-w-[1200px] h-full mx-auto px-3.5 md:px-6 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => setTab('store')}
-            className="text-[16px] font-semibold tracking-tight text-[#FAFAFA] whitespace-nowrap shrink-0"
+            className="text-[15px] md:text-[16px] font-semibold tracking-tight text-[#FAFAFA] whitespace-nowrap shrink-0"
           >
             Candy E Store
           </button>
 
-          <nav className="flex items-center gap-1 md:gap-2 overflow-x-auto">
+          {/* Desktop Navigation */}
+          <nav className="hidden md:flex items-center gap-2">
             {([
               { id: 'store', label: 'Store' },
               { id: 'cart', label: totalCartOrders > 0 ? `Cart (${totalCartOrders})` : 'Cart' },
@@ -828,12 +728,12 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             ))}
           </nav>
 
-          <div className="flex items-center gap-4 shrink-0">
-            <div className="hidden sm:block text-right">
-              <div className="text-[11px] text-[#71717A] leading-tight">
+          <div className="flex items-center gap-2.5 md:gap-4 shrink-0">
+            <div className="text-right">
+              <div className="hidden md:block text-[11px] text-[#71717A] leading-tight">
                 {user.customerType === 'REGULAR' ? 'Available Credit' : 'Balance'}
               </div>
-              <div className="text-[13px] font-mono tabular-nums font-medium text-[#FAFAFA]">
+              <div className="text-[12.5px] md:text-[13px] font-mono tabular-nums font-medium text-[#FAFAFA]">
                 {user.customerType === 'REGULAR'
                   ? formatPkr(availableCredit)
                   : formatPkr(user.walletBalance)}
@@ -842,14 +742,25 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             <button
               type="button"
               onClick={onLogout}
-              className="h-8 px-2.5 text-[12px] text-[#A1A1AA] hover:text-[#FAFAFA] border border-[#22242A] rounded-[4px] inline-flex items-center gap-1.5 whitespace-nowrap"
+              aria-label="Sign out"
+              className="h-8 w-8 md:w-auto md:px-2.5 text-[12px] text-[#A1A1AA] hover:text-[#FAFAFA] border border-[#22242A] rounded-[4px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Sign Out</span>
+              <span className="hidden md:inline">Sign Out</span>
             </button>
           </div>
         </div>
       </header>
+
+      {manualNotices?.enabled && manualNotices.items.length > 0 && (
+        <div className="max-w-[1200px] w-full mx-auto px-3.5 md:px-6 pt-3.5">
+          <ManualNoticesBanner
+            items={manualNotices.items}
+            packNameById={packNameById}
+            compact
+          />
+        </div>
+      )}
 
       {notice && (
         <div className="max-w-[1200px] w-full mx-auto px-4 md:px-6 pt-4">
@@ -865,7 +776,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         </div>
       )}
 
-      <main className="flex-1 max-w-[1200px] w-full mx-auto px-4 md:px-6 py-6">
+      <main className="flex-1 max-w-[1200px] w-full mx-auto px-3.5 md:px-6 py-5 pb-20 md:pb-8 min-w-0">
         {/* STORE TAB */}
         {tab === 'store' && (
           <div className="space-y-6">
@@ -988,7 +899,9 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                        {group.items.map((pkg) => (
+                        {group.items.map((pkg) => {
+                          const packPaused = getPausedNoticeForPack(manualNotices, pkg.id);
+                          return (
                           <article
                             key={pkg.id}
                             className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden flex flex-col hover:border-[#323640] transition-colors"
@@ -1021,16 +934,20 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                                   </div>
                                   <div
                                     className={`text-[11px] font-medium ${
-                                      pkg.isAvailable ? 'text-[#4ADE80]' : 'text-[#F87171]'
+                                      !pkg.isAvailable || packPaused ? 'text-[#F87171]' : 'text-[#4ADE80]'
                                     }`}
                                   >
-                                    {pkg.isAvailable ? 'Available' : 'Out of stock'}
+                                    {!pkg.isAvailable
+                                      ? 'Out of stock'
+                                      : packPaused
+                                        ? 'Paused'
+                                        : 'Available'}
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <button
                                     type="button"
-                                    disabled={!pkg.isAvailable}
+                                    disabled={!pkg.isAvailable || Boolean(packPaused)}
                                     onClick={() => openCheckout(pkg, true)}
                                     aria-label={`Add ${pkg.name} to cart`}
                                     className="h-9 px-2.5 text-[12px] font-medium border border-[#2A2D35] hover:border-[#2563EB] disabled:opacity-40 text-[#E4E4E7] rounded-[4px] inline-flex items-center gap-1 transition-colors whitespace-nowrap"
@@ -1042,15 +959,20 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                                     type="button"
                                     disabled={!pkg.isAvailable}
                                     onClick={() => openCheckout(pkg, false)}
-                                    className="h-9 px-4 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#22242A] disabled:text-[#52525B] text-white rounded-[4px] transition-colors whitespace-nowrap"
+                                    className={`h-9 px-4 text-[13px] font-medium rounded-[4px] transition-colors whitespace-nowrap ${
+                                      packPaused
+                                        ? 'bg-[#261414] border border-[#EF4444]/40 text-[#FCA5A5] hover:bg-[#331A1A]'
+                                        : 'bg-[#2563EB] hover:bg-[#1D4ED8] disabled:bg-[#22242A] disabled:text-[#52525B] text-white'
+                                    }`}
                                   >
-                                    Buy Now
+                                    {packPaused ? 'View Note' : 'Buy Now'}
                                   </button>
                                 </div>
                               </div>
                             </div>
                           </article>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </section>
@@ -1066,6 +988,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             user={user}
             cart={cart}
             paymentMethods={paymentMethods}
+            manualNotices={manualNotices}
             onUpdateQty={updateCartQty}
             onRemoveItem={removeCartItem}
             onRemovePlayerIdGroup={removeCartPlayerIdGroup}
@@ -1101,7 +1024,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
               </button>
             </div>
 
-            <div className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-x-auto">
+            {/* Desktop Table */}
+            <div className="hidden md:block bg-[#131417] border border-[#22242A] rounded-[6px] overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-[#22242A] text-[12px] font-medium text-[#71717A]">
@@ -1129,7 +1053,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                           {ord.orderCode}
                         </td>
                         <td className="py-3 px-3">
-                          <div className="font-medium">{ord.packageName}</div>
+                          <div className="font-medium">{dedupeProductLabel(ord.packageName)}</div>
                           {ord.deliveryCodes.length > 0 && (
                             <div className="mt-1 space-y-1">
                               {ord.deliveryCodes.map((code, idx) => (
@@ -1196,20 +1120,142 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                           {formatTimestamp(ord.createdAt)}
                         </td>
                         <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openChat(ord)}
-                            className="h-7 px-2.5 text-[12px] font-medium border border-[#2A2D35] hover:border-[#2563EB] text-[#E4E4E7] rounded-[4px] inline-flex items-center gap-1.5 whitespace-nowrap"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" />
-                            Messages
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {ord.orderStatus === 'COMPLETED' &&
+                              !ord.isBulkOrder &&
+                              ord.receiptType &&
+                              ord.receiptType !== 'NONE' &&
+                              ord.playerId !== 'REDEEM_CODE' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenReceipt(ord)}
+                                  className="h-7 px-2.5 text-[12px] font-medium border border-[#2563EB]/45 bg-[#2563EB]/10 hover:bg-[#2563EB]/20 text-[#93C5FD] rounded-[4px] inline-flex items-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <ReceiptText className="w-3.5 h-3.5" />
+                                  Get Receipt
+                                </button>
+                              )}
+                            <button
+                              type="button"
+                              onClick={() => openChat(ord)}
+                              className="h-7 px-2.5 text-[12px] font-medium border border-[#2A2D35] hover:border-[#2563EB] text-[#E4E4E7] rounded-[4px] inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              Messages
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))
                   )}
                 </tbody>
               </table>
+            </div>
+
+            {/* Mobile Stacked Order Cards */}
+            <div className="md:hidden bg-[#131417] border border-[#22242A] rounded-[6px] divide-y divide-[#22242A]">
+              {orders.length === 0 ? (
+                <div className="py-12 px-4 text-center text-[13px] text-[#71717A]">
+                  You have not placed any orders yet.
+                </div>
+              ) : (
+                orders.map((ord) => {
+                  const canReceipt =
+                    ord.orderStatus === 'COMPLETED' &&
+                    !ord.isBulkOrder &&
+                    ord.receiptType &&
+                    ord.receiptType !== 'NONE' &&
+                    ord.playerId !== 'REDEEM_CODE';
+                  return (
+                    <div key={ord.id} className="p-3.5 space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[#FAFAFA] truncate">
+                            {dedupeProductLabel(ord.packageName)}
+                          </div>
+                          <div className="text-[11px] font-mono text-[#8E929E] mt-0.5">
+                            {ord.orderCode} · {formatTimestamp(ord.createdAt)}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="text-[13px] font-mono tabular-nums font-semibold text-[#FAFAFA]">
+                            {formatPkr(ord.unitPriceSnapshot)}
+                          </div>
+                          {ord.refundedUsd > 0 && (
+                            <div className="text-[10.5px] font-mono text-[#FBBF24]">
+                              Refund {formatPkr(ord.refundedUsd)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-[11.5px] font-mono text-[#A1A1AA]">
+                          {ord.playerId === 'REDEEM_CODE' ? (
+                            <span className="text-[#60A5FA] font-sans font-medium">Redeem Code</span>
+                          ) : (
+                            <>
+                              PID: {ord.playerId}
+                              {ord.playerNickname && (
+                                <span className="text-[#4ADE80] font-sans ml-1.5">
+                                  ({ord.playerNickname})
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusTag
+                            label={formatLabel(ord.orderStatus)}
+                            tone={orderStatusTone(ord.orderStatus)}
+                          />
+                        </div>
+                      </div>
+
+                      {ord.deliveryCodes.length > 0 && (
+                        <div className="bg-[#0B0C0E] border border-[#22242A] rounded-[4px] p-2 space-y-1">
+                          {ord.deliveryCodes.map((code, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => handleCopy(`${ord.id}_${idx}`, code)}
+                              className="w-full flex items-center justify-between gap-2 text-[11.5px] font-mono text-[#60A5FA]"
+                            >
+                              <span className="truncate">{code}</span>
+                              {copiedKey === `${ord.id}_${idx}` ? (
+                                <Check className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2 pt-0.5">
+                        {canReceipt && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReceipt(ord)}
+                            className="flex-1 h-9 text-[12px] font-medium border border-[#2563EB]/45 bg-[#2563EB]/10 text-[#93C5FD] rounded-[4px] inline-flex items-center justify-center gap-1.5"
+                          >
+                            <ReceiptText className="w-3.5 h-3.5" />
+                            Get Receipt
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => openChat(ord)}
+                          className="flex-1 h-9 text-[12px] font-medium border border-[#2A2D35] text-[#E4E4E7] rounded-[4px] inline-flex items-center justify-center gap-1.5"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" />
+                          Messages
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </section>
         )}
@@ -1478,15 +1524,37 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           </div>
         )}
 
-        {/* ACCOUNT TAB */}
+        {/* ACCOUNT / PROFILE TAB */}
         {tab === 'account' && (
-          <div className="max-w-[520px] space-y-6">
+          <div className="max-w-[520px] space-y-5">
             <div>
-              <h1 className="text-[20px] font-semibold tracking-tight">Account Settings</h1>
+              <h1 className="text-[20px] font-semibold tracking-tight">Profile &amp; Account</h1>
               <p className="text-[13px] text-[#71717A] mt-0.5">
                 {user.displayName} · {user.contact} ·{' '}
                 {user.customerType === 'REGULAR' ? 'Credit Account' : 'Prepaid Account'}
               </p>
+            </div>
+
+            {/* Quick Billing Shortcut (especially handy on mobile with 4-slot bottom nav) */}
+            <div className="bg-[#131417] border border-[#22242A] rounded-[6px] p-4 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[12px] text-[#8E929E]">
+                  {user.customerType === 'REGULAR' ? 'Available Credit' : 'Wallet Balance'}
+                </div>
+                <div className="text-[18px] font-mono tabular-nums font-semibold text-[#FAFAFA] mt-0.5">
+                  {user.customerType === 'REGULAR'
+                    ? formatPkr(availableCredit)
+                    : formatPkr(user.walletBalance)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('billing')}
+                className="h-10 px-4 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] inline-flex items-center gap-2 shrink-0"
+              >
+                <CreditCard className="w-4 h-4" />
+                {user.customerType === 'REGULAR' ? 'Payment Clear' : 'Deposit'}
+              </button>
             </div>
 
             <form
@@ -1539,565 +1607,26 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         )}
       </main>
 
-      {/* CHECKOUT MODAL */}
-      {selectedPkg && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-[480px] max-h-[90vh] overflow-y-auto bg-[#131417] border border-[#22242A] rounded-[6px] p-5">
-            <div className="flex items-start justify-between gap-3 mb-4">
-              <div>
-                <h3 className="text-[16px] font-semibold">{selectedPkg.name}</h3>
-                {selectedPkg.subtitle && (
-                  <p className="text-[12px] text-[#A1A1AA] mt-0.5">{selectedPkg.subtitle}</p>
-                )}
-                <p className="text-[13px] text-[#71717A] mt-0.5">
-                  {selectedPkg.category} ·{' '}
-                  <span className="font-mono text-[#FAFAFA]">{formatPkr(selectedPkg.price)}</span>
-                  {totalModalOrders > 1 && (
-                    <span className="ml-1 font-mono text-[#60A5FA]">
-                      × {totalModalOrders} = {formatPkr(checkoutTotalPkr)}
-                    </span>
-                  )}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedPkg(null)}
-                className="text-[#71717A] hover:text-[#FAFAFA]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handlePlaceOrder} className="space-y-4">
-              {selectedPkg.requiresPlayerId === false ? (
-                <div className="px-3.5 py-3 rounded-[4px] border border-[#2563EB]/30 bg-[#2563EB]/10 text-[12px] text-[#BFDBFE]">
-                  No Player ID required. Once your order is completed, your redeem code will appear directly in your <span className="font-semibold text-white">Orders</span> tab with a Copy button.
-                </div>
-              ) : selectedPkg.allowBulkIds ? (
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-[12px] text-[#A1A1AA]">
-                      Player IDs ({effectiveCheckoutIds.length}/25)
-                    </label>
-                    <button
-                      type="button"
-                      disabled={bulkPlayerIds.length >= 25}
-                      onClick={() => setBulkPlayerIds((prev) => [...prev, ''])}
-                      className="h-7 px-2.5 text-[11px] font-medium border border-[#2563EB]/50 text-[#60A5FA] hover:bg-[#2563EB]/10 rounded-[4px] inline-flex items-center gap-1 disabled:opacity-40"
-                    >
-                      <Plus className="w-3 h-3" />
-                      Add ID
-                    </button>
-                  </div>
-
-                  <div className="space-y-2 max-h-[180px] overflow-y-auto pr-0.5">
-                    {bulkPlayerIds.map((val, idx) => {
-                      const key = `bulk_${idx}`;
-                      return (
-                        <div key={key} className="space-y-0.5">
-                          <div className="flex gap-1.5">
-                            <input
-                              type="text"
-                              value={val}
-                              onChange={(e) => {
-                                const next = [...bulkPlayerIds];
-                                next[idx] = e.target.value;
-                                setBulkPlayerIds(next);
-                                setPlayerCheckNotes((prev) => {
-                                  if (!prev[key]) return prev;
-                                  const copy = { ...prev };
-                                  delete copy[key];
-                                  return copy;
-                                });
-                              }}
-                              placeholder={`Player ID #${idx + 1}`}
-                              className="flex-1 h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                            />
-                            {selectedPkg.enableNameVerification !== false && !skipModalNameCheck && (
-                              <button
-                                type="button"
-                                disabled={checkingPlayerKey !== null || val.trim().length < 3}
-                                onClick={() => handleVerifyPlayer(val, key)}
-                                className="h-9 px-2.5 text-[11px] font-medium border border-[#2A2D35] hover:border-[#2563EB] text-[#E4E4E7] disabled:opacity-40 rounded-[4px] whitespace-nowrap"
-                              >
-                                {checkingPlayerKey === key ? '...' : 'Check'}
-                              </button>
-                            )}
-                            {bulkPlayerIds.length > 1 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setBulkPlayerIds((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                                aria-label="Remove ID"
-                                className="h-9 w-8 flex items-center justify-center border border-[#2A2D35] hover:border-[#EF4444]/50 text-[#71717A] hover:text-[#F87171] rounded-[4px]"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                          {playerCheckNotes[key] && !skipModalNameCheck && (
-                            <p className="text-[11px] text-[#4ADE80] pl-1">{playerCheckNotes[key]}</p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {skipModalNameCheck && (
-                    <p className="text-[11px] text-[#8E929E]">
-                      Player name check is skipped when more than 2 Player IDs are added. Double-check each ID before confirming.
-                    </p>
-                  )}
-
-                  <div className="pt-1 border-t border-[#22242A] space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label className="text-[11px] text-[#8E929E]">
-                        Or paste comma-separated IDs
-                      </label>
-                      <button
-                        type="button"
-                        disabled={!bulkPasteText.trim()}
-                        onClick={applyBulkPasteList}
-                        className="text-[11px] text-[#60A5FA] hover:underline disabled:opacity-40"
-                      >
-                        Add to List
-                      </button>
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={bulkPasteText}
-                      onChange={(e) => setBulkPasteText(e.target.value)}
-                      placeholder="5123456789, 5987654321, 5112233445"
-                      className="w-full p-2 text-[12px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <label className="block text-[12px] text-[#A1A1AA] mb-1">Player ID</label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      required
-                      minLength={3}
-                      value={playerId}
-                      onChange={(e) => {
-                        setPlayerId(e.target.value);
-                        setPlayerCheckNotes((prev) => {
-                          if (!prev.single) return prev;
-                          const copy = { ...prev };
-                          delete copy.single;
-                          return copy;
-                        });
-                      }}
-                      placeholder="Enter your numeric Player ID"
-                      className="flex-1 h-9 px-3 text-[13px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                    />
-                    {selectedPkg.enableNameVerification !== false && (
-                      <button
-                        type="button"
-                        disabled={checkingPlayerKey !== null || playerId.trim().length < 3}
-                        onClick={() => handleVerifyPlayer(playerId, 'single')}
-                        className="h-9 px-3 text-[12px] font-medium border border-[#2A2D35] hover:border-[#2563EB] text-[#E4E4E7] disabled:opacity-40 rounded-[4px] whitespace-nowrap"
-                      >
-                        {checkingPlayerKey === 'single' ? 'Checking...' : 'Check'}
-                      </button>
-                    )}
-                  </div>
-                  {playerCheckNotes.single && (
-                    <p className="text-[12px] text-[#4ADE80] mt-1">{playerCheckNotes.single}</p>
-                  )}
-                </div>
-              )}
-
-              {selectedPkg.requiresPlayerId !== false && cartUniqueIds.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span className="text-[#71717A]">From Cart:</span>
-                  {cartUniqueIds.map((pid) => (
-                    <button
-                      key={pid}
-                      type="button"
-                      onClick={() => {
-                        if (selectedPkg.allowBulkIds) {
-                          setBulkPlayerIds((prev) => {
-                            const cleaned = prev.map((s) => s.trim()).filter(Boolean);
-                            if (cleaned.includes(pid)) return prev;
-                            return [...cleaned, pid].slice(0, 25);
-                          });
-                        } else {
-                          setPlayerId(pid);
-                        }
-                      }}
-                      className="font-mono px-2 py-0.5 rounded-[3px] border border-[#2A2D35] hover:border-[#2563EB] text-[#A1A1AA] hover:text-[#FAFAFA]"
-                    >
-                      {pid}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Quantity selector (same stepper style as cart) */}
-              <div className="flex items-center justify-between gap-3 pt-1">
-                <div>
-                  <label className="block text-[12px] text-[#A1A1AA]">Quantity</label>
-                  <div className="text-[11px] text-[#71717A] font-mono tabular-nums">
-                    {effectiveCheckoutIds.length > 1
-                      ? `${modalQty} per Player ID (${totalModalOrders} total orders)`
-                      : `${modalQty} ${modalQty === 1 ? 'pack' : 'packs'} · ${formatPkr(checkoutTotalPkr)}`}
-                  </div>
-                </div>
-                <div className="flex items-center h-9 bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px]">
-                  <button
-                    type="button"
-                    disabled={modalQty <= 1}
-                    onClick={() => setModalQty((q) => Math.max(1, q - 1))}
-                    aria-label="Decrease quantity"
-                    className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="w-9 text-center text-[13px] font-mono tabular-nums text-[#FAFAFA]">
-                    {modalQty}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={modalQty >= 25 || Math.max(1, effectiveCheckoutIds.length) * (modalQty + 1) > 50}
-                    onClick={() => setModalQty((q) => Math.min(25, q + 1))}
-                    aria-label="Increase quantity"
-                    className="w-9 h-full flex items-center justify-center text-[#A1A1AA] hover:text-[#FAFAFA] disabled:opacity-40"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {!checkoutFocusCart && user.customerType === 'NON_REGULAR' && (
-                <div className="space-y-2">
-                  <label className="block text-[12px] text-[#A1A1AA]">Payment Option</label>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('WALLET_BALANCE')}
-                      className={`h-9 text-[12px] font-medium rounded-[4px] border ${
-                        paymentMethod === 'WALLET_BALANCE'
-                          ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#FAFAFA]'
-                          : 'border-[#2A2D35] text-[#A1A1AA]'
-                      }`}
-                    >
-                      Wallet ({formatPkr(user.walletBalance)})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPaymentMethod('DIRECT_PAYMENT_VERIFY')}
-                      className={`h-9 text-[12px] font-medium rounded-[4px] border ${
-                        paymentMethod === 'DIRECT_PAYMENT_VERIFY'
-                          ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#FAFAFA]'
-                          : 'border-[#2A2D35] text-[#A1A1AA]'
-                      }`}
-                    >
-                      Direct Transfer
-                    </button>
-                  </div>
-
-                  {paymentMethod === 'WALLET_BALANCE' && user.walletBalance < checkoutTotalPkr && (
-                    <p className="text-[12px] text-[#FBBF24]">
-                      Your wallet balance is lower than {formatPkr(checkoutTotalPkr)}. You can still place this order and our team will message you with payment options.
-                    </p>
-                  )}
-
-                  {paymentMethod === 'DIRECT_PAYMENT_VERIFY' && (
-                    <div className="space-y-3 pt-1">
-                      <div>
-                        <div className="text-[12px] text-[#A1A1AA] mb-1.5">
-                          Select Payment Option
-                        </div>
-                        {paymentMethods.length === 0 ? (
-                          <div className="text-[12px] text-[#71717A] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] p-3">
-                            No payment accounts have been posted yet. Message support on an order for details.
-                          </div>
-                        ) : (
-                          <div className="space-y-2">
-                            {paymentMethods.map((pm) => {
-                              const active = selectedPaymentMethodId === pm.id;
-                              return (
-                                <div
-                                  key={pm.id}
-                                  onClick={() => setSelectedPaymentMethodId(pm.id)}
-                                  className={`cursor-pointer bg-[#0B0C0E] border rounded-[4px] p-2.5 flex items-start justify-between gap-3 transition-colors ${
-                                    active
-                                      ? 'border-[#2563EB] bg-[#2563EB]/10'
-                                      : 'border-[#22242A] hover:border-[#323640]'
-                                  }`}
-                                >
-                                  <div className="min-w-0 space-y-0.5">
-                                    <div className="flex items-center gap-2">
-                                      <span
-                                        className={`w-3.5 h-3.5 rounded-full border shrink-0 flex items-center justify-center ${
-                                          active ? 'border-[#2563EB]' : 'border-[#52525B]'
-                                        }`}
-                                      >
-                                        {active && <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />}
-                                      </span>
-                                      <span className="text-[13px] font-semibold text-[#FAFAFA] truncate">
-                                        {pm.name}
-                                      </span>
-                                    </div>
-                                    <div className="pl-5 text-[12px] text-[#A1A1AA] truncate">
-                                      {pm.accountTitle}
-                                    </div>
-                                    <div className="pl-5 flex items-center gap-2 pt-0.5">
-                                      <span className="text-[12px] font-mono text-[#E4E4E7] break-all">
-                                        {pm.accountNumber}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={(ev) => {
-                                          ev.stopPropagation();
-                                          handleCopy(`co_${pm.id}`, pm.accountNumber);
-                                        }}
-                                        className="text-[11px] text-[#60A5FA] hover:underline inline-flex items-center gap-1 shrink-0"
-                                      >
-                                        {copiedKey === `co_${pm.id}` ? (
-                                          <>
-                                            <Check className="w-3 h-3" /> Copied
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Copy className="w-3 h-3" /> Copy
-                                          </>
-                                        )}
-                                      </button>
-                                    </div>
-                                    {pm.instructions && (
-                                      <p className="pl-5 text-[11px] text-[#71717A] pt-0.5">
-                                        {pm.instructions}
-                                      </p>
-                                    )}
-                                  </div>
-                                  {pm.qrImageUrl && (
-                                    <button
-                                      type="button"
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        setZoomQr(pm.qrImageUrl);
-                                      }}
-                                      className="shrink-0 w-12 h-12 bg-white rounded-[4px] p-1 border border-[#22242A]"
-                                      title="View QR code"
-                                    >
-                                      <img
-                                        src={pm.qrImageUrl}
-                                        alt={`${pm.name} QR`}
-                                        className="w-full h-full object-contain"
-                                      />
-                                    </button>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <label className="block text-[12px] text-[#A1A1AA] mb-1.5">
-                          Payment Screenshot (Required)
-                        </label>
-                        {directScreenshotUrl ? (
-                          <div className="p-2.5 bg-[#0B0C0E] border border-[#22C55E]/40 rounded-[4px] flex items-center justify-between gap-3">
-                            <button
-                              type="button"
-                              onClick={() => setZoomQr(directScreenshotUrl)}
-                              className="flex items-center gap-2.5 text-left min-w-0"
-                            >
-                              <img
-                                src={directScreenshotUrl}
-                                alt="Uploaded payment proof"
-                                className="w-12 h-12 object-cover rounded-[3px] border border-[#22242A] shrink-0"
-                              />
-                              <div className="min-w-0">
-                                <div className="text-[12px] font-medium text-[#4ADE80]">Receipt uploaded</div>
-                                <div className="text-[11px] text-[#71717A]">Click to preview</div>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDirectScreenshotUrl('')}
-                              className="text-[11px] text-[#F87171] hover:underline shrink-0"
-                            >
-                              Remove
-                            </button>
-                          </div>
-                        ) : (
-                          <label className="flex flex-col items-center justify-center gap-1.5 py-4 px-3 border border-dashed border-[#2A2D35] hover:border-[#2563EB] rounded-[4px] bg-[#0B0C0E] cursor-pointer transition-colors text-center">
-                            <Upload
-                              className={`w-4 h-4 ${
-                                uploadingDirectScreenshot ? 'animate-pulse text-[#60A5FA]' : 'text-[#8E929E]'
-                              }`}
-                            />
-                            <span className="text-[12px] text-[#E4E4E7]">
-                              {uploadingDirectScreenshot
-                                ? 'Uploading screenshot...'
-                                : 'Click to upload payment screenshot'}
-                            </span>
-                            <span className="text-[11px] text-[#71717A]">
-                              PNG, JPG, WebP or GIF (max 2.5 MB)
-                            </span>
-                            <input
-                              type="file"
-                              accept="image/png,image/jpeg,image/webp,image/gif"
-                              disabled={uploadingDirectScreenshot}
-                              onChange={handleDirectScreenshotUpload}
-                              className="hidden"
-                            />
-                          </label>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {!checkoutFocusCart && user.customerType === 'REGULAR' && availableCredit < checkoutTotalPkr && (
-                <p className="text-[12px] text-[#FBBF24]">
-                  This order is above your available credit ({formatPkr(availableCredit)}). It will be sent to our team for manual confirmation.
-                </p>
-              )}
-
-              <div className="pt-2 flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedPkg(null)}
-                  className="h-9 px-3 text-[13px] text-[#A1A1AA] border border-[#2A2D35] rounded-[4px]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleAddModalToCart}
-                  className={`h-9 px-3.5 text-[13px] font-medium rounded-[4px] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                    checkoutFocusCart
-                      ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
-                      : 'border border-[#2563EB]/60 text-[#60A5FA] hover:bg-[#2563EB]/10'
-                  }`}
-                >
-                  <ShoppingCart className="w-3.5 h-3.5" />
-                  Add to Cart
-                </button>
-                {!checkoutFocusCart && (
-                  <button
-                    type="submit"
-                    disabled={
-                      submittingOrder ||
-                      (user.customerType === 'NON_REGULAR' &&
-                        paymentMethod === 'DIRECT_PAYMENT_VERIFY' &&
-                        (uploadingDirectScreenshot || !directScreenshotUrl))
-                    }
-                    className="h-9 px-5 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-white rounded-[4px] whitespace-nowrap"
-                  >
-                    {submittingOrder
-                      ? 'Placing...'
-                      : totalModalOrders > 1
-                        ? `Review ${totalModalOrders} Orders · ${formatPkr(checkoutTotalPkr)}`
-                        : `Review Order · ${formatPkr(checkoutTotalPkr)}`}
-                  </button>
-                )}
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* FINAL ORDER CONFIRMATION POPUP */}
-      {confirmOrderPayload && (
-        <div className="fixed inset-0 z-[60] bg-black/80 flex items-center justify-center p-4">
-          <div className="w-full max-w-[420px] bg-[#131417] border border-[#2A2D35] rounded-[6px] p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-[16px] font-semibold text-[#FAFAFA]">Confirm Your Order</h3>
-                <p className="text-[12px] text-[#71717A] mt-0.5">
-                  Please check the UC / package, UID, and amount before placing your order.
-                </p>
-              </div>
-              <button
-                type="button"
-                disabled={submittingOrder}
-                onClick={() => setConfirmOrderPayload(null)}
-                className="text-[#71717A] hover:text-[#FAFAFA] disabled:opacity-40"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="bg-[#0B0C0E] border border-[#22242A] rounded-[4px] divide-y divide-[#22242A] text-[13px]">
-              <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
-                <span className="text-[#8E929E] shrink-0">UC / Package</span>
-                <span className="font-semibold text-[#FAFAFA] text-right">
-                  {confirmOrderPayload.pkg.name}
-                  {confirmOrderPayload.quantity > 1 && (
-                    <span className="text-[#60A5FA] font-mono ml-1">× {confirmOrderPayload.quantity}</span>
-                  )}
-                </span>
-              </div>
-
-              <div className="px-3.5 py-2.5 flex items-start justify-between gap-3">
-                <span className="text-[#8E929E] shrink-0">
-                  {confirmOrderPayload.isRedeem ? 'Delivery' : confirmOrderPayload.idsToSend.length > 1 ? `UIDs (${confirmOrderPayload.idsToSend.length})` : 'Player UID'}
-                </span>
-                <div className="text-right max-h-[120px] overflow-y-auto space-y-0.5">
-                  {confirmOrderPayload.isRedeem ? (
-                    <span className="text-[#60A5FA] font-medium">Redeem Code (No UID)</span>
-                  ) : (
-                    confirmOrderPayload.idsToSend.map((uid) => (
-                      <div key={uid} className="font-mono font-semibold text-[#FAFAFA]">
-                        {uid}
-                      </div>
-                    ))
-                  )}
-                  {!confirmOrderPayload.isRedeem &&
-                    confirmOrderPayload.idsToSend.length === 1 &&
-                    playerCheckNotes.single && (
-                      <div className="text-[11px] text-[#4ADE80]">{playerCheckNotes.single}</div>
-                    )}
-                </div>
-              </div>
-
-              <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                <span className="text-[#8E929E]">Payment</span>
-                <span className="text-[#E4E4E7]">{confirmOrderPayload.paymentLabel}</span>
-              </div>
-
-              <div className="px-3.5 py-3 flex items-baseline justify-between gap-3 bg-[#16181D]">
-                <span className="font-medium text-[#FAFAFA]">
-                  Total Amount{confirmOrderPayload.totalOrders > 1 ? ` (${confirmOrderPayload.totalOrders} orders)` : ''}
-                </span>
-                <span className="text-[18px] font-semibold font-mono tabular-nums text-[#4ADE80]">
-                  {formatPkr(confirmOrderPayload.totalPkr)}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                disabled={submittingOrder}
-                onClick={() => setConfirmOrderPayload(null)}
-                className="h-9 px-3.5 text-[13px] text-[#A1A1AA] border border-[#2A2D35] hover:border-[#3A3E4A] rounded-[4px] disabled:opacity-40"
-              >
-                Back / Edit
-              </button>
-              <button
-                type="button"
-                disabled={submittingOrder}
-                onClick={executePlaceOrder}
-                className="h-9 px-4 text-[13px] font-medium bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-50 text-white rounded-[4px]"
-              >
-                {submittingOrder ? 'Placing Order...' : 'Confirm & Place Order'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <CustomerOrderModal
+        open={Boolean(selectedPkg)}
+        mode="customer"
+        pkg={selectedPkg}
+        user={user}
+        paymentMethods={paymentMethods}
+        manualNotices={manualNotices}
+        checkoutFocusCart={checkoutFocusCart}
+        cartUniqueIds={cartUniqueIds}
+        totalCartOrders={totalCartOrders}
+        availableCredit={availableCredit}
+        copiedKey={copiedKey}
+        onClose={() => setSelectedPkg(null)}
+        onNotify={notify}
+        onCopy={handleCopy}
+        onZoomQr={(url) => setZoomQr(url)}
+        onAddItemsToCart={addItemsToCart}
+        onUploadReceipt={uploadReceiptFile}
+        onOrderPlaced={handleCustomerOrderPlaced}
+      />
 
       {/* ORDER CHAT / QR DRAWER */}
       {chatOrder && (
@@ -2167,6 +1696,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                   </div>
                 ))
               )}
+              <div ref={chatEndRef} />
             </div>
 
             <form onSubmit={handleSendChat} className="p-3 border-t border-[#22242A] flex gap-2">
@@ -2190,6 +1720,16 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         </div>
       )}
 
+      {/* ORDER RECEIPT MODAL (on-demand only) */}
+      <CustomerReceiptModal
+        open={receiptModalOpen}
+        loading={receiptLoading}
+        orderCode={receiptOrderCode}
+        receipt={receiptPayload}
+        errorMessage={receiptError}
+        onClose={() => setReceiptModalOpen(false)}
+      />
+
       {/* QR ZOOM OVERLAY */}
       {zoomQr && (
         <div
@@ -2201,6 +1741,57 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
           </div>
         </div>
       )}
+
+      {/* MOBILE BOTTOM NAVIGATION */}
+      <nav
+        aria-label="Mobile navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-[#0B0C0E]/95 backdrop-blur border-t border-[#22242A] grid grid-cols-4"
+      >
+        {(
+          [
+            { id: 'store' as StoreTab, label: 'Store', icon: Store, active: tab === 'store' },
+            {
+              id: 'cart' as StoreTab,
+              label: 'Cart',
+              icon: ShoppingCart,
+              active: tab === 'cart',
+              badge: totalCartOrders > 0 ? totalCartOrders : 0,
+            },
+            { id: 'orders' as StoreTab, label: 'Orders', icon: ClipboardList, active: tab === 'orders' },
+            {
+              id: 'account' as StoreTab,
+              label: 'Profile',
+              icon: User,
+              active: tab === 'account' || tab === 'billing',
+            },
+          ]
+        ).map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setTab(item.id)}
+              className={`relative h-full flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                item.active ? 'text-[#60A5FA]' : 'text-[#8E929E] hover:text-[#FAFAFA]'
+              }`}
+            >
+              {item.active && (
+                <span className="absolute top-0 inset-x-4 h-[2px] bg-[#2563EB] rounded-b-full" />
+              )}
+              <span className="relative inline-flex items-center justify-center">
+                <Icon className="w-[18px] h-[18px]" />
+                {item.badge && item.badge > 0 ? (
+                  <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-[#2563EB] text-white text-[10px] font-semibold font-mono tabular-nums flex items-center justify-center leading-none">
+                    {item.badge > 99 ? '99+' : item.badge}
+                  </span>
+                ) : null}
+              </span>
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

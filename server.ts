@@ -3,16 +3,36 @@ import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import { env } from './src/server/config/env.ts';
 import { getDbEngine, store } from './src/server/db/store.ts';
-import { verifyCsrfProtection } from './src/server/middleware/auth.ts';
+import { requireAdmin, requireAuth, verifyCsrfProtection } from './src/server/middleware/auth.ts';
 import { adminRouter } from './src/server/routes/admin.ts';
 import { authRouter } from './src/server/routes/auth.ts';
 import { customerRouter } from './src/server/routes/customer.ts';
 import { webhooksRouter } from './src/server/routes/webhooks.ts';
+import { isMongooseConnected } from './src/server/db/mongoose.ts';
+import {
+  getAdminPushPublicKey,
+  removeAdminPushSubscription,
+  saveAdminPushSubscription,
+  sendTestAdminPush,
+} from './src/server/services/adminPush.ts';
+import {
+  getAdminManualNotices,
+  getPublicManualNotices,
+  saveAdminManualNotices,
+} from './src/server/services/manualNotices.ts';
 import { startPeriodicCatalogSync, startPeriodicOrderStatusSync } from './src/server/services/providers.ts';
+import { getPublicRecentProof, warmProofCacheOnStartup } from './src/server/services/recentProof.ts';
 import { thProxyService } from './src/server/services/thProxyService.ts';
+import { logAudit } from './src/server/utils/audit.ts';
+import {
+  adminPushSubscribeSchema,
+  adminPushUnsubscribeSchema,
+  manualNoticesUpdateSchema,
+} from './src/server/validation/schemas.ts';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -75,6 +95,183 @@ const healthHandler = (_req: Request, res: Response) => {
 app.get('/health', healthHandler);
 app.get('/api/v1/health', healthHandler);
 
+const publicRouter = express.Router();
+
+const publicProofLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Please try again shortly.' },
+});
+
+publicRouter.get('/recent-proof', publicProofLimiter, async (_req: Request, res: Response) => {
+  try {
+    const payload = await getPublicRecentProof();
+    // Never let CDN/browser edge cache empty cold-start responses
+    if (!payload.items || payload.items.length === 0) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=120, stale-while-revalidate=300');
+    }
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items: [], updatedAt: new Date().toISOString() });
+  }
+});
+
+const publicNoticesLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Please try again shortly.' },
+});
+
+publicRouter.get('/notices', publicNoticesLimiter, async (_req: Request, res: Response) => {
+  try {
+    const payload = await getPublicManualNotices();
+    if (!isMongooseConnected()) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=60, stale-while-revalidate=120');
+    }
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ enabled: false, items: [], updatedAt: new Date().toISOString() });
+  }
+});
+
+app.use('/api/public', publicRouter);
+app.use('/api/v1/public', publicRouter);
+
+// Admin alias routes for /api/admin/notices (protected identically to /api/v1/admin/notices)
+app.get('/api/admin/notices', requireAuth, requireAdmin, async (_req: Request, res: Response) => {
+  const notices = await getAdminManualNotices();
+  res.json(notices);
+});
+app.put('/api/admin/notices', verifyCsrfProtection, requireAuth, requireAdmin, async (req: Request, res: Response) => {
+  const admin = req.adminUser!;
+  const parsed = manualNoticesUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid manual notices payload.',
+    });
+    return;
+  }
+  const { previous, next } = await saveAdminManualNotices(parsed.data, admin.id);
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'MANUAL_NOTICES_UPDATED',
+    entityType: 'ManualNotices',
+    entityId: 'default',
+    metadata: {
+      previousEnabled: previous.enabled,
+      nextEnabled: next.enabled,
+      previousCount: previous.items.length,
+      nextCount: next.items.length,
+      activeCount: next.items.filter((i) => i.active).length,
+      pausedCount: next.items.filter((i) => i.active && i.level === 'PAUSED').length,
+    },
+  });
+  res.json(next);
+});
+
+// Admin-only alias routes for /api/admin/push/* (strictly protected identically to /api/v1/admin/push/*)
+app.get('/api/admin/push/public-key', requireAuth, requireAdmin, (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getAdminPushPublicKey());
+});
+app.post(
+  '/api/admin/push/subscribe',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    const parsed = adminPushSubscribeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message || 'Invalid push subscription payload.',
+      });
+      return;
+    }
+    try {
+      const saved = await saveAdminPushSubscription({
+        userId: admin.id,
+        subscription: parsed.data,
+        userAgent: req.get('user-agent') || '',
+      });
+      res.status(201).json({ ok: true, id: saved.id });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+app.delete(
+  '/api/admin/push/unsubscribe',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    const parsed = adminPushUnsubscribeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message || 'Invalid push endpoint.',
+      });
+      return;
+    }
+    try {
+      const removed = await removeAdminPushSubscription(parsed.data.endpoint, admin.id);
+      res.json({ ok: true, removed });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+app.post(
+  '/api/admin/push/test',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    try {
+      const result = await sendTestAdminPush(admin.id);
+      if (!result.configured) {
+        res.status(503).json({
+          error: 'PUSH_NOT_CONFIGURED',
+          message: result.message || 'VAPID keys are not configured on the server.',
+          ...result,
+        });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+
 // Lightweight memory backpressure guard for Render/512MB instances
 app.use('/api/v1', (req, res, next) => {
   if (req.path === '/health' || req.path === '/auth/health' || req.path.startsWith('/admin/')) {
@@ -105,6 +302,7 @@ async function startServer() {
   if (env.mongodbUri) {
     try {
       await store.init();
+      await warmProofCacheOnStartup();
       await thProxyService.bootstrapOnStartup();
       startPeriodicCatalogSync();
       startPeriodicOrderStatusSync();

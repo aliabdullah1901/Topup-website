@@ -78,7 +78,24 @@ const packageSchema = new Schema(
     allowBulkIds: { type: Boolean, default: false },
     enableNameVerification: { type: Boolean, default: true },
     requiresPlayerId: { type: Boolean, default: true },
+    receiptType: {
+      type: String,
+      enum: ['NONE', 'REDEEM_CART', 'TRANSACTION_DETAILS_SG', 'ORDER_CARD_SG'],
+      default: 'NONE',
+    },
+    receiptUcAmount: { type: Number, default: null },
+    receiptGameTitle: { type: String, default: 'PUBG MOBILE' },
+    receiptProductName: { type: String, default: '' },
+    receiptVipPoints: { type: Number, default: null },
     priceGroupId: { type: String, default: null },
+    apiCostUsd: { type: Number, default: null },
+    profitMarginMode: {
+      type: String,
+      enum: ['GLOBAL_RANGE', 'FIXED_PKR', 'PERCENT'],
+      default: 'GLOBAL_RANGE',
+    },
+    profitMarginValue: { type: Number, default: null },
+    roundingStep: { type: Number, default: 1 },
     notes: { type: String, default: '' },
     updatedAt: { type: String, required: true },
   },
@@ -134,6 +151,33 @@ const providerSyncStatusSchema = new Schema(
   { versionKey: false, _id: false }
 );
 
+const supplierAttemptSchema = new Schema(
+  {
+    supplier: { type: String, required: true },
+    sku: { type: String, default: '' },
+    idempotencyKey: { type: String, required: true },
+    status: {
+      type: String,
+      enum: [
+        'SUCCESS',
+        'FAILED',
+        'UNKNOWN_TIMEOUT',
+        'PRECHECK_FAILED',
+        'RESOLVED_BY_SYNC',
+        'RESOLVED_MANUALLY',
+      ],
+      required: true,
+    },
+    supplierOrderId: { type: String, default: null },
+    errorCode: { type: String, default: null },
+    previousErrorCode: { type: String, default: null },
+    errorMessage: { type: String, default: null },
+    attemptedAt: { type: String, required: true },
+    resolvedAt: { type: String, default: null },
+  },
+  { versionKey: false, _id: false }
+);
+
 const orderSchema = new Schema(
   {
     _id: { type: String, required: true },
@@ -153,6 +197,29 @@ const orderSchema = new Schema(
     paymentStatus: { type: String, required: true, index: true },
     orderStatus: { type: String, required: true, index: true },
     routingTarget: { type: String, required: true, index: true },
+    dispatchState: {
+      type: String,
+      enum: ['PENDING', 'IN_FLIGHT', 'DISPATCHED', 'COMPLETED', 'PENDING_MANUAL_PROCESSING'],
+      default: 'PENDING',
+      index: true,
+    },
+    dispatchedSupplier: { type: String, default: null },
+    dispatchedAt: { type: String, default: null },
+    dispatchErrorCode: { type: String, default: null },
+    completionSource: {
+      type: String,
+      enum: ['AUTO_SYNC', 'VERIFIED_VIA_SYNC', 'MANUAL_ADMIN', 'DIRECT_DISPATCH', null],
+      default: null,
+    },
+    manualResolutionStatus: {
+      type: String,
+      enum: ['NONE', 'NEEDS_VERIFICATION', 'RESOLVED_BY_SYNC', 'RESOLVED_MANUALLY'],
+      default: 'NONE',
+    },
+    lastSyncAt: { type: String, default: null },
+    syncAttempts: { type: Number, default: 0 },
+    nextSyncAfter: { type: String, default: null, index: true },
+    supplierAttempts: { type: [supplierAttemptSchema], default: [] },
     providerUsed: { type: String, default: null },
     providerOrderId: { type: String, default: null, index: true },
     providerStatus: { type: String, default: null },
@@ -161,11 +228,26 @@ const orderSchema = new Schema(
     failoverAttemptsJson: { type: String, default: null },
     deliveryCodesEnc: { type: String, default: null },
     adminNotesEnc: { type: String, default: null },
+    isBulkOrder: { type: Boolean, default: false },
+    orderSource: { type: String, enum: ['USER', 'ADMIN_DIRECT'], default: 'USER', index: true },
+    directCustomerNote: { type: String, default: null },
+    skipWalletDeduction: { type: Boolean, default: false },
+    usdRateAtOrder: { type: Number, default: 0 },
+    costPriceUsd: { type: Number, default: 0 },
+    costPricePkr: { type: Number, default: 0 },
+    salePricePkr: { type: Number, default: 0 },
+    netProfitPkr: { type: Number, default: 0 },
+    cashLedgerCredited: { type: Boolean, default: false },
+    cashLedgerRefunded: { type: Boolean, default: false },
+    completedAt: { type: String, default: null },
+    receiptOrderNumber: { type: String, default: null },
     createdAt: { type: String, required: true, index: true },
     updatedAt: { type: String, required: true },
   },
   { versionKey: false, _id: false }
 );
+orderSchema.index({ orderStatus: 1, orderSource: 1, completedAt: -1 });
+orderSchema.index({ orderStatus: 1, completedAt: -1 });
 
 const walletTransactionSchema = new Schema(
   {
@@ -435,8 +517,122 @@ export const DeviceAuditLogModel =
   mongoose.models.DeviceAuditLog || mongoose.model('DeviceAuditLog', deviceAuditLogSchema);
 export const ManualOrderQueueModel =
   mongoose.models.ManualOrderQueue || mongoose.model('ManualOrderQueue', manualOrderQueueSchema);
+const pricingSettingsSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // 'default'
+    usdToPkrRate: { type: Number, required: true, default: 292 },
+    targetProfitMinPkr: { type: Number, required: true, default: 20 },
+    targetProfitMaxPkr: { type: Number, required: true, default: 30 },
+    profitTrackingStartAt: { type: String, default: null },
+    updatedBy: { type: String, default: 'SYSTEM' },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const netWorthStateSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // 'default'
+    binanceUsdt: { type: Number, required: true, default: 0 },
+    cashLedgerPkr: { type: Number, required: true, default: 0 },
+    otherPkr: { type: Number, required: true, default: 0 },
+    baselineSetAt: { type: String, default: null },
+    updatedBy: { type: String, default: 'SYSTEM' },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const netWorthSnapshotSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    eventType: {
+      type: String,
+      enum: [
+        'BASELINE',
+        'USDT_CONVERSION',
+        'CASH_ADJUSTMENT',
+        'DEPOSIT_IN',
+        'ORDER_PAYMENT_IN',
+        'DIRECT_ORDER_IN',
+        'REFUND_OUT',
+      ],
+      required: true,
+      index: true,
+    },
+    idempotencyKey: { type: String, default: undefined },
+    binanceUsdt: { type: Number, required: true },
+    cashLedgerPkr: { type: Number, required: true },
+    otherPkr: { type: Number, required: true },
+    usdToPkrRate: { type: Number, required: true },
+    binancePkr: { type: Number, required: true },
+    totalPkr: { type: Number, required: true },
+    totalUsdtEquivalent: { type: Number, required: true },
+    effectiveRate: { type: Number, default: null },
+    deltaPkr: { type: Number, default: 0 },
+    pkrAmount: { type: Number, default: null },
+    usdtAmount: { type: Number, default: null },
+    note: { type: String, default: '' },
+    actorId: { type: String, default: 'SYSTEM' },
+    createdAt: { type: String, required: true, index: true },
+  },
+  { versionKey: false, _id: false }
+);
+netWorthSnapshotSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+
+const manualNoticeItemSchema = new Schema(
+  {
+    id: { type: String, required: true },
+    title: { type: String, required: true },
+    message: { type: String, required: true },
+    level: { type: String, enum: ['INFO', 'DELAY', 'PAUSED'], required: true, default: 'INFO' },
+    packIds: { type: [String], default: [] },
+    active: { type: Boolean, required: true, default: true },
+    updatedAt: { type: String, required: true },
+  },
+  { _id: false, versionKey: false }
+);
+
+const manualNoticesSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // 'default'
+    enabled: { type: Boolean, required: true, default: true },
+    items: { type: [manualNoticeItemSchema], default: [] },
+    updatedBy: { type: String, default: 'SYSTEM' },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const adminPushSubscriptionSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    userId: { type: String, required: true, index: true },
+    endpoint: { type: String, required: true },
+    keys: {
+      p256dh: { type: String, required: true },
+      auth: { type: String, required: true },
+    },
+    userAgent: { type: String, default: '' },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+adminPushSubscriptionSchema.index({ endpoint: 1 }, { unique: true });
+
 export const RevokedSessionModel =
   mongoose.models.RevokedSession || mongoose.model('RevokedSession', revokedSessionSchema);
+export const PricingSettingsModel =
+  mongoose.models.PricingSettings || mongoose.model('PricingSettings', pricingSettingsSchema);
+export const NetWorthStateModel =
+  mongoose.models.NetWorthState || mongoose.model('NetWorthState', netWorthStateSchema);
+export const NetWorthSnapshotModel =
+  mongoose.models.NetWorthSnapshot || mongoose.model('NetWorthSnapshot', netWorthSnapshotSchema);
+export const ManualNoticesModel =
+  mongoose.models.ManualNotices || mongoose.model('ManualNotices', manualNoticesSchema);
+export const AdminPushSubscriptionModel =
+  mongoose.models.AdminPushSubscription ||
+  mongoose.model('AdminPushSubscription', adminPushSubscriptionSchema);
 
 export async function connectMongoose(uri: string): Promise<void> {
   if (mongoose.connection.readyState === 1) return;

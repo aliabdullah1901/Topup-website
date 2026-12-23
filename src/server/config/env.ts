@@ -221,6 +221,90 @@ export function getWebshareConfig() {
   };
 }
 
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function parseVapidSubject(raw: string): { valid: boolean; value: string; error: string | null } {
+  const value = stripOuterQuotes(raw || '');
+  if (!value) {
+    return {
+      valid: false,
+      value: '',
+      error: 'VAPID_SUBJECT is missing. Set it to mailto:admin@yourdomain.com or an https:// URL.',
+    };
+  }
+  if (/^mailto:/i.test(value)) {
+    const emailPart = value.slice('mailto:'.length).trim();
+    const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPart);
+    if (!isEmail) {
+      return {
+        valid: false,
+        value,
+        error: 'VAPID_SUBJECT has an invalid mailto: address. Use format: mailto:admin@yourdomain.com.',
+      };
+    }
+    return { valid: true, value: `mailto:${emailPart}`, error: null };
+  }
+  if (/^https:\/\//i.test(value)) {
+    try {
+      const parsed = new URL(value);
+      if (parsed.protocol === 'https:' && parsed.hostname) {
+        return { valid: true, value: parsed.toString(), error: null };
+      }
+    } catch {
+      // fall through to invalid error
+    }
+    return {
+      valid: false,
+      value,
+      error: 'VAPID_SUBJECT https:// URL is invalid. Use format: mailto:admin@yourdomain.com or https://yourdomain.com.',
+    };
+  }
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+    return {
+      valid: false,
+      value,
+      error: `VAPID_SUBJECT ("${value}") is missing the "mailto:" prefix. Set it to "mailto:${value}".`,
+    };
+  }
+  return {
+    valid: false,
+    value,
+    error: 'VAPID_SUBJECT must start with "mailto:" (e.g. mailto:admin@yourdomain.com) or "https://".',
+  };
+}
+
+export function getVapidConfig() {
+  const fileEnv = readEnvFileFresh();
+  const publicKey = stripOuterQuotes(lookupEnv(['VAPID_PUBLIC_KEY'], fileEnv));
+  const privateKey = stripOuterQuotes(lookupEnv(['VAPID_PRIVATE_KEY'], fileEnv));
+  const subjectRaw = lookupEnv(['VAPID_SUBJECT'], fileEnv);
+  const parsedSubject = parseVapidSubject(subjectRaw);
+
+  let error: string | null = null;
+  if (!publicKey || !privateKey) {
+    error = 'VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY must both be set on the server.';
+  } else if (!parsedSubject.valid) {
+    error = parsedSubject.error;
+  }
+
+  return {
+    publicKey,
+    privateKey,
+    subject: parsedSubject.value,
+    configured: error === null,
+    error,
+  };
+}
+
 const initialKeys = getProviderKeys();
 const maxConcurrentRaw = Number(lookupEnv(['MAX_CONCURRENT_JOBS'], initialFileEnv) || '6');
 const dbStorageLimitRaw = Number(lookupEnv(['DB_STORAGE_LIMIT_MB'], initialFileEnv) || '512');

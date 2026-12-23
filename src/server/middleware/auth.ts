@@ -7,7 +7,8 @@ import { BoundedCache } from '../services/thProxyService.ts';
 import { safeDecrypt } from '../utils/crypto.ts';
 
 export const SESSION_COOKIE_NAME = 'topupdesk_session';
-const SESSION_MAX_AGE_MS = 1000 * 60 * 60 * 12; // 12 hours
+export const SESSION_MAX_AGE_MS = 1000 * 60 * 60 * 12; // 12 hours (customers)
+export const ADMIN_SESSION_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 30; // 30 days (admin only)
 const DEVICE_CACHE_TTL_MS = 15_000;
 
 export interface SessionClaims {
@@ -84,7 +85,7 @@ export function signSessionToken(
     ...(options?.dtv !== undefined ? { dtv: options.dtv } : {}),
     ...(options?.pendingDevice ? { pendingDevice: true } : {}),
   };
-  const expiresIn = options?.pendingDevice ? '30m' : '12h';
+  const expiresIn = options?.pendingDevice ? '30m' : role === 'ADMIN' ? '30d' : '12h';
   return jwt.sign(payload, env.jwtSecret, { expiresIn });
 }
 

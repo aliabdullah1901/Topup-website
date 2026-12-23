@@ -4,10 +4,22 @@ import { rateLimit } from 'express-rate-limit';
 import { v4 as uuidv4 } from 'uuid';
 import { store } from '../db/store.ts';
 import { requireActiveCustomer, requireAuth } from '../middleware/auth.ts';
+import { notifyAdmins } from '../services/adminPush.ts';
 import { uploadImageToImageKit } from '../services/imagekit.ts';
-import { dispatchOrderToProvider, validatePlayerForPackage } from '../services/providers.ts';
+import { findActivePausedNoticeForPack } from '../services/manualNotices.ts';
+import {
+  dispatchOrderToProvider,
+  kickAutomatedOrderCycle,
+  validatePlayerDirect,
+  validatePlayerForPackage,
+} from '../services/providers.ts';
 import { logAudit } from '../utils/audit.ts';
 import { encrypt, hashSecret, safeDecrypt, verifySecret } from '../utils/crypto.ts';
+import {
+  isValidReceiptPlayerName,
+  normalizeProductReceiptType,
+  parseUcAmountFromPackageName,
+} from '../utils/receipt.ts';
 import { resolvePackageRouting } from '../utils/routing.ts';
 import { computeTransactionHmac } from '../utils/walletIntegrity.ts';
 import {
@@ -41,6 +53,14 @@ const validateLimiter = rateLimit({
   message: { error: 'RATE_LIMITED', message: 'Please wait a moment before checking another Player ID.' },
 });
 
+const receiptLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many receipt requests. Please wait a moment.' },
+});
+
 function formatCustomerOrder(row: any) {
   let deliveryCodes: string[] = [];
   if (row.delivery_codes_enc) {
@@ -67,6 +87,9 @@ function formatCustomerOrder(row: any) {
     orderStatus: row.order_status,
     refundedUsd: row.refunded_usd || 0,
     deliveryCodes,
+    receiptType: normalizeProductReceiptType(row.receipt_type),
+    isBulkOrder: Boolean(row.is_bulk_order),
+    completedAt: row.completed_at || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -249,6 +272,13 @@ customerRouter.post('/wallet/topup', mutationLimiter, async (req, res) => {
     metadata: { amount, paymentMethodName: paymentMethodName || null, hasScreenshot: true },
   });
 
+  void notifyAdmins({
+    title: 'Deposit Waiting Approval',
+    body: `New wallet deposit request for PKR ${(amount / 100).toLocaleString('en-US')}.`,
+    url: '/_ops-gate?section=verifications',
+    tag: 'pending-approval:DEPOSIT',
+  });
+
   res.status(201).json({
     idempotentReplay: false,
     transaction: {
@@ -330,6 +360,13 @@ customerRouter.post('/wallet/payment-clear', mutationLimiter, async (req, res) =
     metadata: { amount, paymentMethodName: paymentMethodName || null, hasScreenshot: true },
   });
 
+  void notifyAdmins({
+    title: 'Payment Clear Waiting Approval',
+    body: `New payment clear request for PKR ${(amount / 100).toLocaleString('en-US')}.`,
+    url: '/_ops-gate?section=verifications',
+    tag: 'pending-approval:PAYMENT_CLEAR',
+  });
+
   res.status(201).json({
     idempotentReplay: false,
     transaction: {
@@ -378,6 +415,15 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
     return;
   }
+  const pausedNotice = await findActivePausedNoticeForPack(pkg.id);
+  if (pausedNotice) {
+    res.status(409).json({
+      error: 'PACK_PAUSED_BY_NOTICE',
+      message: `${pausedNotice.title}: ${pausedNotice.message}`,
+      notice: pausedNotice,
+    });
+    return;
+  }
 
   const isRedeemProduct = pkg.requiresPlayerId === false;
   let normalizedIds: string[];
@@ -399,10 +445,10 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
       expandedIds.push(pid);
     }
   }
-  if (expandedIds.length > 50) {
+  if (expandedIds.length > 100) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: 'Maximum 50 total top-up orders per checkout.',
+      message: 'Maximum 100 total top-up orders per checkout.',
     });
     return;
   }
@@ -518,6 +564,7 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
           paymentRefEnc,
           screenshotUrl: paymentMethod === 'DIRECT_PAYMENT_VERIFY' ? screenshotUrl?.trim() || null : null,
           routingTarget,
+          isBulkOrder: isMultiOrder,
           allowShortfallFallback: true,
           now,
         });
@@ -562,8 +609,23 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
           },
         });
 
+        if (result.order.payment_status === 'PENDING_VERIFICATION' || result.insufficientFallback) {
+          void notifyAdmins({
+            title: result.insufficientFallback
+              ? 'Order Needs Payment Review'
+              : 'New Order Payment Waiting',
+            body: `Order ${orderCode} (${pkg.name}) is waiting in Approvals.`,
+            url: '/_ops-gate?section=verifications',
+            tag: result.insufficientFallback
+              ? 'pending-approval:SHORTFALL'
+              : 'pending-approval:ORDER_PAYMENT',
+          });
+        }
+
         let finalOrderRow = result.order;
+        const dispatchInline = expandedIds.length <= 5;
         if (
+          dispatchInline &&
           !result.insufficientFallback &&
           result.order.payment_status === 'APPROVED' &&
           result.order.order_status === 'QUEUED' &&
@@ -590,6 +652,10 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
         }
         throw innerErr;
       }
+    }
+
+    if (expandedIds.length > 5) {
+      kickAutomatedOrderCycle();
     }
 
     res.status(201).json({
@@ -651,6 +717,15 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
       });
       return;
     }
+    const pausedNotice = await findActivePausedNoticeForPack(pkg.id);
+    if (pausedNotice) {
+      res.status(409).json({
+        error: 'PACK_PAUSED_BY_NOTICE',
+        message: `${pkg.name} is paused — ${pausedNotice.title}: ${pausedNotice.message}`,
+        notice: pausedNotice,
+      });
+      return;
+    }
     pkgCache.set(item.packageId, pkg);
   }
 
@@ -676,10 +751,10 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Your cart is empty.' });
     return;
   }
-  if (expanded.length > 50) {
+  if (expanded.length > 100) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: 'Maximum 50 total top-up orders per cart checkout.',
+      message: 'Maximum 100 total top-up orders per cart checkout.',
     });
     return;
   }
@@ -781,6 +856,7 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
           paymentRefEnc,
           screenshotUrl: paymentMethod === 'DIRECT_PAYMENT_VERIFY' ? screenshotUrl?.trim() || null : null,
           routingTarget,
+          isBulkOrder: expanded.length > 1,
           allowShortfallFallback: true,
           now,
         });
@@ -826,8 +902,23 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
           },
         });
 
+        if (result.order.payment_status === 'PENDING_VERIFICATION' || result.insufficientFallback) {
+          void notifyAdmins({
+            title: result.insufficientFallback
+              ? 'Cart Order Needs Payment Review'
+              : 'New Cart Payment Waiting',
+            body: `Order ${orderCode} (${pkg.name}) is waiting in Approvals.`,
+            url: '/_ops-gate?section=verifications',
+            tag: result.insufficientFallback
+              ? 'pending-approval:SHORTFALL'
+              : 'pending-approval:ORDER_PAYMENT',
+          });
+        }
+
         let finalOrderRow = result.order;
+        const dispatchInline = expanded.length <= 5;
         if (
+          dispatchInline &&
           !result.insufficientFallback &&
           result.order.payment_status === 'APPROVED' &&
           result.order.order_status === 'QUEUED' &&
@@ -854,6 +945,10 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
         }
         throw innerErr;
       }
+    }
+
+    if (expanded.length > 5) {
+      kickAutomatedOrderCycle();
     }
 
     res.status(201).json({
@@ -901,6 +996,7 @@ customerRouter.get('/orders/:orderId/messages', async (req, res) => {
     return;
   }
   const messages = await store.listOrderMessages(order.id);
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ messages });
 });
 
@@ -930,4 +1026,102 @@ customerRouter.post('/orders/:orderId/messages', mutationLimiter, async (req, re
   });
 
   res.status(201).json({ message: msg });
+});
+
+// On-demand receipt generation ONLY when the customer explicitly asks for a receipt.
+// - Receipt order number & timestamp are taken from when the order was COMPLETED (never regenerated now).
+// - Player name is fetched from Ragner API on demand (and cached if valid).
+// - If name is null / empty / "player not found", returns { available: false }.
+customerRouter.post('/orders/:orderId/receipt', receiptLimiter, async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || order.customer_id !== c.id) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+
+  if (order.is_bulk_order) {
+    res.json({ available: false, message: 'Receipt is not available for bulk orders.' });
+    return;
+  }
+
+  if (order.order_status !== 'COMPLETED') {
+    res.json({ available: false, message: 'Receipt is only available for completed orders.' });
+    return;
+  }
+
+  const receiptType = normalizeProductReceiptType(order.receipt_type);
+  if (receiptType === 'NONE') {
+    res.json({ available: false, message: 'Receipt not available for this product.' });
+    return;
+  }
+
+  const playerId = safeDecrypt(order.player_id_enc).trim();
+  if (!playerId || playerId === 'REDEEM_CODE') {
+    res.json({ available: false, message: 'Receipt not available for redeem code orders.' });
+    return;
+  }
+
+  // Use cached valid nickname if available; otherwise fetch live from Ragner API right now
+  let playerName = order.player_nickname_enc ? safeDecrypt(order.player_nickname_enc).trim() : '';
+  if (!isValidReceiptPlayerName(playerName)) {
+    const check = await validatePlayerDirect(playerId, order.package_id, undefined, {
+      ignoreDisabledFlag: true,
+    });
+    const fetched = check.nickname || '';
+    if (!isValidReceiptPlayerName(fetched)) {
+      const detail =
+        check.message &&
+        (check.message.toLowerCase().includes('busy') ||
+          check.message.toLowerCase().includes('timed out'))
+          ? check.message
+          : 'Receipt not available — player name could not be verified.';
+      res.json({
+        available: false,
+        message: detail,
+      });
+      return;
+    }
+    playerName = fetched.trim();
+    await store.saveOrderPlayerNickname(order.id, encrypt(playerName)).catch(() => null);
+  }
+
+  // Always preserve completion-time ID & timestamp (never "now")
+  const fallbackCompletedAt = order.completed_at || order.updated_at || order.created_at;
+  const meta = await store.ensureOrderReceiptMeta(order.id, order.package_id, fallbackCompletedAt, {
+    deterministicLegacy: true,
+  });
+
+  if (!meta.receiptOrderNumber) {
+    res.json({ available: false, message: 'Receipt not available.' });
+    return;
+  }
+
+  const configuredUc =
+    typeof order.receipt_uc_amount === 'number' && order.receipt_uc_amount > 0
+      ? order.receipt_uc_amount
+      : 0;
+  const ucAmount = configuredUc || parseUcAmountFromPackageName(order.package_name || '');
+  const gameTitle = String(order.receipt_game_title || 'PUBG MOBILE').trim() || 'PUBG MOBILE';
+  const receiptProductLabel =
+    String(order.receipt_product_name || '').trim() || order.package_name || '';
+  const vipPoints =
+    typeof order.receipt_vip_points === 'number' && order.receipt_vip_points > 0
+      ? Math.floor(order.receipt_vip_points)
+      : null;
+
+  res.json({
+    available: true,
+    receipt: {
+      type: receiptType,
+      orderNumber: meta.receiptOrderNumber,
+      completedAt: meta.completedAt,
+      playerId,
+      playerName,
+      packageName: receiptProductLabel,
+      ucAmount,
+      gameTitle,
+      vipPoints,
+    },
+  });
 });
