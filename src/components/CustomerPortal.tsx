@@ -18,16 +18,20 @@ import {
   User,
   X,
 } from 'lucide-react';
-import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../lib/api';
+import { apiFetch, ApiError, apiUrl, formatPkr, formatTimestamp } from '../lib/api';
+import { filterValidRedeemCodes } from '../lib/deliveryCodes';
 import {
   fetchPublicManualNotices,
   getPausedNoticeForPack,
 } from '../lib/noticeUtils';
+import { clearAllRecentPlayers } from '../lib/recentPlayers';
+import { buildWhatsAppSupportUrl } from '../lib/supportPrefill';
 import type {
   CartItem,
   CustomerOrder,
   CustomerPackage,
   CustomerSessionUser,
+  DeliveryEtaItem,
   DynamicCategoryGroup,
   OrderMessage,
   PaymentMethodRecord,
@@ -146,6 +150,8 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const [uploadingScreenshot, setUploadingScreenshot] = useState(false);
   const [submittingBilling, setSubmittingBilling] = useState(false);
   const billingReqIdRef = useRef<string>(generateReqId());
+  const uploadBusyRef = useRef(false);
+  const submittingBillingRef = useRef(false);
 
   // Password Change State
   const [currentPassword, setCurrentPassword] = useState('');
@@ -210,7 +216,14 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
         apiFetch<{ paymentMethods: PaymentMethodRecord[] }>('/api/v1/customer/payment-methods'),
         fetchPublicManualNotices(),
       ]);
-      setCategoryGroups(pkgRes.categories || []);
+      setCategoryGroups(
+        (pkgRes.categories || []).map((group) => ({
+          ...group,
+          items: (group.items || []).filter(
+            (item) => item.visibilityMode !== 'ADMIN_ONLY_TEMP'
+          ),
+        }))
+      );
       setOrders(ordRes.orders || []);
       setTransactions(txRes.transactions || []);
       setManualNotices(noticeRes);
@@ -229,6 +242,28 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   useEffect(() => {
     loadPortalData();
   }, [loadPortalData]);
+
+  const [etaByPackageId, setEtaByPackageId] = useState<Record<string, DeliveryEtaItem>>({});
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(apiUrl('/api/v1/public/delivery-etas'))
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.items)) return;
+        const map: Record<string, DeliveryEtaItem> = {};
+        for (const item of data.items) {
+          if (item && typeof item.packageId === 'string') {
+            map[item.packageId] = item;
+          }
+        }
+        setEtaByPackageId(map);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Keep manual notices fresh for already-open customer tabs without full reload
   useEffect(() => {
@@ -252,37 +287,74 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     };
   }, []);
 
-  // Gently auto-refresh orders while any order is still in progress
+  // Keep wallet balance, orders, and transactions fresh on focus and while any order or deposit is pending
   const ordersSnapshotRef = useRef<string>('');
+  const txSnapshotRef = useRef<string>('');
   useEffect(() => {
-    const hasPending = orders.some(
+    const orderSnap = orders
+      .map((o) => `${o.id}:${o.orderStatus}:${o.paymentStatus}:${o.refundStatus || ''}:${o.refundedUsd || 0}`)
+      .join('|');
+    const txSnap = transactions
+      .map((t) => `${t.id}:${t.status}:${t.amount}`)
+      .join('|');
+    ordersSnapshotRef.current = orderSnap;
+    txSnapshotRef.current = txSnap;
+
+    const hasPendingOrder = orders.some(
       (o) =>
         o.orderStatus === 'PENDING_PAYMENT' ||
         o.orderStatus === 'QUEUED' ||
         o.orderStatus === 'MANUAL_PROCESSING'
     );
-    ordersSnapshotRef.current = orders.map((o) => `${o.id}:${o.orderStatus}:${o.paymentStatus}`).join('|');
-    if (!hasPending) return;
+    const hasPendingTx = transactions.some((t) => t.status === 'PENDING_VERIFICATION');
 
-    const timer = window.setInterval(async () => {
+    let cancelled = false;
+    const syncState = async (forceSession = false) => {
+      if (cancelled || document.hidden) return;
       try {
-        const res = await apiFetch<{ orders: CustomerOrder[] }>('/api/v1/customer/orders');
-        const nextOrders = res.orders || [];
-        const nextSnap = nextOrders.map((o) => `${o.id}:${o.orderStatus}:${o.paymentStatus}`).join('|');
-        if (nextSnap !== ordersSnapshotRef.current) {
-          setOrders(nextOrders);
+        const [ordRes, txRes] = await Promise.all([
+          apiFetch<{ orders: CustomerOrder[] }>('/api/v1/customer/orders'),
+          apiFetch<{ transactions: WalletTransaction[] }>('/api/v1/customer/wallet/transactions'),
+        ]);
+        if (cancelled) return;
+        const nextOrders = ordRes.orders || [];
+        const nextTxs = txRes.transactions || [];
+        const nextOrderSnap = nextOrders
+          .map((o) => `${o.id}:${o.orderStatus}:${o.paymentStatus}:${o.refundStatus || ''}:${o.refundedUsd || 0}`)
+          .join('|');
+        const nextTxSnap = nextTxs
+          .map((t) => `${t.id}:${t.status}:${t.amount}`)
+          .join('|');
+        const changed = nextOrderSnap !== ordersSnapshotRef.current || nextTxSnap !== txSnapshotRef.current;
+        if (nextOrderSnap !== ordersSnapshotRef.current) setOrders(nextOrders);
+        if (nextTxSnap !== txSnapshotRef.current) setTransactions(nextTxs);
+        if (changed || forceSession) {
           onRefreshSession().catch(() => {});
-          apiFetch<{ transactions: WalletTransaction[] }>('/api/v1/customer/wallet/transactions')
-            .then((txRes) => setTransactions(txRes.transactions || []))
-            .catch(() => {});
         }
       } catch {
-        // Silent retry on next interval
+        // Silent retry on next interval / focus
       }
-    }, 8000);
+    };
 
-    return () => window.clearInterval(timer);
-  }, [orders, onRefreshSession]);
+    const onFocus = () => void syncState(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void syncState(true);
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    const timer =
+      hasPendingOrder || hasPendingTx
+        ? window.setInterval(() => void syncState(false), 8000)
+        : null;
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [orders, transactions, onRefreshSession]);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatMessagesSnapRef = useRef<string>('');
@@ -580,7 +652,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   ) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file) return;
+    if (!file || uploadBusyRef.current) return;
     if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
       notify('error', 'Upload a PNG, JPG, WebP, or GIF screenshot.');
       return;
@@ -589,12 +661,24 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       notify('error', 'Screenshot must be smaller than 2.5 MB.');
       return;
     }
+    uploadBusyRef.current = true;
+    setBusy(true);
     const reader = new FileReader();
+    reader.onerror = () => {
+      uploadBusyRef.current = false;
+      setBusy(false);
+      notify('error', 'Could not read the selected image file. Please try again.');
+    };
+    reader.onabort = () => {
+      uploadBusyRef.current = false;
+      setBusy(false);
+    };
     reader.onload = async () => {
-      if (typeof reader.result !== 'string') return;
-      setBusy(true);
       try {
-        const res = await apiFetch<{ url: string }>('/api/v1/customer/upload-screenshot', {
+        if (typeof reader.result !== 'string') {
+          throw new Error('Could not read the selected image file.');
+        }
+        const res = await apiFetch<{ url: string; warning?: string }>('/api/v1/customer/upload-screenshot', {
           method: 'POST',
           body: JSON.stringify({
             dataUrl: reader.result,
@@ -606,10 +690,17 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       } catch (err) {
         notify('error', err instanceof ApiError ? err.message : 'Could not upload screenshot.');
       } finally {
+        uploadBusyRef.current = false;
         setBusy(false);
       }
     };
-    reader.readAsDataURL(file);
+    try {
+      reader.readAsDataURL(file);
+    } catch {
+      uploadBusyRef.current = false;
+      setBusy(false);
+      notify('error', 'Could not read the selected image file. Please try again.');
+    }
   }
 
   function handleScreenshotUpload(e: ChangeEvent<HTMLInputElement>) {
@@ -618,6 +709,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
   async function handleBillingSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submittingBillingRef.current || uploadingScreenshot) return;
     const num = Number(amountInput);
     if (!Number.isFinite(num) || num <= 0) {
       notify('error', 'Enter a valid payment amount in PKR.');
@@ -629,6 +721,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     }
     const chosenMethod = paymentMethods.find((m) => m.id === selectedPaymentMethodId);
     const minorUnits = Math.round(num * 100);
+    submittingBillingRef.current = true;
     setSubmittingBilling(true);
     try {
       const endpoint =
@@ -649,7 +742,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
       setAmountInput('');
       setScreenshotUrl('');
       billingReqIdRef.current = generateReqId();
-      await loadPortalData();
+      await Promise.all([loadPortalData(), onRefreshSession().catch(() => {})]);
       notify(
         'success',
         user.customerType === 'REGULAR'
@@ -659,6 +752,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
     } catch (err) {
       notify('error', err instanceof ApiError ? err.message : 'Submission failed.');
     } finally {
+      submittingBillingRef.current = false;
       setSubmittingBilling(false);
     }
   }
@@ -692,7 +786,7 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
   const availableCredit = Math.max(0, user.creditLimit - user.unpaidLedgerBalance);
 
   return (
-    <div className="min-h-screen bg-[#0B0C0E] text-[#FAFAFA] flex flex-col overflow-x-hidden">
+    <div className="min-h-screen bg-[#0B0C0E] text-[#FAFAFA] flex flex-col overflow-x-clip">
       {/* Compact minimal header on mobile (h-12), 3-zone top bar on desktop (h-14) */}
       <header className="sticky top-0 z-30 h-12 md:h-14 bg-[#0B0C0E]/95 backdrop-blur border-b border-[#22242A]">
         <div className="max-w-[1200px] h-full mx-auto px-3.5 md:px-6 flex items-center justify-between gap-3">
@@ -741,7 +835,10 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
             </div>
             <button
               type="button"
-              onClick={onLogout}
+              onClick={() => {
+                clearAllRecentPlayers();
+                void onLogout();
+              }}
               aria-label="Sign out"
               className="h-8 w-8 md:w-auto md:px-2.5 text-[12px] text-[#A1A1AA] hover:text-[#FAFAFA] border border-[#22242A] rounded-[4px] inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
             >
@@ -1054,9 +1151,9 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                         </td>
                         <td className="py-3 px-3">
                           <div className="font-medium">{dedupeProductLabel(ord.packageName)}</div>
-                          {ord.deliveryCodes.length > 0 && (
+                          {filterValidRedeemCodes(ord.deliveryCodes).length > 0 && (
                             <div className="mt-1 space-y-1">
-                              {ord.deliveryCodes.map((code, idx) => (
+                              {filterValidRedeemCodes(ord.deliveryCodes).map((code, idx) => (
                                 <button
                                   key={idx}
                                   type="button"
@@ -1086,11 +1183,15 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           {formatPkr(ord.unitPriceSnapshot)}
-                          {ord.refundedUsd > 0 && (
-                            <div className="text-[11px] text-[#FBBF24]">
+                          {ord.refundStatus === 'NEEDS_MANUAL_CHECK' ? (
+                            <div className="text-[11px] text-[#F87171]">
+                              Refund pending check
+                            </div>
+                          ) : ord.refundedUsd > 0 ? (
+                            <div className="text-[11px] text-[#4ADE80]">
                               Refunded {formatPkr(ord.refundedUsd)}
                             </div>
-                          )}
+                          ) : null}
                         </td>
                         <td className="py-3 px-3">
                           <StatusTag
@@ -1112,12 +1213,44 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                         </td>
                         <td className="py-3 px-3">
                           <StatusTag
-                            label={formatLabel(ord.orderStatus)}
+                            label={
+                              ord.orderStatus === 'HELD_REVIEW'
+                                ? 'Held — Manual Check'
+                                : formatLabel(ord.orderStatus)
+                            }
                             tone={orderStatusTone(ord.orderStatus)}
                           />
+                          {ord.orderStatus === 'CANCELLED' && (
+                            <div className="mt-1 space-y-0.5 text-[11px] max-w-[200px]">
+                              {ord.cancelReason && (
+                                <div className="text-[#FCA5A5] leading-snug">{ord.cancelReason}</div>
+                              )}
+                              <div className="text-[#8E929E] leading-snug">
+                                {ord.refundStatus === 'NEEDS_MANUAL_CHECK'
+                                  ? 'Refund is being checked manually.'
+                                  : ord.refundedUsd > 0
+                                    ? ord.paymentMethod === 'CREDIT_LEDGER'
+                                      ? `${formatPkr(ord.refundedUsd)} released from unpaid balance.`
+                                      : `${formatPkr(ord.refundedUsd)} refunded to wallet.`
+                                    : ord.paymentStatus === 'REJECTED'
+                                      ? 'No balance was deducted.'
+                                      : 'Balance release updated.'}
+                              </div>
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 font-mono text-[12px] text-[#71717A] tabular-nums whitespace-nowrap">
-                          {formatTimestamp(ord.createdAt)}
+                          <div>{formatTimestamp(ord.createdAt)}</div>
+                          {ord.orderStatus === 'COMPLETED' &&
+                            typeof ord.durationSeconds === 'number' &&
+                            ord.durationSeconds >= 0 && (
+                              <div className="text-[10.5px] text-[#4ADE80]">
+                                Done in{' '}
+                                {ord.durationSeconds < 60
+                                  ? `${ord.durationSeconds}s`
+                                  : `${Math.floor(ord.durationSeconds / 60)}m ${ord.durationSeconds % 60}s`}
+                              </div>
+                            )}
                         </td>
                         <td className="py-3 px-4 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
@@ -1175,17 +1308,31 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                           </div>
                           <div className="text-[11px] font-mono text-[#8E929E] mt-0.5">
                             {ord.orderCode} · {formatTimestamp(ord.createdAt)}
+                            {ord.orderStatus === 'COMPLETED' &&
+                              typeof ord.durationSeconds === 'number' &&
+                              ord.durationSeconds >= 0 && (
+                                <span className="text-[#4ADE80] ml-1.5">
+                                  · Done in{' '}
+                                  {ord.durationSeconds < 60
+                                    ? `${ord.durationSeconds}s`
+                                    : `${Math.floor(ord.durationSeconds / 60)}m ${ord.durationSeconds % 60}s`}
+                                </span>
+                              )}
                           </div>
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-[13px] font-mono tabular-nums font-semibold text-[#FAFAFA]">
                             {formatPkr(ord.unitPriceSnapshot)}
                           </div>
-                          {ord.refundedUsd > 0 && (
-                            <div className="text-[10.5px] font-mono text-[#FBBF24]">
-                              Refund {formatPkr(ord.refundedUsd)}
+                          {ord.refundStatus === 'NEEDS_MANUAL_CHECK' ? (
+                            <div className="text-[10.5px] font-mono text-[#F87171]">
+                              Refund check pending
                             </div>
-                          )}
+                          ) : ord.refundedUsd > 0 ? (
+                            <div className="text-[10.5px] font-mono text-[#4ADE80]">
+                              Refunded {formatPkr(ord.refundedUsd)}
+                            </div>
+                          ) : null}
                         </div>
                       </div>
 
@@ -1206,15 +1353,38 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                         </div>
                         <div className="flex items-center gap-1.5">
                           <StatusTag
-                            label={formatLabel(ord.orderStatus)}
+                            label={
+                              ord.orderStatus === 'HELD_REVIEW'
+                                ? 'Held — Manual Check'
+                                : formatLabel(ord.orderStatus)
+                            }
                             tone={orderStatusTone(ord.orderStatus)}
                           />
                         </div>
                       </div>
 
-                      {ord.deliveryCodes.length > 0 && (
+                      {ord.orderStatus === 'CANCELLED' && (
+                        <div className="px-2.5 py-2 rounded-[4px] border border-[#EF4444]/35 bg-[#EF4444]/10 text-[11.5px] space-y-0.5">
+                          <div className="font-medium text-[#FCA5A5]">
+                            {ord.cancelReason || 'Order was cancelled.'}
+                          </div>
+                          <div className="text-[#D4D6DC]/85">
+                            {ord.refundStatus === 'NEEDS_MANUAL_CHECK'
+                              ? 'Refund is being checked manually.'
+                              : ord.refundedUsd > 0
+                                ? ord.paymentMethod === 'CREDIT_LEDGER'
+                                  ? `${formatPkr(ord.refundedUsd)} released from your unpaid balance.`
+                                  : `${formatPkr(ord.refundedUsd)} refunded to your wallet.`
+                                : ord.paymentStatus === 'REJECTED'
+                                  ? 'No balance was deducted.'
+                                  : 'Balance release updated.'}
+                          </div>
+                        </div>
+                      )}
+
+                      {filterValidRedeemCodes(ord.deliveryCodes).length > 0 && (
                         <div className="bg-[#0B0C0E] border border-[#22242A] rounded-[4px] p-2 space-y-1">
-                          {ord.deliveryCodes.map((code, idx) => (
+                          {filterValidRedeemCodes(ord.deliveryCodes).map((code, idx) => (
                             <button
                               key={idx}
                               type="button"
@@ -1609,11 +1779,11 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
 
       <CustomerOrderModal
         open={Boolean(selectedPkg)}
-        mode="customer"
         pkg={selectedPkg}
         user={user}
         paymentMethods={paymentMethods}
         manualNotices={manualNotices}
+        etaByPackageId={etaByPackageId}
         checkoutFocusCart={checkoutFocusCart}
         cartUniqueIds={cartUniqueIds}
         totalCartOrders={totalCartOrders}
@@ -1638,6 +1808,26 @@ export function CustomerPortal({ user, onRefreshSession, onLogout }: CustomerPor
                 <div className="text-[12px] text-[#71717A]">
                   {chatOrder.packageName} · {formatLabel(chatOrder.orderStatus)}
                 </div>
+                {(() => {
+                  const supUrl = buildWhatsAppSupportUrl(
+                    import.meta.env.VITE_SUPPORT_WHATSAPP,
+                    {
+                      orderCode: chatOrder.orderCode,
+                      status: chatOrder.orderStatus,
+                      reason: 'ORDER_HELP',
+                    }
+                  );
+                  return supUrl ? (
+                    <a
+                      href={supUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] text-[#4ADE80] hover:underline inline-block mt-0.5"
+                    >
+                      Need help? Contact WhatsApp support
+                    </a>
+                  ) : null;
+                })()}
               </div>
               <button
                 type="button"

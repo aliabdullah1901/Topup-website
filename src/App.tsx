@@ -5,6 +5,7 @@ import { HiddenAdminModal } from './components/HiddenAdminModal';
 import { LoginGate } from './components/LoginGate';
 import { BrandedWakeScreen, ServerWakeBanner } from './components/ServerWakeBanner';
 import { apiFetch, clearAuthToken, setUnauthorizedHandler } from './lib/api';
+import { clearAllRecentPlayers } from './lib/recentPlayers';
 import { ensureBackendAwake, useBackendWake } from './lib/wakeBackend';
 import type { AuthSession } from './types/portal';
 
@@ -116,6 +117,17 @@ export default function App() {
       // ignore
     } finally {
       clearAuthToken();
+      clearAllRecentPlayers();
+      try {
+        const cartKeys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const k = window.localStorage.key(i);
+          if (k && k.startsWith('topupstore_cart_')) cartKeys.push(k);
+        }
+        for (const k of cartKeys) window.localStorage.removeItem(k);
+      } catch {
+        // ignore storage errors
+      }
       setSession(null);
       if (window.location.pathname === ADMIN_PATH) {
         window.history.replaceState({}, document.title, '/');

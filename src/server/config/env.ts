@@ -196,6 +196,13 @@ export function getProviderKeys() {
   };
 }
 
+export function getCodeEncryptionKey(): Buffer {
+  const fileEnv = readEnvFileFresh();
+  const raw = lookupEnv(['CODE_ENCRYPTION_KEY'], fileEnv);
+  if (!raw) return env.encryptionKey;
+  return parseKeyBuffer(raw, 'encryptionKey', 'CODE_ENCRYPTION_KEY').key;
+}
+
 export function getImageKitConfig() {
   const fileEnv = readEnvFileFresh();
   return {
@@ -219,6 +226,70 @@ export function getWebshareConfig() {
       lookupEnv(['TH_PROXY_IP_PROBE_URL'], fileEnv) || 'https://api.ipify.org?format=json',
     probeTtlMs: Number.isFinite(ttlRaw) && ttlRaw >= 2000 ? Math.floor(ttlRaw) : 15000,
   };
+}
+
+let warnedLeaseClamp = false;
+
+/**
+ * Computes bounded dispatch timeout, queue lease, and per-PID cooldown settings.
+ * Enforces dispatchQueueLeaseMs >= supplierHttpTimeoutMs + 20000 so active supplier
+ * requests never lose their lease prematurely.
+ */
+export function resolveDispatchConfigValues(raw: {
+  supplierTimeoutMs?: unknown;
+  leaseMs?: unknown;
+  pidCooldownMs?: unknown;
+}): {
+  supplierHttpTimeoutMs: number;
+  dispatchQueueLeaseMs: number;
+  pidSettleCooldownMs: number;
+  leaseWasClamped: boolean;
+} {
+  const timeoutNum = Number(raw.supplierTimeoutMs);
+  const supplierHttpTimeoutMs =
+    Number.isFinite(timeoutNum) && timeoutNum > 0
+      ? Math.min(90_000, Math.max(10_000, Math.floor(timeoutNum)))
+      : 40_000;
+
+  const minLeaseMs = supplierHttpTimeoutMs + 20_000;
+  const leaseNum = Number(raw.leaseMs);
+  const hasExplicitLease = raw.leaseMs !== undefined && raw.leaseMs !== null && String(raw.leaseMs).trim() !== '' && Number.isFinite(leaseNum) && leaseNum > 0;
+  let dispatchQueueLeaseMs = hasExplicitLease ? Math.floor(leaseNum) : minLeaseMs;
+  let leaseWasClamped = false;
+  if (dispatchQueueLeaseMs < minLeaseMs) {
+    dispatchQueueLeaseMs = minLeaseMs;
+    leaseWasClamped = hasExplicitLease;
+  }
+  dispatchQueueLeaseMs = Math.min(180_000, dispatchQueueLeaseMs);
+
+  const cooldownNum = Number(raw.pidCooldownMs);
+  const pidSettleCooldownMs =
+    Number.isFinite(cooldownNum) && cooldownNum >= 0
+      ? Math.min(15_000, Math.max(500, Math.floor(cooldownNum)))
+      : 2_000;
+
+  return {
+    supplierHttpTimeoutMs,
+    dispatchQueueLeaseMs,
+    pidSettleCooldownMs,
+    leaseWasClamped,
+  };
+}
+
+export function getDispatchConfig() {
+  const fileEnv = readEnvFileFresh();
+  const cfg = resolveDispatchConfigValues({
+    supplierTimeoutMs: lookupEnv(['SUPPLIER_HTTP_TIMEOUT_MS'], fileEnv),
+    leaseMs: lookupEnv(['DISPATCH_QUEUE_LEASE_MS'], fileEnv),
+    pidCooldownMs: lookupEnv(['PID_SETTLE_COOLDOWN_MS'], fileEnv),
+  });
+  if (cfg.leaseWasClamped && !warnedLeaseClamp) {
+    warnedLeaseClamp = true;
+    console.warn(
+      `[config] DISPATCH_QUEUE_LEASE_MS was below SUPPLIER_HTTP_TIMEOUT_MS + 20000; clamped to ${cfg.dispatchQueueLeaseMs}ms.`
+    );
+  }
+  return cfg;
 }
 
 function stripOuterQuotes(value: string): string {
@@ -303,6 +374,52 @@ export function getVapidConfig() {
     configured: error === null,
     error,
   };
+}
+
+const ALLOWED_DISCORD_WEBHOOK_HOSTS = new Set([
+  'discord.com',
+  'discordapp.com',
+  'ptb.discord.com',
+  'canary.discord.com',
+]);
+
+export function getDiscordWebhookConfig() {
+  const fileEnv = readEnvFileFresh();
+  const webhookUrl = stripOuterQuotes(lookupEnv(['DISCORD_WEBHOOK_URL'], fileEnv)).trim();
+
+  if (!webhookUrl) {
+    return {
+      enabled: false,
+      webhookUrl: '',
+      error: 'DISCORD_WEBHOOK_URL is not set on the server.',
+    };
+  }
+
+  try {
+    const parsed = new URL(webhookUrl);
+    if (
+      parsed.protocol !== 'https:' ||
+      !ALLOWED_DISCORD_WEBHOOK_HOSTS.has(parsed.hostname.toLowerCase()) ||
+      !/^\/api\/(?:v\d+\/)?webhooks\/[^/]+\/[^/]+/.test(parsed.pathname)
+    ) {
+      return {
+        enabled: false,
+        webhookUrl: '',
+        error: 'DISCORD_WEBHOOK_URL format is invalid (expected an https://discord.com/api/webhooks/... URL).',
+      };
+    }
+    return {
+      enabled: true,
+      webhookUrl: parsed.toString(),
+      error: null,
+    };
+  } catch {
+    return {
+      enabled: false,
+      webhookUrl: '',
+      error: 'DISCORD_WEBHOOK_URL is not a valid URL.',
+    };
+  }
 }
 
 const initialKeys = getProviderKeys();

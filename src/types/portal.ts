@@ -18,7 +18,14 @@ export type RoutingMode =
 
 export type PaymentMethod = 'CREDIT_LEDGER' | 'WALLET_BALANCE' | 'DIRECT_PAYMENT_VERIFY';
 export type PaymentStatus = 'APPROVED' | 'PENDING_VERIFICATION' | 'REJECTED';
-export type OrderStatus = 'PENDING_PAYMENT' | 'QUEUED' | 'MANUAL_PROCESSING' | 'COMPLETED' | 'CANCELLED';
+export type OrderStatus =
+  | 'PENDING_PAYMENT'
+  | 'QUEUED'
+  | 'MANUAL_PROCESSING'
+  | 'HELD_REVIEW'
+  | 'COMPLETED'
+  | 'CANCELLED';
+export type RefundStatus = 'NOT_REFUNDED' | 'REFUNDED' | 'NEEDS_MANUAL_CHECK';
 
 export interface CustomerSessionUser {
   id: string;
@@ -81,6 +88,14 @@ export interface CustomerPackage {
   receiptProductName?: string;
   receiptVipPoints?: number | null;
   notes: string;
+  speedBadge?: 'INSTANT' | 'ECONOMY' | 'MANUAL' | null;
+  tempRemoved?: boolean;
+  tempRemovedReason?: string | null;
+  tempRemovedUntil?: string | null;
+  tempRemovedAt?: string | null;
+  tempRemovedBy?: string | null;
+  visibilityMode?: 'PUBLIC' | 'ADMIN_ONLY_TEMP';
+  autoHiddenByLowBalance?: boolean;
   updatedAt: string;
 }
 
@@ -206,11 +221,21 @@ export interface CustomerOrder {
   screenshotUrl?: string | null;
   paymentStatus: PaymentStatus;
   orderStatus: OrderStatus;
+  queueState?: string | null;
+  queueSeq?: number | null;
+  reviewReason?: string | null;
   refundedUsd: number;
+  refundedAt?: string | null;
+  refundTxId?: string | null;
+  refundStatus?: RefundStatus;
   deliveryCodes: string[];
   receiptType?: ProductReceiptType;
   isBulkOrder?: boolean;
   completedAt?: string | null;
+  durationSeconds?: number | null;
+  cancelledAt?: string | null;
+  cancelSource?: 'admin' | 'provider' | 'system' | null;
+  cancelReason?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -298,6 +323,23 @@ export interface WalletTransaction {
   updatedAt: string;
 }
 
+export interface WalletAuditLogEntry {
+  id: string;
+  customerId: string;
+  orderId: string | null;
+  orderCode: string | null;
+  txId: string | null;
+  eventType: 'DEPOSIT_APPROVED' | 'ORDER_REFUND' | 'ADMIN_ADJUSTMENT';
+  direction: 'CREDIT' | 'DEBIT';
+  amountMinor: number;
+  amountPkr: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  reason: string;
+  actorId: string;
+  createdAt: string;
+}
+
 export interface PendingTopup {
   id: string;
   customerId: string;
@@ -337,6 +379,27 @@ export interface OrderMessage {
   createdAt: string;
 }
 
+export interface WalletIntegritySummary {
+  customerId: string;
+  customerType: CustomerType;
+  hasSnapshot: boolean;
+  isHealthy: boolean;
+  hmacValid: boolean;
+  reason: 'OK' | 'MISSING_SNAPSHOT' | 'HMAC_MISMATCH' | 'WALLET_BALANCE_DRIFT' | 'UNPAID_DRIFT' | 'LIMIT_DRIFT';
+  liveWalletMinor: number;
+  snapshotWalletMinor: number | null;
+  walletDriftMinor: number | null;
+  liveUnpaidMinor: number;
+  snapshotUnpaidMinor: number | null;
+  unpaidGapMinor: number | null;
+  liveCreditLimitMinor: number;
+  snapshotCreditLimitMinor: number | null;
+  creditLimitDriftMinor: number | null;
+  integrityVersion: number;
+  walletVersion: number;
+  snapshotUpdatedAt: string | null;
+}
+
 export interface CustomerRecord {
   id: string;
   displayName: string;
@@ -350,6 +413,7 @@ export interface CustomerRecord {
   inviteVerified: boolean;
   inviteExpiresAt: string | null;
   createdAt: string;
+  integrity?: WalletIntegritySummary;
 }
 
 export interface AuditLogEntry {
@@ -367,33 +431,49 @@ export interface ProviderBalances {
   ragner: {
     configured: boolean;
     balance: string | null;
+    balanceUsd?: number | null;
     balanceCents: number | null;
+    balancePkr?: number | null;
     lowBalance: boolean;
     currency: string;
     username: string | null;
     userId: number | null;
     webhookSecretExists: boolean;
+    syncStatus?: 'ok' | 'error';
+    lastSyncedAt?: string | null;
+    lastError?: string | null;
     error: string | null;
   };
   th: {
     configured: boolean;
     balanceUsd: number | null;
     balanceCents: number | null;
+    balancePkr?: number | null;
     lowBalance: boolean;
     currency: string;
     ip: string | null;
+    syncStatus?: 'ok' | 'error';
+    lastSyncedAt?: string | null;
+    lastError?: string | null;
     error: string | null;
   };
   gorib: {
     configured: boolean;
     balanceUsd: number | null;
     balanceCents: number | null;
+    balancePkr?: number | null;
     lowBalance: boolean;
     currency: string;
     accountName: string | null;
     apiKeyHint: string | null;
+    syncStatus?: 'ok' | 'error';
+    lastSyncedAt?: string | null;
+    lastError?: string | null;
     error: string | null;
   };
+  usdToPkrRate?: number;
+  totalAvailableUsd?: number;
+  totalAvailablePkr?: number;
   lowBalanceWarnCents: number;
   syncStatus: Record<
     string,
@@ -526,54 +606,71 @@ export interface ProfitSummaryResponse {
   generatedAt: string;
 }
 
-export interface NetWorthSnapshotRecord {
+export type ApiSpendProvider = 'RAGNER' | 'GORIB' | 'TH_GAMERS';
+export type ApiSpendKind = 'DISPATCH' | 'REFUND' | 'RECONCILE' | 'DIFF_ALLOCATION' | 'TOP_UP';
+export type ApiSpendCostSource = 'supplier_response' | 'balance_diff' | 'pack_snapshot' | 'manual_entry';
+export type ApiSpendUsageCategory =
+  | 'MANUAL_ORDER'
+  | 'RETRY_OR_CONFLICT'
+  | 'FEE_OR_SLIPPAGE'
+  | 'EXTERNAL_TRANSFER'
+  | 'OTHER';
+export type ApiSpendRange = 'today' | '7d' | '30d' | 'all';
+
+export interface ApiSpendEntryRecord {
   id: string;
-  eventType:
-    | 'BASELINE'
-    | 'USDT_CONVERSION'
-    | 'CASH_ADJUSTMENT'
-    | 'DEPOSIT_IN'
-    | 'ORDER_PAYMENT_IN'
-    | 'DIRECT_ORDER_IN'
-    | 'REFUND_OUT';
-  binanceUsdt: number;
-  cashLedgerPkr: number;
-  otherPkr: number;
-  usdToPkrRate: number;
-  binancePkr: number;
-  totalPkr: number;
-  totalUsdtEquivalent: number;
-  effectiveRate: number | null;
-  deltaPkr: number;
-  pkrAmount: number | null;
-  usdtAmount: number | null;
+  provider: ApiSpendProvider;
+  orderId: string | null;
+  orderRef: string;
+  itemId: string | null;
+  kind: ApiSpendKind;
+  costSource: ApiSpendCostSource;
+  amountUsd: number;
+  ratePkrPerUsd?: number | null;
+  balanceBeforeUsd: number | null;
+  balanceAfterUsd: number | null;
+  varianceUsd: number | null;
+  usageCategory: ApiSpendUsageCategory | null;
   note: string;
   actorId: string;
   createdAt: string;
 }
 
-export interface ApiBalanceBreakdown {
-  ragner: number | null;
-  th: number | null;
-  gorib: number | null;
+export interface ProviderSpendSnapshot {
+  provider: ApiSpendProvider;
+  latestBalanceUsd: number | null;
+  lastCheckedAt: string | null;
+  balanceSource?: 'checkpoint' | 'live' | 'ledger' | 'none';
+  checkpointId: string | null;
+  checkpointBalanceUsd: number | null;
+  checkpointAt: string | null;
+  loggedSpendSinceCheckpointUsd: number;
+  topUpSinceCheckpointUsd?: number;
+  allocatedDiffSinceCheckpointUsd: number;
+  expectedBalanceUsd: number | null;
+  rawVarianceUsd: number | null;
+  varianceUsd: number | null;
+  periodSpendUsd: number;
+  periodRefundUsd: number;
+  periodTopUpUsd?: number;
+  periodEntryCount: number;
+  trackedBalanceUsd?: number | null;
+  avgRatePkrPerUsd: number | null;
+  lastTopUpRatePkr: number | null;
+  lastTopUpAt: string | null;
 }
 
-export interface NetWorthSummary {
-  apiUsdtBalance: number;
-  apiUsdtPkr: number;
-  apiBalanceAvailable: boolean;
-  apiBalanceBreakdown: ApiBalanceBreakdown;
-  binanceUsdt: number;
-  cashLedgerPkr: number;
-  otherPkr: number;
-  usdToPkrRate: number;
-  binancePkr: number;
-  totalPkr: number;
-  totalUsdtEquivalent: number;
-  deltaFromLastSnapshotPkr: number;
-  baselineSetAt: string | null;
-  updatedAt: string;
-  recentSnapshots: NetWorthSnapshotRecord[];
+export interface ApiSpendSummaryResponse {
+  range: ApiSpendRange;
+  providerFilter: ApiSpendProvider | 'ALL';
+  totalSpendUsd: number;
+  totalRefundUsd: number;
+  netSpendUsd: number;
+  totalAllocatedDiffUsd: number;
+  totalVarianceUsd: number;
+  providers: ProviderSpendSnapshot[];
+  entries: ApiSpendEntryRecord[];
+  generatedAt: string;
 }
 
 export interface RecentProofItem {
@@ -613,3 +710,100 @@ export interface PublicManualNoticesResponse {
   items: ManualNoticeItem[];
   updatedAt: string;
 }
+
+export interface DeliveryEtaItem {
+  packKey: string;
+  packageId?: string;
+  medianSeconds: number | null;
+  etaLabel?: string | null;
+  sampleSize: number;
+  window: '24h' | '7d';
+}
+
+export interface PublicDeliveryEtasResponse {
+  items: DeliveryEtaItem[];
+  minSampleSize: number;
+  updatedAt: string;
+}
+
+export interface DailyPackCount {
+  packKey: string;
+  packLabel: string;
+  count: number;
+}
+
+export interface PublicDailyStatsResponse {
+  dateKey: string;
+  completedToday: number;
+  packsToday: DailyPackCount[];
+  updatedAt: string;
+}
+
+export interface GuestOrderLookupResponse {
+  orderCode: string;
+  packLabel: string;
+  maskedStatus: string;
+  relativeTime: string;
+  durationSeconds?: number | null;
+}
+
+export interface SocialReportResponse {
+  isFirstReport: boolean;
+  lastReportAt: string | null;
+  savedCheckpointAt?: string | null;
+  effectiveFrom?: string | null;
+  effectiveTo?: string;
+  usingOverride?: boolean;
+  generatedAt: string;
+  periodLabel: string;
+  cumulativeCompleted: number;
+  activeDaysCount: number;
+  cumulativeByPack: DailyPackCount[];
+  dailyBreakdown: Array<{ dateKey: string; count: number }>;
+  deltaCompleted: number;
+  deltaByPack: DailyPackCount[];
+  canUndo: boolean;
+  historyCount: number;
+}
+
+export interface ApiUsagePackTotal {
+  packageId: string;
+  packageName: string;
+  orderCount: number;
+  totalSpendUsd: number;
+  totalSpendPkr: number;
+}
+
+export interface ApiUsageProviderSummary {
+  provider: ApiSpendProvider;
+  orderCount: number;
+  totalSpendUsd: number;
+  totalSpendPkr: number;
+  packs: ApiUsagePackTotal[];
+}
+
+export interface ApiUsageSummaryResponse {
+  range: ApiSpendRange;
+  date: string | null;
+  effectiveFrom: string | null;
+  effectiveTo: string;
+  usdToPkrRate: number;
+  totalOrders: number;
+  totalSpendUsd: number;
+  totalSpendPkr: number;
+  providers: ApiUsageProviderSummary[];
+  balances: Array<{
+    provider: ApiSpendProvider;
+    configured: boolean;
+    balanceUsd: number | null;
+    balancePkr: number | null;
+    currency: string;
+    syncStatus: 'ok' | 'error';
+    lastSyncedAt: string | null;
+    lastError: string | null;
+  }>;
+  totalAvailableUsd: number;
+  totalAvailablePkr: number;
+  generatedAt: string;
+}
+

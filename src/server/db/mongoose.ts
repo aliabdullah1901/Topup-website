@@ -25,9 +25,12 @@ const customerSchema = new Schema(
     walletBalance: { type: Number, default: 0 },
     creditLimit: { type: Number, default: 0 },
     unpaidLedgerBalance: { type: Number, default: 0 },
+    walletVersion: { type: Number, default: 1 },
     inviteTokenHash: { type: String, default: null, index: true },
     inviteExpiresAt: { type: String, default: null },
     inviteVerified: { type: Boolean, default: true },
+    signupSource: { type: String, enum: ['ADMIN_CREATED', 'SELF_SERVE'], default: 'ADMIN_CREATED' },
+    emailEnc: { type: String, default: null },
     createdAt: { type: String, required: true },
   },
   { versionKey: false, _id: false }
@@ -97,6 +100,23 @@ const packageSchema = new Schema(
     profitMarginValue: { type: Number, default: null },
     roundingStep: { type: Number, default: 1 },
     notes: { type: String, default: '' },
+    tempRemoved: { type: Boolean, default: false, index: true },
+    tempRemovedReason: { type: String, default: null },
+    tempRemovedUntil: { type: String, default: null },
+    tempRemovedAt: { type: String, default: null },
+    tempRemovedBy: { type: String, default: null },
+    visibilityMode: {
+      type: String,
+      enum: ['PUBLIC', 'ADMIN_ONLY_TEMP'],
+      default: 'PUBLIC',
+      index: true,
+    },
+    autoHiddenByLowBalance: { type: Boolean, default: false },
+    speedBadge: {
+      type: String,
+      enum: ['INSTANT', 'ECONOMY', 'MANUAL', null],
+      default: null,
+    },
     updatedAt: { type: String, required: true },
   },
   { versionKey: false, _id: false }
@@ -117,6 +137,10 @@ const providerCatalogItemSchema = new Schema(
     fulfillmentType: { type: String, default: 'STANDARD' },
     regionalPricing: { type: Boolean, default: false },
     requiredFieldsJson: { type: String, default: '[]' },
+    minQuantity: { type: Number, default: 1 },
+    maxQuantity: { type: Number, default: 100 },
+    itemType: { type: String, default: 'topup' },
+    isSteamQuote: { type: Boolean, default: false },
     rawUpdatedAt: { type: String, required: true },
     syncedAt: { type: String, required: true },
   },
@@ -206,6 +230,19 @@ const orderSchema = new Schema(
     dispatchedSupplier: { type: String, default: null },
     dispatchedAt: { type: String, default: null },
     dispatchErrorCode: { type: String, default: null },
+    reviewReason: { type: String, default: null },
+    queueState: {
+      type: String,
+      enum: ['QUEUED', 'CLAIMED', 'COMPLETED', 'NEEDS_REVIEW', 'HELD_REVIEW', null],
+      default: null,
+      index: true,
+    },
+    queueSeq: { type: Number, default: null, index: true },
+    leaseOwner: { type: String, default: null },
+    leaseExpiresAt: { type: String, default: null },
+    dispatchAttempted: { type: Boolean, default: false },
+    queueBatchId: { type: String, default: null, index: true },
+    queueBatchStepIndex: { type: Number, default: 0 },
     completionSource: {
       type: String,
       enum: ['AUTO_SYNC', 'VERIFIED_VIA_SYNC', 'MANUAL_ADMIN', 'DIRECT_DISPATCH', null],
@@ -222,9 +259,24 @@ const orderSchema = new Schema(
     supplierAttempts: { type: [supplierAttemptSchema], default: [] },
     providerUsed: { type: String, default: null },
     providerOrderId: { type: String, default: null, index: true },
+    providerIdempotencyKey: { type: String, default: null, index: true },
+    providerQty: { type: Number, default: 1 },
+    providerBalanceAfterUsd: { type: Number, default: null },
+    quoteId: { type: String, default: null },
+    quoteExpiresAt: { type: String, default: null },
+    quoteUsed: { type: Boolean, default: false },
+    recipientFieldsEnc: { type: String, default: null },
     providerStatus: { type: String, default: null },
     providerCostUsd: { type: Number, default: null },
     refundedUsd: { type: Number, default: 0 },
+    refundedAt: { type: String, default: null },
+    refundTxId: { type: String, default: null, index: true },
+    refundStatus: {
+      type: String,
+      enum: ['NOT_REFUNDED', 'REFUNDED', 'NEEDS_MANUAL_CHECK'],
+      default: 'NOT_REFUNDED',
+      index: true,
+    },
     failoverAttemptsJson: { type: String, default: null },
     deliveryCodesEnc: { type: String, default: null },
     adminNotesEnc: { type: String, default: null },
@@ -240,6 +292,15 @@ const orderSchema = new Schema(
     cashLedgerCredited: { type: Boolean, default: false },
     cashLedgerRefunded: { type: Boolean, default: false },
     completedAt: { type: String, default: null },
+    durationSeconds: { type: Number, default: null },
+    cancelledAt: { type: String, default: null },
+    cancelSource: {
+      type: String,
+      enum: ['admin', 'provider', 'system', null],
+      default: null,
+    },
+    cancelReason: { type: String, default: null },
+    cancelNotifiedAt: { type: String, default: null },
     receiptOrderNumber: { type: String, default: null },
     createdAt: { type: String, required: true, index: true },
     updatedAt: { type: String, required: true },
@@ -321,6 +382,8 @@ const webhookEventSchema = new Schema(
   {
     _id: { type: String, required: true }, // eventId
     provider: { type: String, required: true },
+    payloadHash: { type: String, default: null },
+    eventTimestamp: { type: String, default: null },
     processedAt: { type: String, required: true },
   },
   { versionKey: false, _id: false }
@@ -620,6 +683,82 @@ const adminPushSubscriptionSchema = new Schema(
 );
 adminPushSubscriptionSchema.index({ endpoint: 1 }, { unique: true });
 
+const apiSpendLogSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    provider: {
+      type: String,
+      enum: ['RAGNER', 'GORIB', 'TH_GAMERS'],
+      required: true,
+      index: true,
+    },
+    orderId: { type: String, default: null },
+    orderRef: { type: String, default: '' },
+    itemId: { type: String, default: null },
+    idempotencyKey: { type: String, default: undefined },
+    kind: {
+      type: String,
+      enum: ['DISPATCH', 'REFUND', 'RECONCILE', 'DIFF_ALLOCATION', 'TOP_UP'],
+      required: true,
+    },
+    costSource: {
+      type: String,
+      enum: ['supplier_response', 'balance_diff', 'pack_snapshot', 'manual_entry'],
+      required: true,
+    },
+    amountUsd: { type: Number, required: true },
+    ratePkrPerUsd: { type: Number, default: null },
+    balanceBeforeUsd: { type: Number, default: null },
+    balanceAfterUsd: { type: Number, default: null },
+    varianceUsd: { type: Number, default: null },
+    usageCategory: {
+      type: String,
+      enum: ['MANUAL_ORDER', 'RETRY_OR_CONFLICT', 'FEE_OR_SLIPPAGE', 'EXTERNAL_TRANSFER', 'OTHER', null],
+      default: null,
+    },
+    note: { type: String, default: '' },
+    actorId: { type: String, default: 'SYSTEM' },
+    createdAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+apiSpendLogSchema.index({ provider: 1, createdAt: -1 });
+apiSpendLogSchema.index({ orderId: 1 });
+apiSpendLogSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+
+const walletAuditLogSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    customerId: { type: String, required: true, index: true },
+    orderId: { type: String, default: null, index: true },
+    orderCode: { type: String, default: null },
+    txId: { type: String, default: undefined },
+    referenceKey: { type: String, default: undefined },
+    eventType: {
+      type: String,
+      enum: ['DEPOSIT_APPROVED', 'ORDER_REFUND', 'ADMIN_ADJUSTMENT'],
+      required: true,
+      index: true,
+    },
+    direction: {
+      type: String,
+      enum: ['CREDIT', 'DEBIT'],
+      required: true,
+    },
+    amountMinor: { type: Number, required: true },
+    amountPkr: { type: Number, required: true },
+    balanceBefore: { type: Number, required: true },
+    balanceAfter: { type: Number, required: true },
+    reason: { type: String, default: '' },
+    actorId: { type: String, default: 'SYSTEM' },
+    createdAt: { type: String, required: true, index: true },
+  },
+  { versionKey: false, _id: false }
+);
+walletAuditLogSchema.index({ customerId: 1, createdAt: -1 });
+walletAuditLogSchema.index({ txId: 1 }, { unique: true, sparse: true });
+walletAuditLogSchema.index({ referenceKey: 1 }, { unique: true, sparse: true });
+
 export const RevokedSessionModel =
   mongoose.models.RevokedSession || mongoose.model('RevokedSession', revokedSessionSchema);
 export const PricingSettingsModel =
@@ -628,11 +767,141 @@ export const NetWorthStateModel =
   mongoose.models.NetWorthState || mongoose.model('NetWorthState', netWorthStateSchema);
 export const NetWorthSnapshotModel =
   mongoose.models.NetWorthSnapshot || mongoose.model('NetWorthSnapshot', netWorthSnapshotSchema);
+const providerRateStateSchema = new Schema(
+  {
+    _id: { type: String, enum: ['RAGNER', 'GORIB', 'TH_GAMERS'], required: true },
+    trackedBalanceUsd: { type: Number, default: 0 },
+    avgRatePkrPerUsd: { type: Number, default: null },
+    lastTopUpRatePkr: { type: Number, default: null },
+    lastTopUpAt: { type: String, default: null },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const counterSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    seq: { type: Number, default: 0 },
+  },
+  { versionKey: false, _id: false }
+);
+
+const dispatchQueueSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    orderId: { type: String, required: true, unique: true, index: true },
+    orderCode: { type: String, required: true, index: true },
+    idempotencyKey: { type: String, required: true, unique: true, index: true },
+    provider: {
+      type: String,
+      enum: ['RAGNER', 'GORIB', 'TH_GAMERS'],
+      required: true,
+      index: true,
+    },
+    pidKey: { type: String, default: null, index: true },
+    queueState: {
+      type: String,
+      enum: ['QUEUED', 'CLAIMED', 'COMPLETED', 'NEEDS_REVIEW', 'HELD_REVIEW'],
+      default: 'QUEUED',
+      required: true,
+      index: true,
+    },
+    queueSeq: { type: Number, required: true, index: true },
+    leaseOwner: { type: String, default: null },
+    leaseExpiresAt: { type: String, default: null },
+    dispatchAttempted: { type: Boolean, default: false, required: true },
+    batchId: { type: String, default: null, index: true },
+    batchStepIndex: { type: Number, default: 0 },
+    batchTotal: { type: Number, default: 1 },
+    lastErrorCode: { type: String, default: null },
+    reviewReason: { type: String, default: null },
+    completedAt: { type: String, default: null },
+    createdAt: { type: String, required: true, index: true },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false, collection: 'dispatch_queues' }
+);
+dispatchQueueSchema.index({ provider: 1, queueState: 1, queueSeq: 1 });
+dispatchQueueSchema.index({ provider: 1, pidKey: 1, queueState: 1, completedAt: -1 });
+dispatchQueueSchema.index({ queueState: 1, leaseExpiresAt: 1 });
+dispatchQueueSchema.index({ batchId: 1, batchStepIndex: 1 });
+// DB-enforced strict single-flight lock: at most ONE CLAIMED entry per provider at any time
+dispatchQueueSchema.index(
+  { provider: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { queueState: 'CLAIMED' },
+    name: 'uniq_single_claimed_per_provider',
+  }
+);
+
+export const CounterModel =
+  mongoose.models.Counter || mongoose.model('Counter', counterSchema);
+export const DispatchQueueModel =
+  mongoose.models.DispatchQueue || mongoose.model('DispatchQueue', dispatchQueueSchema);
+export const ApiSpendLogModel =
+  mongoose.models.ApiSpendLog || mongoose.model('ApiSpendLog', apiSpendLogSchema);
+export const ProviderRateStateModel =
+  mongoose.models.ProviderRateState ||
+  mongoose.model('ProviderRateState', providerRateStateSchema);
+export const WalletAuditLogModel =
+  mongoose.models.WalletAuditLog || mongoose.model('WalletAuditLog', walletAuditLogSchema);
+const socialReportHistoryItemSchema = new Schema(
+  {
+    checkpointAt: { type: String, default: null },
+    previousCheckpointAt: { type: String, default: null },
+    advancedAt: { type: String, default: null },
+    previousLastReportAt: { type: String, default: null },
+    actorId: { type: String, default: 'ADMIN' },
+    cumulativeCompleted: { type: Number, default: 0 },
+  },
+  { _id: false, versionKey: false }
+);
+
+const socialReportStateSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // 'default'
+    lastReportAt: { type: String, default: null },
+    reportHistory: { type: [socialReportHistoryItemSchema], default: [] },
+    updatedBy: { type: String, default: 'SYSTEM' },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
+const lowBalanceAutoHideStateSchema = new Schema(
+  {
+    _id: { type: String, required: true }, // provider code
+    isHidden: { type: Boolean, default: false },
+    autoHiddenActive: { type: Boolean, default: false },
+    thresholdUsd: { type: Number, default: 5.0 },
+    lastThresholdUsd: { type: Number, default: 5.0 },
+    resumeThresholdUsd: { type: Number, default: 7.0 },
+    lastBalanceUsd: { type: Number, default: null },
+    lastVerifiedBalanceUsd: { type: Number, default: null },
+    syncStatus: { type: String, enum: ['ok', 'error', 'unknown'], default: 'unknown' },
+    lastSyncedAt: { type: String, default: null },
+    lastCheckedAt: { type: String, default: null },
+    lastActionAt: { type: String, default: null },
+    hiddenPackageIds: { type: [String], default: [] },
+    lastError: { type: String, default: null },
+    updatedAt: { type: String, required: true },
+  },
+  { versionKey: false, _id: false }
+);
+
 export const ManualNoticesModel =
   mongoose.models.ManualNotices || mongoose.model('ManualNotices', manualNoticesSchema);
 export const AdminPushSubscriptionModel =
   mongoose.models.AdminPushSubscription ||
   mongoose.model('AdminPushSubscription', adminPushSubscriptionSchema);
+export const SocialReportStateModel =
+  mongoose.models.SocialReportState ||
+  mongoose.model('SocialReportState', socialReportStateSchema);
+export const LowBalanceAutoHideStateModel =
+  mongoose.models.LowBalanceAutoHideState ||
+  mongoose.model('LowBalanceAutoHideState', lowBalanceAutoHideStateSchema);
 
 export async function connectMongoose(uri: string): Promise<void> {
   if (mongoose.connection.readyState === 1) return;

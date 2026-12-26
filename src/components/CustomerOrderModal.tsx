@@ -12,24 +12,27 @@ import {
 } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr } from '../lib/api';
 import { getActiveNoticesForPack, getPausedNoticeForPack } from '../lib/noticeUtils';
+import {
+  clearRecentPlayersForUser,
+  loadRecentPlayers,
+  saveRecentPlayer,
+  type RecentPlayerEntry,
+} from '../lib/recentPlayers';
 import type {
-  AdminPackage,
   CustomerOrder,
   CustomerPackage,
   CustomerSessionUser,
+  DeliveryEtaItem,
   PaymentMethodRecord,
   PublicManualNoticesResponse,
 } from '../types/portal';
+import type { ExtractDedupeMode } from '../lib/playerIdExtractor';
 import { ManualNoticesBanner } from './ManualNoticesBanner';
-
-export type OrderModalMode = 'customer' | 'admin-direct';
+import { PlayerIdExtractorPanel } from './PlayerIdExtractorPanel';
 
 export interface CustomerOrderModalProps {
   open: boolean;
-  mode?: OrderModalMode;
-  pkg: CustomerPackage | AdminPackage | null;
-  /** Optional list of packs for switching product directly inside admin-direct mode. */
-  packages?: AdminPackage[];
+  pkg: CustomerPackage | null;
   onClose: () => void;
   onNotify: (tone: 'success' | 'error', text: string) => void;
 
@@ -37,6 +40,7 @@ export interface CustomerOrderModalProps {
   user?: CustomerSessionUser;
   paymentMethods?: PaymentMethodRecord[];
   manualNotices?: PublicManualNoticesResponse | null;
+  etaByPackageId?: Record<string, DeliveryEtaItem>;
   checkoutFocusCart?: boolean;
   cartUniqueIds?: string[];
   totalCartOrders?: number;
@@ -58,13 +62,6 @@ export interface CustomerOrderModalProps {
     insufficientFallback?: boolean;
     shortfallCents?: number;
   }) => Promise<void> | void;
-
-  // Admin-direct callback
-  onAdminOrderPlaced?: (
-    message: string,
-    count: number,
-    orders: Array<{ orderCode: string }>
-  ) => Promise<void> | void;
 }
 
 function generateReqId(prefix = ''): string {
@@ -88,23 +85,19 @@ function dedupeProductLabel(name: string): string {
   return out.join(' ');
 }
 
+function normalizeSubtitle(subtitle: string): string {
+  return String(subtitle || '')
+    .replace(/\bAuto Processing Recipt ava\b/gi, 'Auto Processing Receipt available')
+    .replace(/\bRecipt ava\b/gi, 'Receipt available')
+    .replace(/\bRecipt\b/gi, 'Receipt');
+}
+
 function isErrorLookupMessage(msg: string): boolean {
   return /\b(not found|invalid|unable|failed|error|unavailable|does not exist|wrong)\b/i.test(msg);
 }
 
-function parseBulkIds(text: string): string[] {
-  return Array.from(
-    new Set(
-      text
-        .split(/[\s,;]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0)
-    )
-  );
-}
-
 interface ConfirmPayload {
-  pkg: CustomerPackage | AdminPackage;
+  pkg: CustomerPackage;
   idsToSend: string[];
   isRedeem: boolean;
   quantity: number;
@@ -114,21 +107,17 @@ interface ConfirmPayload {
   paymentLabel: string;
   isDirectTransfer: boolean;
   chosenMethod?: PaymentMethodRecord;
-  adminSalePricePkr?: number;
-  adminCustomerNote?: string;
-  adminSkipWalletDeduction?: boolean;
 }
 
 export function CustomerOrderModal({
   open,
-  mode = 'customer',
   pkg,
-  packages = [],
   onClose,
   onNotify,
   user,
   paymentMethods = [],
   manualNotices = null,
+  etaByPackageId = {},
   checkoutFocusCart = false,
   cartUniqueIds = [],
   totalCartOrders = 0,
@@ -139,19 +128,12 @@ export function CustomerOrderModal({
   onAddItemsToCart,
   onUploadReceipt,
   onOrderPlaced,
-  onAdminOrderPlaced,
 }: CustomerOrderModalProps) {
-  const isAdminDirect = mode === 'admin-direct';
-
-  const [adminSelectedPkgId, setAdminSelectedPkgId] = useState<string>('');
-  const [adminSalePricePkr, setAdminSalePricePkr] = useState<string>('');
-  const [adminCustomerNote, setAdminCustomerNote] = useState<string>('');
-  const [adminSkipWalletDeduction, setAdminSkipWalletDeduction] = useState<boolean>(true);
-
   const [playerId, setPlayerId] = useState('');
   const [bulkPlayerIds, setBulkPlayerIds] = useState<string[]>(['']);
   const [bulkPasteText, setBulkPasteText] = useState('');
   const [showBulkPaste, setShowBulkPaste] = useState(false);
+  const [dedupeMode, setDedupeMode] = useState<ExtractDedupeMode>('UNIQUE');
   const [playerCheckNotes, setPlayerCheckNotes] = useState<Record<string, string>>({});
   const [playerCheckStatus, setPlayerCheckStatus] = useState<Record<string, 'ok' | 'error'>>({});
   const [checkingPlayerKey, setCheckingPlayerKey] = useState<string | null>(null);
@@ -164,31 +146,17 @@ export function CustomerOrderModal({
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [modalQty, setModalQty] = useState(1);
   const [confirmOrderPayload, setConfirmOrderPayload] = useState<ConfirmPayload | null>(null);
+  const [recentPlayers, setRecentPlayers] = useState<RecentPlayerEntry[]>([]);
 
-  const orderReqIdRef = useRef<string>(generateReqId(isAdminDirect ? 'dir' : ''));
+  const orderReqIdRef = useRef<string>(generateReqId());
   const submittingOrderRef = useRef(false);
   const checkingPlayerRef = useRef(false);
 
-  const activePkg: CustomerPackage | AdminPackage | null = useMemo(() => {
-    if (!isAdminDirect) return pkg;
-    if (adminSelectedPkgId) {
-      const fromList = packages.find((p) => p.id === adminSelectedPkgId);
-      if (fromList) return fromList;
-    }
-    return pkg || packages[0] || null;
-  }, [isAdminDirect, adminSelectedPkgId, packages, pkg]);
+  const activePkg: CustomerPackage | null = pkg;
 
-  // Reset modal form state whenever opened or target product changes from outside
+  // Reset modal form state whenever opened or target product changes
   useEffect(() => {
     if (!open) return;
-    const initialPkg = pkg || (isAdminDirect ? packages[0] || null : null);
-    setAdminSelectedPkgId(initialPkg?.id || '');
-    setAdminSalePricePkr(
-      initialPkg ? String(Number((initialPkg.price / 100).toFixed(2))) : ''
-    );
-    setAdminCustomerNote('');
-    setAdminSkipWalletDeduction(true);
-
     setModalQty(1);
     setPlayerId('');
     setBulkPlayerIds(['']);
@@ -200,26 +168,23 @@ export function CustomerOrderModal({
     setDirectScreenshotUrl('');
     setUploadingDirectScreenshot(false);
     setConfirmOrderPayload(null);
+    if (user?.id) {
+      setRecentPlayers(loadRecentPlayers(user.id));
+    } else {
+      setRecentPlayers([]);
+    }
     setSelectedPaymentMethodId((prev) =>
       prev && paymentMethods.some((m) => m.id === prev) ? prev : paymentMethods[0]?.id || ''
     );
     setPaymentMethod('WALLET_BALANCE');
-    orderReqIdRef.current = generateReqId(isAdminDirect ? 'dir' : '');
+    orderReqIdRef.current = generateReqId();
     submittingOrderRef.current = false;
-  }, [open, pkg?.id, isAdminDirect]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Keep adminSelectedPkgId synced if packages arrive asynchronously after modal opens
-  useEffect(() => {
-    if (!open || !isAdminDirect || adminSelectedPkgId || packages.length === 0) return;
-    const first = pkg || packages[0];
-    setAdminSelectedPkgId(first.id);
-    setAdminSalePricePkr(String(Number((first.price / 100).toFixed(2))));
-  }, [open, isAdminDirect, adminSelectedPkgId, packages, pkg]);
+  }, [open, pkg?.id, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const useBulkMode = Boolean(
     activePkg &&
       activePkg.requiresPlayerId !== false &&
-      (Boolean(activePkg.allowBulkIds) || isAdminDirect)
+      Boolean(activePkg.allowBulkIds)
   );
 
   const effectiveCheckoutIds = useMemo(() => {
@@ -229,48 +194,24 @@ export function CustomerOrderModal({
       const one = playerId.trim();
       return one ? [one] : [];
     }
-    return Array.from(
-      new Set(
-        [
-          ...bulkPlayerIds.map((s) => s.trim()),
-          ...parseBulkIds(bulkPasteText),
-        ].filter((s) => s.length >= 3)
-      )
-    );
-  }, [activePkg, useBulkMode, playerId, bulkPlayerIds, bulkPasteText]);
+    const listIds = bulkPlayerIds.map((s) => s.trim()).filter((s) => s.length >= 3);
+    return Array.from(new Set(listIds));
+  }, [activePkg, useBulkMode, playerId, bulkPlayerIds]);
 
-  const activeUnitPriceMinor = useMemo(() => {
-    if (!activePkg) return 0;
-    if (isAdminDirect) {
-      const custom = Number(adminSalePricePkr);
-      if (Number.isFinite(custom) && custom > 0) {
-        return Math.round(custom * 100);
-      }
-    }
-    return activePkg.price;
-  }, [activePkg, isAdminDirect, adminSalePricePkr]);
-
-  const totalModalOrders = Math.max(1, effectiveCheckoutIds.length) * modalQty;
+  const activeUnitPriceMinor = activePkg ? activePkg.price : 0;
+  const isRedeemPack = Boolean(activePkg && activePkg.requiresPlayerId === false);
+  const validIdCount = isRedeemPack ? 1 : effectiveCheckoutIds.length;
+  const totalModalOrders = Math.max(1, validIdCount) * modalQty;
   const checkoutTotalPkr = activePkg ? activeUnitPriceMinor * totalModalOrders : 0;
 
-  const adminEstProfitPkr = useMemo(() => {
-    if (!isAdminDirect || !activePkg || !('convertedCostPkr' in activePkg)) return null;
-    const cost = (activePkg as AdminPackage).convertedCostPkr;
-    const customUnit = Number(adminSalePricePkr);
-    if (typeof cost !== 'number' || !Number.isFinite(cost) || !Number.isFinite(customUnit) || customUnit <= 0) {
-      return null;
-    }
-    return (customUnit - cost) * totalModalOrders;
-  }, [isAdminDirect, activePkg, adminSalePricePkr, totalModalOrders]);
-
   const selectedPkgNotices = useMemo(
-    () => (!isAdminDirect && activePkg ? getActiveNoticesForPack(manualNotices, activePkg.id) : []),
-    [isAdminDirect, activePkg, manualNotices]
+    () => (activePkg ? getActiveNoticesForPack(manualNotices, activePkg.id) : []),
+    [activePkg, manualNotices]
   );
 
   const selectedPkgPausedNotice = useMemo(
-    () => (!isAdminDirect && activePkg ? getPausedNoticeForPack(manualNotices, activePkg.id) : null),
-    [isAdminDirect, activePkg, manualNotices]
+    () => (activePkg ? getPausedNoticeForPack(manualNotices, activePkg.id) : null),
+    [activePkg, manualNotices]
   );
 
   // Skip name check when more than 2 IDs are entered/added (+1 beyond 2) or for redeem code products
@@ -282,18 +223,8 @@ export function CustomerOrderModal({
 
   if (!open || !activePkg) return null;
 
-  function handleAdminPackageChange(nextId: string) {
-    setAdminSelectedPkgId(nextId);
-    const nextPkg = packages.find((p) => p.id === nextId);
-    if (nextPkg) {
-      setAdminSalePricePkr(String(Number((nextPkg.price / 100).toFixed(2))));
-    }
-    setPlayerCheckNotes({});
-    setPlayerCheckStatus({});
-  }
-
   function handleAddModalToCart() {
-    if (isAdminDirect || !activePkg || !onAddItemsToCart) return;
+    if (!activePkg || !onAddItemsToCart) return;
     if (selectedPkgPausedNotice) {
       onNotify('error', `${selectedPkgPausedNotice.title}: ${selectedPkgPausedNotice.message}`);
       return;
@@ -303,12 +234,7 @@ export function CustomerOrderModal({
       ? ['REDEEM_CODE']
       : useBulkMode
         ? Array.from(
-            new Set(
-              [
-                ...bulkPlayerIds.map((s) => s.trim()),
-                ...parseBulkIds(bulkPasteText),
-              ].filter((s) => s.length >= 3)
-            )
+            new Set(bulkPlayerIds.map((s) => s.trim()).filter((s) => s.length >= 3))
           )
         : playerId.trim().length >= 3
           ? [playerId.trim()]
@@ -342,33 +268,49 @@ export function CustomerOrderModal({
     );
   }
 
-  function applyBulkPasteList() {
-    const parsed = parseBulkIds(bulkPasteText);
-    if (parsed.length === 0) return;
+  function handleApplyExtractedIds(
+    extractedIds: string[],
+    _mode: ExtractDedupeMode,
+    totalAvailable: number
+  ) {
+    if (extractedIds.length === 0) return;
     const existingClean = bulkPlayerIds.map((s) => s.trim()).filter(Boolean);
-    const merged = Array.from(new Set([...existingClean, ...parsed])).slice(0, 100);
-    setBulkPlayerIds(merged.length > 0 ? merged : ['']);
+    const merged = Array.from(new Set([...existingClean, ...extractedIds]));
+    const capped = merged.slice(0, 100);
+    setBulkPlayerIds(capped.length > 0 ? capped : ['']);
     setBulkPasteText('');
-    onNotify('success', `Added ${merged.length} Player ID${merged.length === 1 ? '' : 's'} to list.`);
+    onNotify(
+      'success',
+      merged.length > 100
+        ? `Applied first 100 of ${Math.max(merged.length, totalAvailable)} Player IDs (max 100 per order).`
+        : `Applied ${extractedIds.length} Player ID${extractedIds.length === 1 ? '' : 's'} to order.`
+    );
   }
 
-  async function handleVerifyPlayer(rawId: string, key: string) {
+  async function handleVerifyPlayer(rawId: string, key: string, forceRefresh = false) {
     const clean = rawId.trim();
     if (!activePkg || clean.length < 3 || checkingPlayerRef.current || skipModalNameCheck) return;
     checkingPlayerRef.current = true;
     setCheckingPlayerKey(key);
-    const endpoint = isAdminDirect
-      ? '/api/v1/admin/validate-player'
-      : '/api/v1/customer/validate-player';
     try {
-      const res = await apiFetch<{ nickname?: string; message: string }>(endpoint, {
-        method: 'POST',
-        body: JSON.stringify({ packageId: activePkg.id, playerId: clean }),
-      });
+      const res = await apiFetch<{ nickname?: string; message: string; cached?: boolean }>(
+        '/api/v1/customer/validate-player',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            packageId: activePkg.id,
+            playerId: clean,
+            forceRefresh,
+          }),
+        }
+      );
       const msg = res.nickname ? res.nickname : res.message;
       const isErr = !res.nickname && isErrorLookupMessage(msg);
       setPlayerCheckNotes((prev) => ({ ...prev, [key]: msg }));
       setPlayerCheckStatus((prev) => ({ ...prev, [key]: isErr ? 'error' : 'ok' }));
+      if (user?.id && res.nickname && !isErr) {
+        setRecentPlayers(saveRecentPlayer(user.id, clean, res.nickname));
+      }
     } catch (err) {
       setPlayerCheckNotes((prev) => ({
         ...prev,
@@ -384,7 +326,7 @@ export function CustomerOrderModal({
   function handlePlaceOrder(e: FormEvent) {
     e.preventDefault();
     if (submittingOrderRef.current || !activePkg) return;
-    if (!isAdminDirect && selectedPkgPausedNotice) {
+    if (selectedPkgPausedNotice) {
       onNotify('error', `${selectedPkgPausedNotice.title}: ${selectedPkgPausedNotice.message}`);
       return;
     }
@@ -394,12 +336,7 @@ export function CustomerOrderModal({
       ? ['REDEEM_CODE']
       : useBulkMode
         ? Array.from(
-            new Set(
-              [
-                ...bulkPlayerIds.map((s) => s.trim()),
-                ...parseBulkIds(bulkPasteText),
-              ].filter((s) => s.length >= 3)
-            )
+            new Set(bulkPlayerIds.map((s) => s.trim()).filter((s) => s.length >= 3))
           )
         : playerId.trim().length >= 3
           ? [playerId.trim()]
@@ -415,33 +352,6 @@ export function CustomerOrderModal({
     }
     if (idsToSend.length * modalQty > 100) {
       onNotify('error', 'Maximum 100 total orders per checkout. Lower quantity or Player IDs.');
-      return;
-    }
-
-    if (isAdminDirect) {
-      const parsedSale = adminSalePricePkr.trim() ? Number(adminSalePricePkr) : undefined;
-      if (parsedSale !== undefined && (!Number.isFinite(parsedSale) || parsedSale <= 0)) {
-        onNotify('error', 'Enter a valid positive custom sale price (PKR).');
-        return;
-      }
-      const unitMinor =
-        parsedSale !== undefined ? Math.round(parsedSale * 100) : Math.round(activePkg.price);
-      setConfirmOrderPayload({
-        pkg: activePkg,
-        idsToSend,
-        isRedeem,
-        quantity: modalQty,
-        totalOrders: idsToSend.length * modalQty,
-        unitPriceMinor: unitMinor,
-        totalPkr: unitMinor * idsToSend.length * modalQty,
-        paymentLabel: adminSkipWalletDeduction
-          ? 'Admin Direct (Skip Wallet)'
-          : 'Admin Direct',
-        isDirectTransfer: false,
-        adminSalePricePkr: parsedSale !== undefined ? Number(parsedSale.toFixed(2)) : undefined,
-        adminCustomerNote: adminCustomerNote.trim() || undefined,
-        adminSkipWalletDeduction,
-      });
       return;
     }
 
@@ -485,40 +395,6 @@ export function CustomerOrderModal({
     submittingOrderRef.current = true;
     setSubmittingOrder(true);
     try {
-      if (isAdminDirect) {
-        const res = await apiFetch<{
-          ok: boolean;
-          count: number;
-          orders: Array<{ orderCode: string }>;
-        }>('/api/v1/admin/orders/direct', {
-          method: 'POST',
-          body: JSON.stringify({
-            packageId: payload.pkg.id,
-            playerId: payload.idsToSend.length === 1 ? payload.idsToSend[0] : '',
-            playerIds: payload.idsToSend.length > 1 ? payload.idsToSend : undefined,
-            quantity: payload.quantity,
-            salePricePkr: payload.adminSalePricePkr,
-            directCustomerNote: payload.adminCustomerNote || 'Direct Customer',
-            skipWalletDeduction: payload.adminSkipWalletDeduction ?? true,
-            clientRequestId: orderReqIdRef.current,
-          }),
-        });
-        const count = res.count || res.orders?.length || 1;
-        const codesPreview =
-          res.orders && res.orders.length <= 4
-            ? ` (${res.orders.map((o) => o.orderCode).join(', ')})`
-            : '';
-        const msg = `Placed ${count} direct order${count > 1 ? 's' : ''}${codesPreview}.`;
-        setConfirmOrderPayload(null);
-        orderReqIdRef.current = generateReqId('dir');
-        onClose();
-        if (onAdminOrderPlaced) {
-          await onAdminOrderPlaced(msg, count, res.orders || []);
-        } else {
-          onNotify('success', msg);
-        }
-        return;
-      }
 
       const res = await apiFetch<{
         order: CustomerOrder;
@@ -579,23 +455,37 @@ export function CustomerOrderModal({
                 <h3 className="text-[16px] font-semibold text-[#FAFAFA] leading-snug truncate">
                   {dedupeProductLabel(activePkg.name)}
                 </h3>
-                {isAdminDirect && (
-                  <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded-[3px] bg-[#2563EB]/20 text-[#93C5FD] border border-[#2563EB]/35 shrink-0">
-                    Admin Direct
-                  </span>
-                )}
               </div>
               {activePkg.subtitle && (
-                <p className="text-[12px] text-[#A1A1AA] mt-0.5">{activePkg.subtitle}</p>
+                <p className="text-[12px] text-[#A1A1AA] mt-0.5">{normalizeSubtitle(activePkg.subtitle)}</p>
               )}
-              <p className="text-[13px] text-[#71717A] mt-0.5">
-                {activePkg.category} ·{' '}
+              <p className="text-[13px] text-[#71717A] mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span>{activePkg.category}</span>
+                <span>·</span>
                 <span className="font-mono text-[#FAFAFA]">
                   {formatPkr(activeUnitPriceMinor)}
                 </span>
                 {totalModalOrders > 1 && (
-                  <span className="ml-1 font-mono text-[#60A5FA]">
+                  <span className="font-mono text-[#60A5FA]">
                     × {totalModalOrders} = {formatPkr(checkoutTotalPkr)}
+                  </span>
+                )}
+                {activePkg.speedBadge && (
+                  <span
+                    className={`text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded-[3px] border ${
+                      activePkg.speedBadge === 'INSTANT'
+                        ? 'border-[#22C55E]/40 bg-[#22C55E]/10 text-[#4ADE80]'
+                        : activePkg.speedBadge === 'ECONOMY'
+                          ? 'border-[#38BDF8]/40 bg-[#38BDF8]/10 text-[#7DD3FC]'
+                          : 'border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#FBBF24]'
+                    }`}
+                  >
+                    {activePkg.speedBadge}
+                  </span>
+                )}
+                {etaByPackageId[activePkg.id]?.etaLabel && (
+                  <span className="text-[11px] font-mono text-[#93C5FD]">
+                    Est. {etaByPackageId[activePkg.id].etaLabel}
                   </span>
                 )}
               </p>
@@ -611,80 +501,6 @@ export function CustomerOrderModal({
           </div>
 
           <div className="flex-1 overflow-y-auto px-4 sm:px-5 py-4 space-y-4">
-            {/* Thin Admin-Direct Controls */}
-            {isAdminDirect && (
-              <div className="rounded-[5px] border border-[#2563EB]/30 bg-[#0B0E14] p-3 space-y-3">
-                {packages.length > 0 && (
-                  <div>
-                    <label className="block text-[11.5px] text-[#A1A1AA] mb-1">
-                      Product Pack
-                    </label>
-                    <select
-                      value={activePkg.id}
-                      onChange={(e) => handleAdminPackageChange(e.target.value)}
-                      className="w-full h-9 px-2.5 text-[12.5px] bg-[#131417] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                    >
-                      {packages.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} — {formatPkr(p.price)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <div>
-                    <label className="block text-[11.5px] text-[#A1A1AA] mb-1">
-                      Custom Sale Price (PKR)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="1"
-                      value={adminSalePricePkr}
-                      onChange={(e) => setAdminSalePricePkr(e.target.value)}
-                      placeholder={(activePkg.price / 100).toFixed(0)}
-                      className="w-full h-9 px-2.5 text-[12.5px] font-mono tabular-nums bg-[#131417] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11.5px] text-[#A1A1AA] mb-1">
-                      Customer Note (optional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={160}
-                      value={adminCustomerNote}
-                      onChange={(e) => setAdminCustomerNote(e.target.value)}
-                      placeholder="e.g. Ali WhatsApp"
-                      className="w-full h-9 px-2.5 text-[12.5px] bg-[#131417] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                </div>
-
-                <label className="flex items-start gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={adminSkipWalletDeduction}
-                    onChange={(e) => setAdminSkipWalletDeduction(e.target.checked)}
-                    className="mt-0.5 w-4 h-4 accent-[#2563EB]"
-                  />
-                  <span className="text-[11.5px] leading-snug text-[#D4D6DC]">
-                    Skip Wallet Deduction (Paid Externally)
-                    {adminEstProfitPkr !== null && (
-                      <span
-                        className={`ml-2 font-mono ${
-                          adminEstProfitPkr >= 0 ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'
-                        }`}
-                      >
-                        Est. profit: Rs. {adminEstProfitPkr.toFixed(0)}
-                      </span>
-                    )}
-                  </span>
-                </label>
-              </div>
-            )}
 
             {selectedPkgNotices.length > 0 && (
               <div className="space-y-2">
@@ -793,7 +609,7 @@ export function CustomerOrderModal({
                     onClick={() => setShowBulkPaste((v) => !v)}
                     className="w-full flex items-center justify-between text-[12px] text-[#A1A1AA] hover:text-[#FAFAFA] py-1"
                   >
-                    <span>Paste bulk IDs (comma-separated)</span>
+                    <span>Extract IDs from WhatsApp / raw text</span>
                     {showBulkPaste ? (
                       <ChevronUp className="w-3.5 h-3.5" />
                     ) : (
@@ -801,25 +617,16 @@ export function CustomerOrderModal({
                     )}
                   </button>
                   {showBulkPaste && (
-                    <div className="space-y-1.5">
-                      <textarea
-                        rows={2}
-                        value={bulkPasteText}
-                        onChange={(e) => setBulkPasteText(e.target.value)}
-                        placeholder="5123456789, 5987654321, 5112233445"
-                        className="w-full p-2 text-[12px] font-mono bg-[#0B0C0E] border border-[#2A2D35] rounded-[4px] text-[#FAFAFA] placeholder:text-[#52525B] focus:outline-none focus:border-[#2563EB]"
-                      />
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          disabled={!bulkPasteText.trim()}
-                          onClick={applyBulkPasteList}
-                          className="h-8 px-3 text-[11.5px] font-medium text-[#60A5FA] border border-[#2563EB]/45 rounded-[4px] hover:bg-[#2563EB]/10 disabled:opacity-40"
-                        >
-                          Add to List
-                        </button>
-                      </div>
-                    </div>
+                    <PlayerIdExtractorPanel
+                      rawText={bulkPasteText}
+                      onRawTextChange={setBulkPasteText}
+                      onApplyIds={handleApplyExtractedIds}
+                      dedupeMode={dedupeMode}
+                      onDedupeModeChange={setDedupeMode}
+                      allowKeepDuplicates={false}
+                      maxIds={100}
+                      existingCount={bulkPlayerIds.map((s) => s.trim()).filter(Boolean).length}
+                    />
                   )}
                 </div>
               </div>
@@ -856,20 +663,76 @@ export function CustomerOrderModal({
                   )}
                 </div>
                 {playerCheckNotes.single && (
-                  <p
-                    className={`text-[12px] mt-1.5 rounded-[4px] ${
-                      playerCheckStatus.single === 'error'
-                        ? 'text-[#FCA5A5] bg-[#261414]/65 border border-[#EF4444]/35 px-2.5 py-1.5'
-                        : 'text-[#4ADE80]'
-                    }`}
-                  >
-                    {playerCheckNotes.single}
-                  </p>
+                  <div className="flex items-center justify-between gap-2 mt-1.5">
+                    <p
+                      className={`text-[12px] rounded-[4px] ${
+                        playerCheckStatus.single === 'error'
+                          ? 'text-[#FCA5A5] bg-[#261414]/65 border border-[#EF4444]/35 px-2.5 py-1.5 flex-1'
+                          : 'text-[#4ADE80]'
+                      }`}
+                    >
+                      {playerCheckNotes.single}
+                    </p>
+                    {activePkg.enableNameVerification !== false && (
+                      <button
+                        type="button"
+                        disabled={checkingPlayerKey !== null || playerId.trim().length < 3}
+                        onClick={() => handleVerifyPlayer(playerId, 'single', true)}
+                        className="text-[11px] text-[#60A5FA] hover:underline shrink-0 disabled:opacity-40"
+                      >
+                        Re-check
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
 
-            {!isAdminDirect && activePkg.requiresPlayerId !== false && cartUniqueIds.length > 0 && (
+            {activePkg.requiresPlayerId !== false && recentPlayers.length > 0 && (
+              <div className="space-y-1 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#71717A]">Recent IDs:</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!user?.id) return;
+                      clearRecentPlayersForUser(user.id);
+                      setRecentPlayers([]);
+                    }}
+                    className="text-[#71717A] hover:text-[#FCA5A5] transition-colors"
+                  >
+                    Clear saved IDs
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {recentPlayers.map((entry) => (
+                    <button
+                      key={entry.playerId}
+                      type="button"
+                      onClick={() => {
+                        if (useBulkMode) {
+                          setBulkPlayerIds((prev) => {
+                            const cleaned = prev.map((s) => s.trim()).filter(Boolean);
+                            if (cleaned.includes(entry.playerId)) return prev;
+                            return [...cleaned, entry.playerId].slice(0, 100);
+                          });
+                        } else {
+                          setPlayerId(entry.playerId);
+                        }
+                      }}
+                      className="font-mono px-2 py-0.5 rounded-[3px] border border-[#2A2D35] hover:border-[#2563EB] text-[#D4D6DC] hover:text-[#FAFAFA]"
+                    >
+                      {entry.playerId}
+                      {entry.accountName ? (
+                        <span className="font-sans text-[#71717A] ml-1">· {entry.accountName}</span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {activePkg.requiresPlayerId !== false && cartUniqueIds.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                 <span className="text-[#71717A]">From Cart:</span>
                 {cartUniqueIds.map((pid) => (
@@ -900,8 +763,8 @@ export function CustomerOrderModal({
               <div>
                 <label className="block text-[12px] text-[#A1A1AA]">Quantity</label>
                 <div className="text-[11px] text-[#71717A] font-mono tabular-nums">
-                  {effectiveCheckoutIds.length > 1
-                    ? `${modalQty} per Player ID (${totalModalOrders} total orders)`
+                  {validIdCount > 1
+                    ? `${validIdCount} IDs × ${modalQty} = ${totalModalOrders} orders · ${formatPkr(checkoutTotalPkr)}`
                     : `${modalQty} ${modalQty === 1 ? 'pack' : 'packs'} · ${formatPkr(checkoutTotalPkr)}`}
                 </div>
               </div>
@@ -933,7 +796,7 @@ export function CustomerOrderModal({
               </div>
             </div>
 
-            {!isAdminDirect && !checkoutFocusCart && user?.customerType === 'NON_REGULAR' && (
+            {!checkoutFocusCart && user?.customerType === 'NON_REGULAR' && (
               <div className="space-y-2">
                 <label className="block text-[12px] text-[#A1A1AA]">Payment Option</label>
                 <div className="grid grid-cols-2 gap-2">
@@ -1096,7 +959,13 @@ export function CustomerOrderModal({
                           </button>
                         </div>
                       ) : (
-                        <label className="flex flex-col items-center justify-center gap-1.5 py-4 px-3 border border-dashed border-[#2A2D35] hover:border-[#2563EB] rounded-[4px] bg-[#0B0C0E] cursor-pointer transition-colors text-center">
+                        <label
+                          className={`flex flex-col items-center justify-center gap-1.5 py-4 px-3 border border-dashed rounded-[4px] bg-[#0B0C0E] transition-colors text-center ${
+                            uploadingDirectScreenshot
+                              ? 'border-[#2563EB]/60 opacity-80 cursor-wait'
+                              : 'border-[#2A2D35] hover:border-[#2563EB] cursor-pointer'
+                          }`}
+                        >
                           <Upload
                             className={`w-4 h-4 ${
                               uploadingDirectScreenshot
@@ -1106,7 +975,7 @@ export function CustomerOrderModal({
                           />
                           <span className="text-[12px] text-[#E4E4E7]">
                             {uploadingDirectScreenshot
-                              ? 'Uploading screenshot...'
+                              ? 'Uploading receipt... please wait'
                               : 'Click to upload payment screenshot'}
                           </span>
                           <span className="text-[11px] text-[#71717A]">
@@ -1135,14 +1004,19 @@ export function CustomerOrderModal({
               </div>
             )}
 
-            {!isAdminDirect &&
-              !checkoutFocusCart &&
+            {!checkoutFocusCart &&
               user?.customerType === 'REGULAR' &&
               availableCredit < checkoutTotalPkr && (
                 <p className="text-[12px] text-[#FBBF24]">
                   This order is above your available credit ({formatPkr(availableCredit)}). It will be sent to our team for manual confirmation.
                 </p>
               )}
+
+            <div className="rounded-[4px] border border-[#22242A] bg-[#0B0C0E] px-3 py-2 text-[11px] leading-relaxed text-[#8E929E] space-y-0.5">
+              <div>1. Double-check your Player ID before confirming — completed deliveries cannot be reversed.</div>
+              <div>2. Same-ID repeat orders queue safely one at a time to prevent duplicate charges.</div>
+              <div>3. Delayed or paused orders are reviewed manually; unfulfilled orders are refunded cleanly.</div>
+            </div>
           </div>
 
           {/* Sticky bottom action bar */}
@@ -1154,7 +1028,7 @@ export function CustomerOrderModal({
             >
               Cancel
             </button>
-            {!isAdminDirect && onAddItemsToCart && (
+            {onAddItemsToCart && (
               <button
                 type="button"
                 disabled={Boolean(selectedPkgPausedNotice)}
@@ -1169,20 +1043,19 @@ export function CustomerOrderModal({
                 Add to Cart
               </button>
             )}
-            {(isAdminDirect || !checkoutFocusCart) && (
+            {!checkoutFocusCart && (
               <button
                 type="submit"
                 disabled={
                   submittingOrder ||
-                  (!isAdminDirect && Boolean(selectedPkgPausedNotice)) ||
-                  (!isAdminDirect &&
-                    user?.customerType === 'NON_REGULAR' &&
+                  Boolean(selectedPkgPausedNotice) ||
+                  (user?.customerType === 'NON_REGULAR' &&
                     paymentMethod === 'DIRECT_PAYMENT_VERIFY' &&
                     (uploadingDirectScreenshot || !directScreenshotUrl))
                 }
                 className="h-11 sm:h-9 px-4 sm:px-5 text-[13px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-[4px] whitespace-nowrap flex-1 sm:flex-initial"
               >
-                {!isAdminDirect && selectedPkgPausedNotice
+                {selectedPkgPausedNotice
                   ? 'Ordering Paused'
                   : submittingOrder
                     ? 'Placing...'
@@ -1202,7 +1075,7 @@ export function CustomerOrderModal({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-[16px] font-semibold text-[#FAFAFA]">
-                  {isAdminDirect ? 'Confirm Direct Order' : 'Confirm Your Order'}
+                  Confirm Your Order
                 </h3>
                 <p className="text-[12px] text-[#71717A] mt-0.5">
                   Please check the UC / package, UID, and amount before placing your order.
@@ -1262,15 +1135,6 @@ export function CustomerOrderModal({
                     )}
                 </div>
               </div>
-
-              {isAdminDirect && confirmOrderPayload.adminCustomerNote && (
-                <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
-                  <span className="text-[#8E929E]">Customer Note</span>
-                  <span className="text-[#E4E4E7] truncate max-w-[220px]">
-                    {confirmOrderPayload.adminCustomerNote}
-                  </span>
-                </div>
-              )}
 
               <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                 <span className="text-[#8E929E]">Payment</span>

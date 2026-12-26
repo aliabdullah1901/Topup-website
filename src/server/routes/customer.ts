@@ -7,14 +7,20 @@ import { requireActiveCustomer, requireAuth } from '../middleware/auth.ts';
 import { notifyAdmins } from '../services/adminPush.ts';
 import { uploadImageToImageKit } from '../services/imagekit.ts';
 import { findActivePausedNoticeForPack } from '../services/manualNotices.ts';
+import { enqueueOrderForDispatch } from '../services/dispatchQueue.ts';
+import { getCachedPlayerName, setCachedPlayerName } from '../services/playerNameCache.ts';
 import {
-  dispatchOrderToProvider,
   kickAutomatedOrderCycle,
+  proxyRagnerQrAction,
+  resolvePrimaryProviderForOrder,
   validatePlayerDirect,
   validatePlayerForPackage,
 } from '../services/providers.ts';
+import { maskDeliveryCodes, openDeliveryCodes } from '../services/codeVault.ts';
+import { isOrderOwnedByCaller } from '../security/ssrfAndAuth.ts';
 import { logAudit } from '../utils/audit.ts';
 import { encrypt, hashSecret, safeDecrypt, verifySecret } from '../utils/crypto.ts';
+import { sanitizeDeliveryCodes } from '../utils/deliveryCodes.ts';
 import {
   isValidReceiptPlayerName,
   normalizeProductReceiptType,
@@ -30,6 +36,7 @@ import {
   imageUploadSchema,
   paymentClearSchema,
   validatePlayerSchema,
+  validatePlayerWithForceSchema,
   walletTopupSchema,
 } from '../validation/schemas.ts';
 
@@ -62,14 +69,8 @@ const receiptLimiter = rateLimit({
 });
 
 function formatCustomerOrder(row: any) {
-  let deliveryCodes: string[] = [];
-  if (row.delivery_codes_enc) {
-    try {
-      deliveryCodes = JSON.parse(safeDecrypt(row.delivery_codes_enc));
-    } catch {
-      deliveryCodes = [];
-    }
-  }
+  const deliveryCodes = sanitizeDeliveryCodes(openDeliveryCodes(row.delivery_codes_enc));
+  const deliveryCodesMasked = maskDeliveryCodes(deliveryCodes);
   return {
     id: row.id,
     orderCode: row.order_code,
@@ -85,11 +86,27 @@ function formatCustomerOrder(row: any) {
     screenshotUrl: row.screenshot_url || null,
     paymentStatus: row.payment_status,
     orderStatus: row.order_status,
+    queueState: row.queue_state || null,
+    queueSeq: typeof row.queue_seq === 'number' ? row.queue_seq : null,
+    reviewReason: row.review_reason || null,
     refundedUsd: row.refunded_usd || 0,
+    refundedAt: row.refunded_at || null,
+    refundTxId: row.refund_tx_id || null,
+    refundStatus: row.refund_status || 'NOT_REFUNDED',
     deliveryCodes,
+    deliveryCodesMasked,
+    hasDeliveryCodes: deliveryCodes.length > 0,
+    codesCount: deliveryCodes.length,
     receiptType: normalizeProductReceiptType(row.receipt_type),
     isBulkOrder: Boolean(row.is_bulk_order),
     completedAt: row.completed_at || null,
+    durationSeconds:
+      typeof row.duration_seconds === 'number' && Number.isFinite(row.duration_seconds)
+        ? row.duration_seconds
+        : null,
+    cancelledAt: row.cancelled_at || null,
+    cancelSource: row.cancel_source || null,
+    cancelReason: row.cancel_reason || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -113,11 +130,25 @@ customerRouter.post('/upload-screenshot', mutationLimiter, async (req, res) => {
   }
   const uploaded = await uploadImageToImageKit(parsed.data.dataUrl, 'payment-proof', '/topupstore/receipts');
   if (uploaded.uploaded && uploaded.url) {
-    res.json({ ok: true, url: uploaded.url, provider: 'imagekit' });
+    res.json({ ok: true, url: uploaded.url, provider: 'imagekit', storage: 'imagekit' });
     return;
   }
-  // Fallback: store compact validated data URL so customer receipts still work without ImageKit keys
-  res.json({ ok: true, url: parsed.data.dataUrl, provider: 'inline' });
+  // Guard against multi-MB inline base64 strings bloating MongoDB order documents when ImageKit is unavailable
+  const maxInlineChars = 1_500_000;
+  if (parsed.data.dataUrl.length > maxInlineChars) {
+    res.status(413).json({
+      error: 'RECEIPT_TOO_LARGE',
+      message: 'Receipt image is too large for inline fallback storage. Please upload a smaller or compressed screenshot (under ~1 MB) and retry.',
+    });
+    return;
+  }
+  res.json({
+    ok: true,
+    url: parsed.data.dataUrl,
+    provider: 'inline',
+    storage: 'inline',
+    warning: uploaded.error || 'Image storage fallback active; receipt saved compactly.',
+  });
 });
 
 customerRouter.post('/account/password', mutationLimiter, async (req, res) => {
@@ -158,26 +189,47 @@ customerRouter.post('/account/password', mutationLimiter, async (req, res) => {
 });
 
 customerRouter.post('/validate-player', validateLimiter, async (req, res) => {
-  const parsed = validatePlayerSchema.safeParse(req.body);
+  const parsed = validatePlayerWithForceSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Valid packageId and playerId are required.' });
     return;
   }
 
-  const result = await validatePlayerForPackage(
-    parsed.data.packageId,
-    parsed.data.playerId,
-    parsed.data.serverId
-  );
-  res.json(result);
+  const { packageId, playerId, serverId, forceRefresh } = parsed.data;
+  const pkg = await store.findPackageById(packageId);
+  if (!pkg || !pkg.catActive || pkg.visibilityMode === 'ADMIN_ONLY_TEMP') {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is unavailable.' });
+    return;
+  }
+  if (!forceRefresh) {
+    const cached = getCachedPlayerName(packageId, playerId, serverId);
+    if (cached) {
+      res.json({
+        ...cached,
+        valid: true,
+        nickname: cached.playerName,
+        cached: true,
+      });
+      return;
+    }
+  }
+
+  const result = await validatePlayerForPackage(packageId, playerId, serverId);
+  if (result && ((result as any).valid || (result as any).ok) && ((result as any).nickname || (result as any).playerName)) {
+    setCachedPlayerName(packageId, playerId, serverId, result as unknown as Record<string, unknown>);
+  }
+  res.json({ ...result, cached: false });
 });
 
 customerRouter.get('/wallet', async (req, res) => {
   const c = req.customerUser!;
   try {
-    await store.verifyAndReadWalletIntegrity(c.id);
+    await store.verifyAndReadWalletIntegrity(c.id, { action: 'CUSTOMER_READ_WALLET', actorId: c.id });
   } catch {
-    res.status(409).json({ error: 'LEDGER_INTEGRITY_ERROR', message: 'Wallet integrity check failed. Contact operator.' });
+    res.status(409).json({
+      error: 'LEDGER_INTEGRITY_ERROR',
+      message: 'Unable to verify your balance right now. Please retry shortly or contact support.',
+    });
     return;
   }
 
@@ -407,12 +459,17 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
   } = parsed.data;
 
   const pkg = await store.findPackageById(packageId);
-  if (!pkg || !pkg.catActive) {
-    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is inactive.' });
+  if (!pkg || !pkg.catActive || pkg.visibilityMode === 'ADMIN_ONLY_TEMP') {
+    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Selected package does not exist or is unavailable.' });
     return;
   }
-  if (!pkg.isAvailable) {
-    res.status(409).json({ error: 'OUT_OF_STOCK', message: 'Selected package is currently out of stock.' });
+  if (!pkg.isAvailable || pkg.tempRemoved || pkg.autoHiddenByLowBalance) {
+    res.status(409).json({
+      error: pkg.autoHiddenByLowBalance ? 'TEMPORARILY_UNAVAILABLE' : 'OUT_OF_STOCK',
+      message: pkg.autoHiddenByLowBalance
+        ? 'Selected package is temporarily paused while stock is being replenished.'
+        : 'Selected package is currently out of stock.',
+    });
     return;
   }
   const pausedNotice = await findActivePausedNoticeForPack(pkg.id);
@@ -487,6 +544,23 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
     const formatted = existingOrders.map(formatCustomerOrder);
     res.json({ idempotentReplay: true, order: formatted[0], orders: formatted });
     return;
+  }
+
+  // Cap active pending orders (including this batch) for self-serve NON_REGULAR accounts
+  const customerRecordForCap = await store.findCustomerById(c.id);
+  if (customerRecordForCap?.signupSource === 'SELF_SERVE' && c.customerType === 'NON_REGULAR') {
+    const activePending = await store.countActivePendingOrdersForCustomer(c.id);
+    if (activePending + expandedIds.length > 2) {
+      const remainingSlots = Math.max(0, 2 - activePending);
+      res.status(429).json({
+        error: 'PENDING_ORDER_LIMIT',
+        message:
+          remainingSlots === 0
+            ? 'You already have 2 orders in progress. Please wait for one to finish before placing another.'
+            : `Self-serve accounts can have at most 2 orders in progress (${remainingSlots} slot${remainingSlots === 1 ? '' : 's'} remaining).`,
+      });
+      return;
+    }
   }
 
   if (c.customerType === 'REGULAR' && paymentMethod !== 'CREDIT_LEDGER') {
@@ -623,19 +697,31 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
         }
 
         let finalOrderRow = result.order;
-        const dispatchInline = expandedIds.length <= 5;
         if (
-          dispatchInline &&
           !result.insufficientFallback &&
           result.order.payment_status === 'APPROVED' &&
           result.order.order_status === 'QUEUED' &&
           result.order.routing_target !== 'MANUAL_DASHBOARD'
         ) {
-          try {
-            await dispatchOrderToProvider(orderId, 'SYSTEM_AUTO', false);
-            finalOrderRow = (await store.findOrderById(orderId)) || result.order;
-          } catch (dispatchErr: any) {
-            console.warn('[auto-dispatch] order creation dispatch error:', dispatchErr?.message || dispatchErr);
+          const queueProvider = await resolvePrimaryProviderForOrder(result.order);
+          if (queueProvider) {
+            const enqueued = await enqueueOrderForDispatch({
+              orderId,
+              orderCode,
+              idempotencyKey: orderCode,
+              provider: queueProvider,
+              playerId: safeDecrypt(result.order.player_id_enc),
+              batchId: clientRequestId,
+              batchStepIndex: idx,
+              batchTotal: expandedIds.length,
+            });
+            if (enqueued.queueSeq !== null) {
+              finalOrderRow = {
+                ...finalOrderRow,
+                queue_state: 'QUEUED',
+                queue_seq: enqueued.queueSeq,
+              };
+            }
           }
         }
 
@@ -654,11 +740,17 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
       }
     }
 
-    if (expandedIds.length > 5) {
+    const hasQueuedOrders = createdOrders.some(
+      (o) => o.paymentStatus === 'APPROVED' && o.orderStatus === 'QUEUED'
+    );
+    if (hasQueuedOrders) {
       kickAutomatedOrderCycle();
     }
 
-    res.status(201).json({
+    res.status(hasQueuedOrders ? 202 : 201).json({
+      status: hasQueuedOrders ? 'ACCEPTED' : 'CREATED',
+      batchId: clientRequestId,
+      orderIds: createdOrders.map((o) => o.id),
       idempotentReplay: false,
       insufficientFallback: anyInsufficientFallback,
       shortfallCents: totalShortfallCents,
@@ -666,10 +758,13 @@ customerRouter.post('/orders', mutationLimiter, async (req, res) => {
       orders: createdOrders,
     });
   } catch (err: any) {
-    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+    if (
+      err?.message === 'LEDGER_INTEGRITY_MISMATCH' ||
+      err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT'
+    ) {
       res.status(409).json({
         error: 'ACCOUNT_CHECK_FAILED',
-        message: 'Unable to verify your balance right now. Please contact support.',
+        message: 'Unable to verify your balance right now. Please retry shortly or contact support.',
       });
       return;
     }
@@ -703,17 +798,19 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
   for (const item of items) {
     if (pkgCache.has(item.packageId)) continue;
     const pkg = await store.findPackageById(item.packageId);
-    if (!pkg || !pkg.catActive) {
+    if (!pkg || !pkg.catActive || pkg.visibilityMode === 'ADMIN_ONLY_TEMP') {
       res.status(404).json({
         error: 'PACKAGE_NOT_FOUND',
-        message: 'One of the packages in your cart does not exist or is inactive.',
+        message: 'One of the packages in your cart does not exist or is unavailable.',
       });
       return;
     }
-    if (!pkg.isAvailable) {
+    if (!pkg.isAvailable || pkg.tempRemoved || pkg.autoHiddenByLowBalance) {
       res.status(409).json({
-        error: 'OUT_OF_STOCK',
-        message: `${pkg.name} is currently out of stock. Remove it from your cart to continue.`,
+        error: pkg.autoHiddenByLowBalance ? 'TEMPORARILY_UNAVAILABLE' : 'OUT_OF_STOCK',
+        message: pkg.autoHiddenByLowBalance
+          ? `${pkg.name} is temporarily paused while stock is being replenished. Remove it from your cart to continue.`
+          : `${pkg.name} is currently out of stock. Remove it from your cart to continue.`,
       });
       return;
     }
@@ -779,6 +876,23 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
     const formatted = existingOrders.map(formatCustomerOrder);
     res.json({ idempotentReplay: true, order: formatted[0], orders: formatted });
     return;
+  }
+
+  // Cap active pending orders (including this cart batch) for self-serve NON_REGULAR accounts
+  const customerRecordForCartCap = await store.findCustomerById(c.id);
+  if (customerRecordForCartCap?.signupSource === 'SELF_SERVE' && c.customerType === 'NON_REGULAR') {
+    const activePending = await store.countActivePendingOrdersForCustomer(c.id);
+    if (activePending + expanded.length > 2) {
+      const remainingSlots = Math.max(0, 2 - activePending);
+      res.status(429).json({
+        error: 'PENDING_ORDER_LIMIT',
+        message:
+          remainingSlots === 0
+            ? 'You already have 2 orders in progress. Please wait for one to finish before placing another.'
+            : `Self-serve accounts can have at most 2 orders in progress (${remainingSlots} slot${remainingSlots === 1 ? '' : 's'} remaining).`,
+      });
+      return;
+    }
   }
 
   if (c.customerType === 'REGULAR' && paymentMethod !== 'CREDIT_LEDGER') {
@@ -916,19 +1030,31 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
         }
 
         let finalOrderRow = result.order;
-        const dispatchInline = expanded.length <= 5;
         if (
-          dispatchInline &&
           !result.insufficientFallback &&
           result.order.payment_status === 'APPROVED' &&
           result.order.order_status === 'QUEUED' &&
           result.order.routing_target !== 'MANUAL_DASHBOARD'
         ) {
-          try {
-            await dispatchOrderToProvider(orderId, 'SYSTEM_AUTO', false);
-            finalOrderRow = (await store.findOrderById(orderId)) || result.order;
-          } catch (dispatchErr: any) {
-            console.warn('[auto-dispatch] cart order dispatch error:', dispatchErr?.message || dispatchErr);
+          const queueProvider = await resolvePrimaryProviderForOrder(result.order);
+          if (queueProvider) {
+            const enqueued = await enqueueOrderForDispatch({
+              orderId,
+              orderCode,
+              idempotencyKey: orderCode,
+              provider: queueProvider,
+              playerId: safeDecrypt(result.order.player_id_enc),
+              batchId: clientRequestId,
+              batchStepIndex: idx,
+              batchTotal: expanded.length,
+            });
+            if (enqueued.queueSeq !== null) {
+              finalOrderRow = {
+                ...finalOrderRow,
+                queue_state: 'QUEUED',
+                queue_seq: enqueued.queueSeq,
+              };
+            }
           }
         }
 
@@ -947,11 +1073,17 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
       }
     }
 
-    if (expanded.length > 5) {
+    const hasQueuedOrders = createdOrders.some(
+      (o) => o.paymentStatus === 'APPROVED' && o.orderStatus === 'QUEUED'
+    );
+    if (hasQueuedOrders) {
       kickAutomatedOrderCycle();
     }
 
-    res.status(201).json({
+    res.status(hasQueuedOrders ? 202 : 201).json({
+      status: hasQueuedOrders ? 'ACCEPTED' : 'CREATED',
+      batchId: clientRequestId,
+      orderIds: createdOrders.map((o) => o.id),
       idempotentReplay: false,
       insufficientFallback: anyInsufficientFallback,
       shortfallCents: totalShortfallCents,
@@ -959,10 +1091,13 @@ customerRouter.post('/orders/cart', mutationLimiter, async (req, res) => {
       orders: createdOrders,
     });
   } catch (err: any) {
-    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+    if (
+      err?.message === 'LEDGER_INTEGRITY_MISMATCH' ||
+      err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT'
+    ) {
       res.status(409).json({
         error: 'ACCOUNT_CHECK_FAILED',
-        message: 'Unable to verify your balance right now. Please contact support.',
+        message: 'Unable to verify your balance right now. Please retry shortly or contact support.',
       });
       return;
     }
@@ -986,6 +1121,77 @@ customerRouter.get('/orders/:orderCode', async (req, res) => {
   }
 
   res.json({ order: formatCustomerOrder(row) });
+});
+
+customerRouter.get('/orders/:orderId/codes', async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || !isOrderOwnedByCaller(req, order)) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+  const codes = sanitizeDeliveryCodes(openDeliveryCodes(order.delivery_codes_enc));
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: c.id,
+    action: 'CUSTOMER_REVEALED_CODES',
+    entityType: 'Order',
+    entityId: order.id,
+    metadata: { codesCount: codes.length },
+  });
+  res.json({
+    orderId: order.id,
+    orderCode: order.order_code,
+    codes,
+    codesMasked: maskDeliveryCodes(codes),
+    codesCount: codes.length,
+  });
+});
+
+customerRouter.get('/orders/:orderId/qr-login/status', async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || !isOrderOwnedByCaller(req, order)) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+  if (!order.provider_order_id) {
+    res.status(404).json({ error: 'NOT_DISPATCHED', message: 'Order has no provider order ID.' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const out = await proxyRagnerQrAction(order.provider_order_id, 'status');
+  res.status(out.status).json(out.body);
+});
+
+customerRouter.get('/orders/:orderId/qr-login/preview', async (req, res) => {
+  const c = req.customerUser!;
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order || !isOrderOwnedByCaller(req, order)) {
+    res.status(404).send('Not found');
+    return;
+  }
+  if (!order.provider_order_id) {
+    res.status(404).send('Not found');
+    return;
+  }
+  const version = typeof req.query.v === 'string' ? req.query.v : '1';
+  const out = await proxyRagnerQrAction(order.provider_order_id, 'preview', { version });
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const safeCt =
+    out.contentType && /^image\/(jpeg|png)$/i.test(out.contentType)
+      ? out.contentType
+      : 'application/json';
+  res.setHeader('Content-Type', safeCt);
+  if (safeCt === 'application/json' && !Buffer.isBuffer(out.body)) {
+    res.status(out.status).json(out.body);
+    return;
+  }
+  res.status(out.status).send(out.body);
 });
 
 customerRouter.get('/orders/:orderId/messages', async (req, res) => {

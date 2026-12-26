@@ -1,30 +1,58 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { v4 as uuidv4 } from 'uuid';
 import { env } from '../config/env.ts';
 import { store } from '../db/store.ts';
-import { clearDeviceCache, requireAdmin, requireAuth } from '../middleware/auth.ts';
+import { clearDeviceCache, requireAdmin, requireAuth, verifyCsrfProtection } from '../middleware/auth.ts';
 import { isImageKitConfigured, uploadImageToImageKit } from '../services/imagekit.ts';
+import { enqueueOrderForDispatch } from '../services/dispatchQueue.ts';
 import {
   dispatchOrderToProvider,
   getProviderBalances,
   getProviderBalancesCached,
+  getProviderBalanceHints,
+  kickAutomatedOrderCycle,
   proxyRagnerQrAction,
+  resolvePrimaryProviderForOrder,
   syncAllProviderCatalogs,
   syncProviderOrderStatus,
+  validatePlayerDirect,
   validatePlayerForPackage,
 } from '../services/providers.ts';
+import {
+  getApiSpendSummary,
+  getApiUsageSummary,
+  logApiSpendFireAndForget,
+  normalizeSpendProvider,
+  recordBalanceCheckpoint,
+  recordDiffAllocation,
+  recordProviderTopUp,
+  type ApiSpendProvider,
+  type ApiSpendRange,
+} from '../services/apiSpend.ts';
 import {
   getAdminManualNotices,
   saveAdminManualNotices,
 } from '../services/manualNotices.ts';
 import {
+  getAdminDiscordStatus,
   getAdminPushPublicKey,
   removeAdminPushSubscription,
   saveAdminPushSubscription,
+  sendDiscordNotification,
+  sendTestAdminDiscord,
   sendTestAdminPush,
 } from '../services/adminPush.ts';
 import { thProxyService } from '../services/thProxyService.ts';
+import {
+  evaluateLowBalanceAutoHide,
+  updatePackageVisibility,
+} from '../services/catalogSafeguards.ts';
+import {
+  advanceSocialReportCheckpoint,
+  getAdminSocialReport,
+  undoSocialReportCheckpoint,
+} from '../services/telemetry.ts';
 import { logAudit } from '../utils/audit.ts';
 import {
   blindIndex,
@@ -35,6 +63,15 @@ import {
   hashToken,
   safeDecrypt,
 } from '../utils/crypto.ts';
+import { maskDeliveryCodes, openDeliveryCodes, sealDeliveryCodes } from '../services/codeVault.ts';
+import { goribRotateApiKey } from '../providers/goribClient.ts';
+import { createCorrelationId } from '../security/ssrfAndAuth.ts';
+import { sanitizeDeliveryCodes } from '../utils/deliveryCodes.ts';
+import {
+  isValidReceiptPlayerName,
+  normalizeProductReceiptType,
+  parseUcAmountFromPackageName,
+} from '../utils/receipt.ts';
 import { resolvePackageRouting } from '../utils/routing.ts';
 import {
   addProviderMappingSchema,
@@ -44,7 +81,11 @@ import {
   adminDispatchOrderSchema,
   adminPushSubscribeSchema,
   adminPushUnsubscribeSchema,
+  adminResolveTimeoutOrderSchema,
   adminUpdateOrderStatusSchema,
+  apiSpendAllocationSchema,
+  apiSpendReconcileSchema,
+  apiSpendTopUpSchema,
   applyPriceGroupBestPriceSchema,
   assignSingleSupplierFromGroupSchema,
   createCategorySchema,
@@ -57,11 +98,9 @@ import {
   generateInviteSchema,
   imageUploadSchema,
   manualNoticesUpdateSchema,
-  netWorthAdjustSchema,
-  netWorthBaselineSchema,
-  netWorthConvertUsdtSchema,
   pricingSettingsUpdateSchema,
   publishSyncedItemSchema,
+  quickDirectCatalogItemSchema,
   revokeDeviceSchema,
   rotateProxySchema,
   settleLedgerSchema,
@@ -71,6 +110,12 @@ import {
   updatePaymentMethodSchema,
   updatePriceGroupSchema,
   validatePlayerSchema,
+  issueCustomerDeviceCodeSchema,
+  lowBalanceAutoHideCheckSchema,
+  packageVisibilityUpdateSchema,
+  socialReportAdvanceSchema,
+  walletIntegrityCustomerIdSchema,
+  walletIntegrityResealSchema,
   whitelistProxyIpSchema,
 } from '../validation/schemas.ts';
 
@@ -86,6 +131,145 @@ const adminRateLimiter = rateLimit({
 
 adminRouter.use(adminRateLimiter, requireAuth, requireAdmin);
 
+export const walletResealRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 15,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many integrity re-seal requests. Please wait a minute.' },
+});
+
+function formatPkrShort(minor: number): string {
+  const major = Number(minor || 0) / 100;
+  return `PKR ${major.toLocaleString('en-US', {
+    minimumFractionDigits: major % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+export async function handleGetWalletIntegrity(req: Request, res: Response): Promise<void> {
+  const parsedId = walletIntegrityCustomerIdSchema.safeParse(req.params.customerId);
+  if (!parsedId.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid customer ID.' });
+    return;
+  }
+
+  try {
+    const diagnostic = await store.getWalletIntegrityDiagnostic(parsedId.data);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, diagnostic });
+  } catch (err: any) {
+    if (err?.message === 'CUSTOMER_NOT_FOUND') {
+      res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+      return;
+    }
+    throw err;
+  }
+}
+
+export async function handleResealWalletIntegrity(req: Request, res: Response): Promise<void> {
+  const parsedId = walletIntegrityCustomerIdSchema.safeParse(req.params.customerId);
+  if (!parsedId.success) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Invalid customer ID.' });
+    return;
+  }
+
+  const parsed = walletIntegrityResealSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid integrity re-seal payload.',
+    });
+    return;
+  }
+
+  const customerId = parsedId.data;
+  if (parsed.data.targetCustomerId !== customerId) {
+    res.status(400).json({
+      error: 'TARGET_MISMATCH',
+      message: 'Typed targetCustomerId does not match the selected wallet.',
+    });
+    return;
+  }
+
+  if (!parsed.data.dryRun && parsed.data.confirm !== true) {
+    res.status(400).json({
+      error: 'CONFIRMATION_REQUIRED',
+      message: 'Explicit confirmation is required before re-sealing wallet integrity.',
+    });
+    return;
+  }
+
+  try {
+    const outcome = await store.resealWalletIntegrityAtomic({
+      customerId,
+      actorAdminId: req.adminUser!.id,
+      mode: parsed.data.mode,
+      expectedBalanceMinor: parsed.data.expectedBalanceMinor,
+      reason: parsed.data.reason,
+      dryRun: parsed.data.dryRun,
+    });
+
+    if (!outcome.dryRun) {
+      const r = outcome.result;
+      // Zero-PII, fire-and-forget Discord alert (no customer name/contact and no free-text reason)
+      void sendDiscordNotification({
+        title: 'Candy E Store · Wallet Integrity Re-Sealed',
+        body: [
+          `Wallet Ref: ${r.customerId.slice(0, 8)}… (${r.customerType})`,
+          `Mode: ${r.mode}`,
+          `Unpaid: ${formatPkrShort(r.beforeUnpaidMinor)} → ${formatPkrShort(r.afterUnpaidMinor)}`,
+          `Wallet: ${formatPkrShort(r.beforeWalletMinor)} → ${formatPkrShort(r.afterWalletMinor)}`,
+          `Integrity: v${r.beforeIntegrityVersion} → v${r.afterIntegrityVersion}`,
+          `Admin Ref: ${r.actorAdminId.slice(0, 8)}…`,
+          'Reason recorded in audit log.',
+        ].join('\n'),
+        url: '/_ops-gate?section=customers',
+        tag: `wallet-reseal-${r.customerId}-${r.afterIntegrityVersion}`,
+      }).catch(() => {});
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, ...outcome });
+  } catch (err: any) {
+    if (err?.message === 'CUSTOMER_NOT_FOUND') {
+      res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+      return;
+    }
+    if (err?.message === 'SNAPSHOT_UNAVAILABLE') {
+      res.status(409).json({
+        error: 'SNAPSHOT_UNAVAILABLE',
+        message: 'No readable signed snapshot exists to restore. Use Keep Live Balance & Re-Seal instead.',
+      });
+      return;
+    }
+    if (err?.message === 'EXPECTED_BALANCE_MISMATCH') {
+      const details = err?.details || {};
+      res.status(409).json({
+        error: 'EXPECTED_BALANCE_MISMATCH',
+        message: `Expected balance confirmation did not match target ${details.targetField || 'balance'} (${details.expectedTargetMinor ?? '?'} minor). Refresh diagnostic and confirm the exact minor value.`,
+        details,
+      });
+      return;
+    }
+    if (err?.message === 'ALREADY_HEALTHY') {
+      res.status(409).json({
+        error: 'ALREADY_HEALTHY',
+        message: 'Wallet integrity is already healthy. No re-seal is needed.',
+      });
+      return;
+    }
+    if (err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT') {
+      res.status(409).json({
+        error: 'WALLET_INTEGRITY_VERSION_CONFLICT',
+        message: 'Concurrent wallet update detected. Refresh diagnostic and try again.',
+      });
+      return;
+    }
+    throw err;
+  }
+}
+
 function maskSensitive(val: string): string {
   if (!val) return '';
   if (val.length <= 4) return '****';
@@ -94,19 +278,13 @@ function maskSensitive(val: string): string {
 
 function escapeCsvCell(value: unknown): string {
   const s = String(value ?? '');
-  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  const safe = /^[\s]*[=+\-@\t\r]/.test(s) ? `'${s}` : s;
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
 function formatAdminOrder(row: any) {
-  let deliveryCodes: string[] = [];
-  if (row.delivery_codes_enc) {
-    try {
-      deliveryCodes = JSON.parse(safeDecrypt(row.delivery_codes_enc));
-    } catch {
-      deliveryCodes = [];
-    }
-  }
+  const deliveryCodes = sanitizeDeliveryCodes(openDeliveryCodes(row.delivery_codes_enc));
+  const deliveryCodesMasked = maskDeliveryCodes(deliveryCodes);
   let failoverAttempts: any[] = [];
   if (row.failover_attempts_json) {
     try {
@@ -148,9 +326,13 @@ function formatAdminOrder(row: any) {
     orderStatus: row.order_status,
     routingTarget: row.routing_target,
     dispatchState: row.dispatch_state || 'PENDING',
+    queueState: row.queue_state || null,
+    queueSeq: typeof row.queue_seq === 'number' ? row.queue_seq : null,
+    dispatchAttempted: Boolean(row.dispatch_attempted),
     dispatchedSupplier: row.dispatched_supplier || row.provider_used || null,
     dispatchedAt: row.dispatched_at || null,
     dispatchErrorCode: row.dispatch_error_code || null,
+    reviewReason: row.review_reason || null,
     completionSource: row.completion_source || null,
     manualResolutionStatus: row.manual_resolution_status || 'NONE',
     lastSyncAt: row.last_sync_at || null,
@@ -162,9 +344,25 @@ function formatAdminOrder(row: any) {
     providerStatus: row.provider_status || null,
     providerCostUsd: row.provider_cost_usd ?? null,
     refundedUsd: row.refunded_usd || 0,
+    refundedAt: row.refunded_at || null,
+    refundTxId: row.refund_tx_id || null,
+    refundStatus: row.refund_status || 'NOT_REFUNDED',
     failoverAttempts,
     deliveryCodes,
+    deliveryCodesMasked,
+    hasDeliveryCodes: deliveryCodes.length > 0,
+    codesCount: deliveryCodes.length,
     adminNotes: row.admin_notes_enc ? safeDecrypt(row.admin_notes_enc) : '',
+    receiptType: normalizeProductReceiptType(row.receipt_type),
+    isBulkOrder: Boolean(row.is_bulk_order),
+    completedAt: row.completed_at || null,
+    durationSeconds:
+      typeof row.duration_seconds === 'number' && Number.isFinite(row.duration_seconds)
+        ? row.duration_seconds
+        : null,
+    cancelledAt: row.cancelled_at || null,
+    cancelSource: row.cancel_source || null,
+    cancelReason: row.cancel_reason || null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -250,13 +448,25 @@ adminRouter.post('/catalog/publish', async (req, res) => {
     return;
   }
 
-  const baseSlug = d.name
+  const baseSlug = (d.slug || d.name)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/(^-|-$)/g, '');
-  const slug = `${baseSlug}-${Math.random().toString(36).slice(2, 6)}`;
+  const slug = d.slug
+    ? `${baseSlug}-${Math.random().toString(36).slice(2, 6)}`
+    : `${baseSlug}-${Math.random().toString(36).slice(2, 6)}`;
   const pkgId = uuidv4();
   const now = new Date().toISOString();
+  const pricingSettings = await store.getPricingSettings();
+  const costPriceUsd =
+    typeof d.apiCostUsd === 'number' && Number.isFinite(d.apiCostUsd) && d.apiCostUsd >= 0
+      ? Number(d.apiCostUsd.toFixed(4))
+      : null;
+  const salePricePkr = Number((d.price / 100).toFixed(2));
+  const costPricePkr =
+    costPriceUsd !== null ? Number((costPriceUsd * pricingSettings.usdToPkrRate).toFixed(2)) : null;
+  const netProfitPkr =
+    costPricePkr !== null ? Number((salePricePkr - costPricePkr).toFixed(2)) : null;
 
   await store.publishSyncedItem({
     pkgId,
@@ -281,6 +491,10 @@ adminRouter.post('/catalog/publish', async (req, res) => {
     receiptGameTitle: d.receiptGameTitle || 'PUBG MOBILE',
     receiptProductName: d.receiptProductName || '',
     receiptVipPoints: d.receiptVipPoints ?? null,
+    apiCostUsd: costPriceUsd,
+    profitMarginMode: d.profitMarginMode || 'GLOBAL_RANGE',
+    profitMarginValue: d.profitMarginValue ?? null,
+    roundingStep: d.roundingStep || 1,
     notes: d.notes || null,
     now,
   });
@@ -309,10 +523,174 @@ adminRouter.post('/catalog/publish', async (req, res) => {
       categoryId: cat.id,
       price: d.price,
       priceGroupId: d.priceGroupId || null,
+      costPriceUsd,
+      costPricePkr,
+      salePricePkr,
+      netProfitPkr,
     },
   });
 
-  res.status(201).json({ ok: true, packageId: pkgId });
+  res.status(201).json({
+    ok: true,
+    packageId: pkgId,
+    profitSnapshot: { costPriceUsd, costPricePkr, salePricePkr, netProfitPkr },
+  });
+});
+
+adminRouter.post('/catalog/quick-direct', async (req, res) => {
+  const parsed = quickDirectCatalogItemSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid quick-direct item payload.',
+    });
+    return;
+  }
+
+  const { provider, externalSkuOrPid, name: customName, categoryId, pricePkr } = parsed.data;
+  const synced = await store.findSyncedCatalogItem(provider, externalSkuOrPid);
+  if (!synced) {
+    res.status(404).json({
+      error: 'CATALOG_ITEM_NOT_FOUND',
+      message: 'Supplier item not found in synced catalog. Sync items first.',
+    });
+    return;
+  }
+
+  // Idempotent return if an Admin-Only Direct product already exists for this exact supplier SKU
+  const existingDirect = await store.findAdminOnlyPackageForSupplierSku(provider, externalSkuOrPid);
+  if (existingDirect) {
+    res.json({
+      ok: true,
+      alreadyExists: true,
+      packageId: existingDirect.id,
+      package: existingDirect,
+      message: `"${existingDirect.name}" is already in Direct (Admin Only).`,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  let cat: { id: string; name: string } | null = null;
+  try {
+    if (categoryId) {
+      const found = await store.findCategoryById(categoryId);
+      if (found) cat = { id: found.id, name: found.name };
+    }
+    if (!cat) {
+      const internalCat = await store.getOrCreateInternalAdminDirectCategory(now);
+      cat = { id: internalCat.id, name: internalCat.name };
+    }
+  } catch (err: any) {
+    const corrId = createCorrelationId();
+    console.error(`[admin/quick-direct] corrId=${corrId} category error:`, err?.message || 'unknown');
+    res.status(500).json({
+      error: 'INTERNAL_CATEGORY_ERROR',
+      message: 'Could not prepare the Admin Direct category. Please try again.',
+      correlationId: corrId,
+    });
+    return;
+  }
+
+  const pricingSettings = await store.getPricingSettings();
+  let costPriceUsd: number | null = null;
+  if (synced.costExactUsd) {
+    const parsedCost = Number(synced.costExactUsd);
+    if (Number.isFinite(parsedCost) && parsedCost > 0) costPriceUsd = Number(parsedCost.toFixed(4));
+  }
+  if (costPriceUsd === null && synced.effectiveCostUsd !== null && synced.effectiveCostUsd > 0) {
+    costPriceUsd = Number((synced.effectiveCostUsd / 100).toFixed(4));
+  }
+
+  const computedDefaultPkr =
+    pricePkr !== undefined
+      ? pricePkr
+      : costPriceUsd !== null && costPriceUsd > 0
+        ? Math.max(1, Math.ceil(costPriceUsd * pricingSettings.usdToPkrRate + pricingSettings.targetProfitMinPkr))
+        : 100;
+  const priceMinor = Math.max(100, Math.round(computedDefaultPkr * 100));
+
+  const pkgName = (customName || synced.title || externalSkuOrPid).trim().slice(0, 120);
+  const baseSlug = pkgName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '') || 'direct-item';
+  const slug = `${baseSlug}-dir-${Math.random().toString(36).slice(2, 7)}`;
+  const pkgId = uuidv4();
+
+  try {
+    await store.publishSyncedItem({
+      pkgId,
+      provider,
+      externalSkuOrPid,
+      name: pkgName,
+      slug,
+      categoryId: cat.id,
+      categoryName: cat.name,
+      price: priceMinor,
+      isAvailable: true,
+      routingMode: 'AUTO_PROVIDER',
+      preferredProvider: provider,
+      minMarginCents: 0,
+      imageUrl: '',
+      subtitle: 'Admin Direct Only',
+      allowBulkIds: true,
+      enableNameVerification: true,
+      requiresPlayerId: true,
+      receiptType: 'NONE',
+      receiptUcAmount: null,
+      receiptGameTitle: 'PUBG MOBILE',
+      receiptProductName: '',
+      receiptVipPoints: null,
+      apiCostUsd: costPriceUsd,
+      profitMarginMode: 'GLOBAL_RANGE',
+      profitMarginValue: null,
+      roundingStep: 1,
+      visibilityMode: 'ADMIN_ONLY_TEMP',
+      notes: 'Added via one-click Add to Direct (Admin Only).',
+      now,
+    });
+  } catch (err: any) {
+    const corrId = createCorrelationId();
+    console.error(`[admin/quick-direct] corrId=${corrId} publish error:`, err?.message || 'unknown');
+    res.status(500).json({
+      error: 'QUICK_DIRECT_CREATE_FAILED',
+      message: 'Could not save the Admin Direct product. Please try again.',
+      correlationId: corrId,
+    });
+    return;
+  }
+
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: req.adminUser!.id,
+    action: 'CATALOG_ITEM_QUICK_DIRECT_ADDED',
+    entityType: 'Package',
+    entityId: pkgId,
+    metadata: {
+      provider,
+      sku: externalSkuOrPid,
+      name: pkgName,
+      categoryId: cat.id,
+      price: priceMinor,
+      costPriceUsd,
+      visibilityMode: 'ADMIN_ONLY_TEMP',
+    },
+  });
+
+  res.status(201).json({
+    ok: true,
+    alreadyExists: false,
+    packageId: pkgId,
+    package: {
+      id: pkgId,
+      name: pkgName,
+      price: priceMinor,
+      visibilityMode: 'ADMIN_ONLY_TEMP',
+      isAvailable: true,
+    },
+    message: `Added "${pkgName}" to Direct (Admin Only) at Rs. ${Math.round(priceMinor / 100)}.`,
+  });
 });
 
 adminRouter.post('/packages/:packageId/mappings', async (req, res) => {
@@ -707,15 +1085,29 @@ adminRouter.post('/verifications/orders/:orderId/approve', async (req, res) => {
       entityId: req.params.orderId,
       metadata: result,
     });
-    let dispatchResult: any = null;
+    let queuedForDispatch = false;
+    let queueSeq: number | null = null;
     if (result.nextOrderStatus === 'QUEUED' && result.routingTarget !== 'MANUAL_DASHBOARD') {
-      try {
-        dispatchResult = await dispatchOrderToProvider(req.params.orderId, admin.id, false);
-      } catch (dispatchErr: any) {
-        console.warn('[auto-dispatch] post-approval dispatch error:', dispatchErr?.message || dispatchErr);
+      const ord = await store.findOrderById(req.params.orderId);
+      if (ord) {
+        const queueProvider = await resolvePrimaryProviderForOrder(ord);
+        if (queueProvider) {
+          const enq = await enqueueOrderForDispatch({
+            orderId: ord.id,
+            orderCode: ord.order_code,
+            idempotencyKey: String(ord.order_code || ord.id),
+            provider: queueProvider,
+            playerId: safeDecrypt(ord.player_id_enc),
+            batchId: ord.queue_batch_id || null,
+            batchStepIndex: typeof ord.queue_batch_step_index === 'number' ? ord.queue_batch_step_index : 0,
+          });
+          queuedForDispatch = enq.enqueued || enq.duplicate;
+          queueSeq = enq.queueSeq;
+        }
       }
+      kickAutomatedOrderCycle();
     }
-    res.json({ ok: true, ...result, dispatchResult });
+    res.json({ ok: true, ...result, queuedForDispatch, queueSeq });
   } catch (err: any) {
     if (err?.message === 'NOT_FOUND') {
       res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
@@ -778,7 +1170,17 @@ adminRouter.post('/verifications/topups/:txId/approve', async (req, res) => {
       return;
     }
     if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
-      res.status(409).json({ error: 'LEDGER_INTEGRITY_MISMATCH', message: 'Balance integrity check failed.' });
+      res.status(409).json({
+        error: 'LEDGER_INTEGRITY_MISMATCH',
+        message: 'Balance check could not be completed. Review the server audit log and retry.',
+      });
+      return;
+    }
+    if (err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT') {
+      res.status(409).json({
+        error: 'WALLET_INTEGRITY_VERSION_CONFLICT',
+        message: 'Concurrent balance update detected. Please refresh and retry.',
+      });
       return;
     }
     throw err;
@@ -821,6 +1223,99 @@ adminRouter.get('/orders/manual', async (_req, res) => {
   res.json({ orders: rows.map(formatAdminOrder) });
 });
 
+// Exact mirror of POST /api/v1/customer/orders/:orderId/receipt for admin panel order history
+adminRouter.post('/orders/:orderId/receipt', async (req, res) => {
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+
+  if (order.is_bulk_order) {
+    res.json({ available: false, message: 'Receipt is not available for bulk orders.' });
+    return;
+  }
+
+  if (order.order_status !== 'COMPLETED') {
+    res.json({ available: false, message: 'Receipt is only available for completed orders.' });
+    return;
+  }
+
+  const receiptType = normalizeProductReceiptType(order.receipt_type);
+  if (receiptType === 'NONE') {
+    res.json({ available: false, message: 'Receipt not available for this product.' });
+    return;
+  }
+
+  const playerId = safeDecrypt(order.player_id_enc).trim();
+  if (!playerId || playerId === 'REDEEM_CODE') {
+    res.json({ available: false, message: 'Receipt not available for redeem code orders.' });
+    return;
+  }
+
+  // Use cached valid nickname if available; otherwise fetch live from Ragner API right now
+  let playerName = order.player_nickname_enc ? safeDecrypt(order.player_nickname_enc).trim() : '';
+  if (!isValidReceiptPlayerName(playerName)) {
+    const check = await validatePlayerDirect(playerId, order.package_id, undefined, {
+      ignoreDisabledFlag: true,
+    });
+    const fetched = check.nickname || '';
+    if (!isValidReceiptPlayerName(fetched)) {
+      const detail =
+        check.message &&
+        (check.message.toLowerCase().includes('busy') ||
+          check.message.toLowerCase().includes('timed out'))
+          ? check.message
+          : 'Receipt not available — player name could not be verified.';
+      res.json({
+        available: false,
+        message: detail,
+      });
+      return;
+    }
+    playerName = fetched.trim();
+    await store.saveOrderPlayerNickname(order.id, encrypt(playerName)).catch(() => null);
+  }
+
+  const fallbackCompletedAt = order.completed_at || order.updated_at || order.created_at;
+  const meta = await store.ensureOrderReceiptMeta(order.id, order.package_id, fallbackCompletedAt, {
+    deterministicLegacy: true,
+  });
+
+  if (!meta.receiptOrderNumber) {
+    res.json({ available: false, message: 'Receipt not available.' });
+    return;
+  }
+
+  const configuredUc =
+    typeof order.receipt_uc_amount === 'number' && order.receipt_uc_amount > 0
+      ? order.receipt_uc_amount
+      : 0;
+  const ucAmount = configuredUc || parseUcAmountFromPackageName(order.package_name || '');
+  const gameTitle = String(order.receipt_game_title || 'PUBG MOBILE').trim() || 'PUBG MOBILE';
+  const receiptProductLabel =
+    String(order.receipt_product_name || '').trim() || order.package_name || '';
+  const vipPoints =
+    typeof order.receipt_vip_points === 'number' && order.receipt_vip_points > 0
+      ? Math.floor(order.receipt_vip_points)
+      : null;
+
+  res.json({
+    available: true,
+    receipt: {
+      type: receiptType,
+      orderNumber: meta.receiptOrderNumber,
+      completedAt: meta.completedAt,
+      playerId,
+      playerName,
+      packageName: receiptProductLabel,
+      ucAmount,
+      gameTitle,
+      vipPoints,
+    },
+  });
+});
+
 adminRouter.patch('/orders/:orderId/status', async (req, res) => {
   const admin = req.adminUser!;
   const parsed = adminUpdateOrderStatusSchema.safeParse(req.body);
@@ -830,17 +1325,20 @@ adminRouter.patch('/orders/:orderId/status', async (req, res) => {
   }
 
   const { orderStatus, notes, deliveryCodes } = parsed.data;
-  const cleanCodes = Array.isArray(deliveryCodes)
-    ? deliveryCodes.map((c) => c.trim()).filter(Boolean)
-    : [];
-  const deliveryCodesEnc = cleanCodes.length > 0 ? encrypt(JSON.stringify(cleanCodes)) : undefined;
+  const cleanCodes = Array.isArray(deliveryCodes) ? sanitizeDeliveryCodes(deliveryCodes) : [];
+  const deliveryCodesEnc = sealDeliveryCodes(cleanCodes) ?? undefined;
   try {
+    const cancelMeta =
+      orderStatus === 'CANCELLED'
+        ? { source: 'admin' as const, reason: (notes || '').trim() || 'Cancelled by admin' }
+        : undefined;
     const updated = await store.updateOrderStatusAtomic(
       req.params.orderId,
       orderStatus,
       notes,
       admin.id,
-      deliveryCodesEnc
+      deliveryCodesEnc,
+      cancelMeta
     );
     await logAudit({
       actorType: 'ADMIN',
@@ -848,7 +1346,12 @@ adminRouter.patch('/orders/:orderId/status', async (req, res) => {
       action: 'ORDER_STATUS_UPDATED',
       entityType: 'Order',
       entityId: req.params.orderId,
-      metadata: { orderStatus, notes: notes || '', deliveryCodesCount: cleanCodes.length },
+      metadata: {
+        orderStatus,
+        notes: notes || '',
+        deliveryCodesCount: cleanCodes.length,
+        ...(cancelMeta ? { cancelSource: cancelMeta.source, cancelReason: cancelMeta.reason } : {}),
+      },
     });
     res.json({ order: formatAdminOrder(updated) });
   } catch (err: any) {
@@ -864,8 +1367,26 @@ adminRouter.patch('/orders/:orderId/status', async (req, res) => {
       res.status(409).json({ error: 'ORDER_ALREADY_CANCELLED', message: 'Cancelled orders cannot be reopened.' });
       return;
     }
+    if (err?.message === 'ORDER_IN_FLIGHT') {
+      res.status(409).json({
+        error: 'ORDER_IN_FLIGHT',
+        code: 'ORDER_IN_FLIGHT',
+        message: 'Order dispatch is currently IN_FLIGHT with the supplier. Wait for completion or verify status before cancelling.',
+      });
+      return;
+    }
     if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
-      res.status(409).json({ error: 'LEDGER_INTEGRITY_MISMATCH', message: 'Wallet integrity check failed.' });
+      res.status(409).json({
+        error: 'LEDGER_INTEGRITY_MISMATCH',
+        message: 'Balance check could not be completed. Review the server audit log and retry.',
+      });
+      return;
+    }
+    if (err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT') {
+      res.status(409).json({
+        error: 'WALLET_INTEGRITY_VERSION_CONFLICT',
+        message: 'Concurrent balance update detected. Please refresh and retry.',
+      });
       return;
     }
     throw err;
@@ -892,10 +1413,231 @@ adminRouter.post('/orders/:orderId/dispatch', async (req, res) => {
 adminRouter.post('/orders/:orderId/sync', async (req, res) => {
   const result = await syncProviderOrderStatus(req.params.orderId, req.adminUser!.id);
   if (!result.ok) {
-    res.status(422).json({ error: 'SYNC_FAILED', message: result.message });
+    const httpStatus = result.code === 'MISSING_PROVIDER_ORDER_ID' ? 409 : 422;
+    res.status(httpStatus).json({
+      error: result.code || 'SYNC_FAILED',
+      code: result.code || 'SYNC_FAILED',
+      canAutoVerify: result.canAutoVerify ?? false,
+      message: result.message,
+    });
     return;
   }
   res.json(result);
+});
+
+adminRouter.post('/orders/:orderId/resolve-timeout', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = adminResolveTimeoutOrderSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid timeout resolution payload.',
+    });
+    return;
+  }
+
+  const orderId = req.params.orderId;
+  const now = new Date().toISOString();
+  const data = parsed.data;
+
+  try {
+    if (data.action === 'ATTACH_AND_COMPLETE') {
+      const cleanCodes = Array.isArray(data.deliveryCodes)
+        ? sanitizeDeliveryCodes(data.deliveryCodes)
+        : [];
+      const deliveryCodesEnc = sealDeliveryCodes(cleanCodes) ?? undefined;
+
+      const updated = await store.attachSupplierOrderAndComplete({
+        orderId,
+        providerOrderId: data.providerOrderId?.trim() || undefined,
+        notes: data.notes?.trim() || undefined,
+        deliveryCodesEnc,
+        now,
+      });
+
+      if (data.logApiSpend && data.spendAmountUsd && data.spendAmountUsd > 0) {
+        const spendProv = normalizeSpendProvider(
+          updated.provider_used ||
+            updated.dispatched_supplier ||
+            (updated.routing_target === 'TH_GAMER_QUEUE' ? 'TH_GAMERS' : null)
+        );
+        if (spendProv) {
+          logApiSpendFireAndForget({
+            provider: spendProv,
+            orderId: updated.id,
+            orderRef: String(updated.order_code || data.providerOrderId || updated.id),
+            idempotencyKey: `spend:manual-resolve:${updated.id}`,
+            kind: data.spendKind || 'DIFF_ALLOCATION',
+            costSource: 'manual_entry',
+            amountUsd: data.spendAmountUsd,
+            usageCategory: data.spendCategory || 'RETRY_OR_CONFLICT',
+            note:
+              data.notes?.trim() ||
+              `Manual timeout resolution (${data.providerOrderId?.trim() || updated.order_code})`,
+            actorId: admin.id,
+          });
+        }
+      }
+
+      await logAudit({
+        actorType: 'ADMIN',
+        actorId: admin.id,
+        action: 'TIMEOUT_ORDER_ATTACHED_COMPLETED',
+        entityType: 'Order',
+        entityId: orderId,
+        metadata: {
+          orderCode: updated.order_code,
+          providerOrderId: data.providerOrderId?.trim() || null,
+          deliveryCodesCount: cleanCodes.length,
+          loggedApiSpend: Boolean(data.logApiSpend && data.spendAmountUsd),
+        },
+      });
+
+      res.json({
+        ok: true,
+        order: formatAdminOrder(updated),
+        message: data.providerOrderId?.trim()
+          ? `Attached supplier ID ${data.providerOrderId.trim()} and marked completed.`
+          : 'Order manually resolved and marked completed.',
+      });
+      return;
+    }
+
+    // CONFIRM_NOT_PLACED
+    if (!data.allowRetry) {
+      const timeoutReason = `Confirmed not placed on supplier panel: ${data.notes.trim()}`;
+      const cancelled = await store.updateOrderStatusAtomic(
+        orderId,
+        'CANCELLED',
+        timeoutReason,
+        admin.id,
+        undefined,
+        { source: 'system', reason: timeoutReason }
+      );
+      await logAudit({
+        actorType: 'ADMIN',
+        actorId: admin.id,
+        action: 'TIMEOUT_ORDER_CONFIRMED_NOT_PLACED_CANCELLED',
+        entityType: 'Order',
+        entityId: orderId,
+        metadata: {
+          orderCode: cancelled.order_code,
+          notes: data.notes.trim(),
+          cancelSource: 'system',
+          cancelReason: timeoutReason,
+        },
+      });
+      res.json({
+        ok: true,
+        order: formatAdminOrder(cancelled),
+        message: 'Confirmed not placed — order cancelled and refunded if eligible.',
+      });
+      return;
+    }
+
+    const released = await store.releaseTimeoutOrderForRetry({
+      orderId,
+      notes: data.notes.trim(),
+      now,
+    });
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: admin.id,
+      action: 'TIMEOUT_ORDER_RELEASED_FOR_RETRY',
+      entityType: 'Order',
+      entityId: orderId,
+      metadata: { orderCode: released.order_code, notes: data.notes.trim() },
+    });
+    res.json({
+      ok: true,
+      order: formatAdminOrder(released),
+      message: 'Confirmed not placed — order moved back to QUEUED for manual retry (no auto-dispatch).',
+    });
+  } catch (err: any) {
+    if (err?.message === 'NOT_FOUND') {
+      res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+      return;
+    }
+    if (err?.message === 'PAYMENT_NOT_APPROVED') {
+      res.status(409).json({ error: 'PAYMENT_NOT_APPROVED', message: 'Approve payment before completing order.' });
+      return;
+    }
+    if (err?.message === 'ORDER_ALREADY_CANCELLED') {
+      res.status(409).json({ error: 'ORDER_ALREADY_CANCELLED', message: 'Cancelled orders cannot be reopened.' });
+      return;
+    }
+    if (err?.message === 'NOT_ELIGIBLE_FOR_RETRY') {
+      res.status(409).json({
+        error: 'NOT_ELIGIBLE_FOR_RETRY',
+        code: 'NOT_ELIGIBLE_FOR_RETRY',
+        message: 'Order is not a missing-ID timeout item eligible for retry release.',
+      });
+      return;
+    }
+    if (err?.message === 'ORDER_STATE_CHANGED') {
+      res.status(409).json({ error: 'ORDER_STATE_CHANGED', message: 'Order state changed concurrently. Refresh and try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.get('/orders/:orderId/codes', async (req, res) => {
+  const order = await store.findOrderById(req.params.orderId);
+  if (!order) {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+    return;
+  }
+  const codes = sanitizeDeliveryCodes(openDeliveryCodes(order.delivery_codes_enc));
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: req.adminUser!.id,
+    action: 'ADMIN_REVEALED_CODES',
+    entityType: 'Order',
+    entityId: order.id,
+    metadata: { codesCount: codes.length },
+  });
+  res.json({
+    orderId: order.id,
+    orderCode: order.order_code,
+    codes,
+    codesMasked: maskDeliveryCodes(codes),
+    codesCount: codes.length,
+  });
+});
+
+adminRouter.post('/providers/gorib/rotate-key', async (req, res) => {
+  const corrId = createCorrelationId();
+  const result = await goribRotateApiKey();
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: req.adminUser!.id,
+    action: 'GORIB_API_KEY_ROTATION_ATTEMPT',
+    entityType: 'Provider',
+    entityId: 'GORIB',
+    metadata: {
+      ok: result.ok,
+      status: result.status,
+      correlationId: corrId,
+    },
+  });
+  if (!result.ok) {
+    res.status(result.status >= 400 && result.status < 600 ? result.status : 502).json({
+      ok: false,
+      error: 'KEY_ROTATION_FAILED',
+      message: result.message || 'GORIB API key rotation failed.',
+      correlationId: corrId,
+    });
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    maskedKeyHint: result.newKeyHint,
+    message: result.message,
+  });
 });
 
 adminRouter.get('/orders/:orderId/qr-login/status', async (req, res) => {
@@ -904,6 +1646,8 @@ adminRouter.get('/orders/:orderId/qr-login/status', async (req, res) => {
     res.status(404).json({ error: 'NOT_DISPATCHED', message: 'Order has no provider order ID.' });
     return;
   }
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   const out = await proxyRagnerQrAction(order.provider_order_id, 'status');
   res.status(out.status).json(out.body);
 });
@@ -917,7 +1661,17 @@ adminRouter.get('/orders/:orderId/qr-login/preview', async (req, res) => {
   const out = await proxyRagnerQrAction(order.provider_order_id, 'preview', {
     version: typeof req.query.v === 'string' ? req.query.v : '1',
   });
-  if (out.contentType) res.setHeader('Content-Type', out.contentType);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  const safeCt =
+    out.contentType && /^image\/(jpeg|png)$/i.test(out.contentType)
+      ? out.contentType
+      : 'application/json';
+  res.setHeader('Content-Type', safeCt);
+  if (safeCt === 'application/json' && !Buffer.isBuffer(out.body)) {
+    res.status(out.status).json(out.body);
+    return;
+  }
   res.status(out.status).send(out.body);
 });
 
@@ -1121,6 +1875,7 @@ adminRouter.post('/packages', async (req, res) => {
       profitMarginMode: d.profitMarginMode || 'GLOBAL_RANGE',
       profitMarginValue: d.profitMarginValue ?? null,
       roundingStep: d.roundingStep || 1,
+      visibilityMode: d.visibilityMode || 'PUBLIC',
       notes: d.notes || null,
       now,
     });
@@ -1146,13 +1901,34 @@ adminRouter.post('/packages', async (req, res) => {
     }
   }
 
+  const pricingSettings = await store.getPricingSettings();
+  const costPriceUsd =
+    typeof d.apiCostUsd === 'number' && Number.isFinite(d.apiCostUsd) && d.apiCostUsd >= 0
+      ? Number(d.apiCostUsd.toFixed(4))
+      : null;
+  const salePricePkr = Number((d.price / 100).toFixed(2));
+  const costPricePkr =
+    costPriceUsd !== null ? Number((costPriceUsd * pricingSettings.usdToPkrRate).toFixed(2)) : null;
+  const netProfitPkr =
+    costPricePkr !== null ? Number((salePricePkr - costPricePkr).toFixed(2)) : null;
+
   await logAudit({
     actorType: 'ADMIN',
     actorId: req.adminUser!.id,
     action: 'PACKAGE_CREATED',
     entityType: 'Package',
     entityId: pkgId,
-    metadata: { name: d.name, price: d.price, routingMode, categoryId: cat.id, priceGroupId: appliedGroup?.id || null },
+    metadata: {
+      name: d.name,
+      price: d.price,
+      routingMode,
+      categoryId: cat.id,
+      priceGroupId: appliedGroup?.id || null,
+      costPriceUsd,
+      costPricePkr,
+      salePricePkr,
+      netProfitPkr,
+    },
   });
 
   res.status(201).json({
@@ -1184,6 +1960,11 @@ adminRouter.post('/packages', async (req, res) => {
       profitMarginMode: d.profitMarginMode || 'GLOBAL_RANGE',
       profitMarginValue: d.profitMarginValue ?? null,
       roundingStep: d.roundingStep || 1,
+      costPriceUsd,
+      costPricePkr,
+      salePricePkr,
+      netProfitPkr,
+      visibilityMode: d.visibilityMode || 'PUBLIC',
       notes: d.notes || '',
       updatedAt: now,
     },
@@ -1254,6 +2035,7 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     d.profitMarginValue !== undefined ? d.profitMarginValue : existing.profitMarginValue;
   const roundingStep = d.roundingStep !== undefined ? d.roundingStep : existing.roundingStep;
   const notes = d.notes !== undefined ? d.notes : existing.notes;
+  const visibilityMode = d.visibilityMode !== undefined ? d.visibilityMode : existing.visibilityMode;
   const now = new Date().toISOString();
 
   await store.updatePackage(existing.id, {
@@ -1280,6 +2062,7 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     profitMarginMode,
     profitMarginValue,
     roundingStep,
+    visibilityMode,
     notes,
     now,
   });
@@ -1308,6 +2091,17 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
     await store.unlinkPriceGroupFromPackage(existing.id, now);
   }
 
+  const pricingSettings = await store.getPricingSettings();
+  const costPriceUsd =
+    typeof apiCostUsd === 'number' && Number.isFinite(apiCostUsd) && apiCostUsd >= 0
+      ? Number(apiCostUsd.toFixed(4))
+      : null;
+  const salePricePkr = Number((price / 100).toFixed(2));
+  const costPricePkr =
+    costPriceUsd !== null ? Number((costPriceUsd * pricingSettings.usdToPkrRate).toFixed(2)) : null;
+  const netProfitPkr =
+    costPricePkr !== null ? Number((salePricePkr - costPricePkr).toFixed(2)) : null;
+
   await logAudit({
     actorType: 'ADMIN',
     actorId: req.adminUser!.id,
@@ -1323,6 +2117,10 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
       enableNameVerification,
       requiresPlayerId,
       priceGroupId: appliedGroup?.id ?? (d.priceGroupId === null ? null : undefined),
+      costPriceUsd,
+      costPricePkr,
+      salePricePkr,
+      netProfitPkr,
     },
   });
 
@@ -1355,6 +2153,11 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
       profitMarginMode: profitMarginMode || 'GLOBAL_RANGE',
       profitMarginValue: profitMarginValue ?? null,
       roundingStep: roundingStep || 1,
+      costPriceUsd,
+      costPricePkr,
+      salePricePkr,
+      netProfitPkr,
+      visibilityMode: visibilityMode || 'PUBLIC',
       notes: notes || '',
       updatedAt: now,
     },
@@ -1362,27 +2165,62 @@ adminRouter.patch('/packages/:packageId', async (req, res) => {
 });
 
 adminRouter.delete('/packages/:packageId', async (req, res) => {
-  const result = await store.deletePackage(req.params.packageId);
-  if (!result.ok) {
-    if (result.reason === 'ACTIVE_ORDERS') {
-      res.status(409).json({
-        error: 'PACKAGE_IN_USE',
-        message: `Cannot delete this product while ${result.count} active order(s) are still pending or processing. Complete or cancel them first.`,
-      });
-      return;
-    }
-    res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Product not found.' });
+  const packageId = String(req.params.packageId || '').trim();
+  if (!packageId) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Valid product ID is required.' });
     return;
   }
-  await logAudit({
-    actorType: 'ADMIN',
-    actorId: req.adminUser!.id,
-    action: 'PACKAGE_DELETED',
-    entityType: 'Package',
-    entityId: req.params.packageId,
-    metadata: { archivedOrders: result.archivedOrders || 0 },
-  });
-  res.json({ ok: true, archivedOrders: result.archivedOrders || 0 });
+  const archiveOnActive =
+    req.query.archiveOnActive === 'true' ||
+    req.query.archiveOnActive === '1' ||
+    req.body?.archiveOnActive === true;
+
+  try {
+    const result = await store.deletePackage(packageId, {
+      archiveOnActive,
+      actorId: req.adminUser!.id,
+    });
+    if (!result.ok) {
+      if (result.reason === 'ACTIVE_ORDERS') {
+        res.status(409).json({
+          error: 'PACKAGE_IN_USE',
+          count: result.count,
+          canArchive: true,
+          message: `Cannot delete this product while ${result.count} active order(s) are still pending or processing. You can hide/archive it instead or finish those orders first.`,
+        });
+        return;
+      }
+      res.status(404).json({ error: 'PACKAGE_NOT_FOUND', message: 'Product not found.' });
+      return;
+    }
+    const archivedInstead = Boolean(result.archivedInstead);
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: req.adminUser!.id,
+      action: archivedInstead ? 'PACKAGE_ARCHIVED_INSTEAD_OF_DELETE' : 'PACKAGE_DELETED',
+      entityType: 'Package',
+      entityId: packageId,
+      metadata: {
+        archivedInstead,
+        archivedOrders: result.archivedOrders || 0,
+        activeOrdersCount: result.count || 0,
+      },
+    });
+    res.json({
+      ok: true,
+      archivedInstead,
+      archivedOrders: result.archivedOrders || 0,
+      count: result.count || 0,
+    });
+  } catch (err: any) {
+    const corrId = createCorrelationId();
+    console.error(`[admin/delete-package] corrId=${corrId}`, err?.message || 'unknown');
+    res.status(500).json({
+      error: 'PACKAGE_DELETE_FAILED',
+      message: 'Could not delete this product. Please try again.',
+      correlationId: corrId,
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1558,9 +2396,32 @@ adminRouter.post('/customers/:customerId/settle-ledger', async (req, res) => {
       res.status(400).json({ error: 'NOTHING_TO_SETTLE', message: 'Unpaid ledger balance is already zero.' });
       return;
     }
+    if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
+      res.status(409).json({
+        error: 'LEDGER_INTEGRITY_MISMATCH',
+        message: 'Balance integrity check failed closed. Open Customer Integrity to inspect and re-seal.',
+      });
+      return;
+    }
+    if (err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT') {
+      res.status(409).json({
+        error: 'WALLET_INTEGRITY_VERSION_CONFLICT',
+        message: 'Concurrent balance update detected. Please refresh and retry.',
+      });
+      return;
+    }
     throw err;
   }
 });
+
+adminRouter.get('/wallets/:customerId/integrity', verifyCsrfProtection, handleGetWalletIntegrity);
+
+adminRouter.post(
+  '/wallets/:customerId/integrity/re-seal',
+  verifyCsrfProtection,
+  walletResealRateLimiter,
+  handleResealWalletIntegrity
+);
 
 adminRouter.post('/customers/:customerId/adjust-balance', async (req, res) => {
   const parsed = adjustCustomerBalanceSchema.safeParse(req.body || {});
@@ -1598,11 +2459,32 @@ adminRouter.post('/customers/:customerId/adjust-balance', async (req, res) => {
       return;
     }
     if (err?.message === 'LEDGER_INTEGRITY_MISMATCH') {
-      res.status(409).json({ error: 'LEDGER_INTEGRITY_MISMATCH', message: 'Wallet integrity check failed.' });
+      res.status(409).json({
+        error: 'LEDGER_INTEGRITY_MISMATCH',
+        message: 'Balance check could not be completed. Review the server audit log and retry.',
+      });
+      return;
+    }
+    if (err?.message === 'WALLET_INTEGRITY_VERSION_CONFLICT') {
+      res.status(409).json({
+        error: 'WALLET_INTEGRITY_VERSION_CONFLICT',
+        message: 'Concurrent balance update detected. Please refresh and retry.',
+      });
       return;
     }
     throw err;
   }
+});
+
+adminRouter.get('/customers/:customerId/wallet-audit', async (req, res) => {
+  const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 100));
+  const customer = await store.findCustomerById(req.params.customerId);
+  if (!customer) {
+    res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+    return;
+  }
+  const entries = await store.listWalletAuditLogs(req.params.customerId, limit);
+  res.json({ customerId: req.params.customerId, entries });
 });
 
 adminRouter.post('/customers/:customerId/invite', async (_req, res) => {
@@ -1951,6 +2833,7 @@ adminRouter.post('/orders/direct', async (req, res) => {
     salePricePkr,
     directCustomerNote,
     skipWalletDeduction,
+    keepDuplicates = false,
   } = parsed.data;
   const pkg = await store.findPackageById(packageId);
   if (!pkg) {
@@ -1968,9 +2851,8 @@ adminRouter.post('/orders/direct', async (req, res) => {
         : playerId.trim()
           ? [playerId]
           : [];
-    normalizedIds = Array.from(
-      new Set(rawList.map((id) => id.trim()).filter((id) => id.length >= 3))
-    );
+    const cleanedList = rawList.map((id) => id.trim()).filter((id) => id.length >= 3);
+    normalizedIds = keepDuplicates ? cleanedList : Array.from(new Set(cleanedList));
     if (normalizedIds.length === 0) {
       res.status(400).json({
         error: 'PLAYER_ID_REQUIRED',
@@ -1986,10 +2868,24 @@ adminRouter.post('/orders/direct', async (req, res) => {
       expandedIds.push(pid);
     }
   }
+  const uniqueExpandedCount = new Set(expandedIds).size;
+  const duplicateExpandedCount = Math.max(0, expandedIds.length - uniqueExpandedCount);
   if (expandedIds.length > 100) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
       message: 'Maximum 100 total top-up orders per checkout.',
+    });
+    return;
+  }
+  if (
+    keepDuplicates &&
+    duplicateExpandedCount > 20 &&
+    parsed.data.confirmDuplicates !== true
+  ) {
+    res.status(400).json({
+      error: 'DUPLICATE_CONFIRMATION_REQUIRED',
+      duplicateCount: duplicateExpandedCount,
+      message: `This batch contains ${duplicateExpandedCount} duplicate entries. Please confirm duplicate dispatch before submitting.`,
     });
     return;
   }
@@ -2055,185 +2951,240 @@ adminRouter.post('/orders/direct', async (req, res) => {
     });
   }
 
-  // Dispatch sequentially with safe pacing through the exact same atomic dispatch lock (no fallback)
-  const dispatchResults: any[] = [];
+  // Return 202 promptly once all orders are atomically persisted and enqueued in MongoDB FIFO queue.
+  // Worker drains strictly one-by-one per provider using atomic PENDING -> IN_FLIGHT locks (no fallback, no 409).
+  const batchId = baseRequestId;
+  const orderIds = createdOrders.map((o) => String(o.id));
+  let queuedCount = 0;
+
   for (let i = 0; i < createdOrders.length; i++) {
     const ord = createdOrders[i];
-    if (ord.order_status === 'QUEUED' && ord.routing_target !== 'MANUAL_DASHBOARD') {
-      try {
-        const resDispatch = await dispatchOrderToProvider(ord.id, admin.id, false);
-        dispatchResults.push({ orderId: ord.id, orderCode: ord.order_code, ...resDispatch });
-      } catch (err: any) {
-        dispatchResults.push({
-          orderId: ord.id,
-          orderCode: ord.order_code,
-          ok: false,
-          message: err?.message || 'Dispatch queued for manual check',
-        });
-      }
-      if (i < createdOrders.length - 1) {
-        await new Promise((r) => setTimeout(r, 350));
-      }
+    if (ord.order_status !== 'QUEUED' || ord.routing_target === 'MANUAL_DASHBOARD') continue;
+    const queueProvider = await resolvePrimaryProviderForOrder(ord);
+    if (!queueProvider) continue;
+    const enq = await enqueueOrderForDispatch({
+      orderId: String(ord.id),
+      orderCode: String(ord.order_code),
+      idempotencyKey: String(ord.order_code),
+      provider: queueProvider,
+      playerId: safeDecrypt(ord.player_id_enc),
+      batchId,
+      batchStepIndex: i,
+      batchTotal: createdOrders.length,
+    });
+    if (enq.queueSeq !== null) {
+      createdOrders[i] = {
+        ...ord,
+        queue_state: 'QUEUED',
+        queue_seq: enq.queueSeq,
+      };
+      queuedCount += 1;
     }
   }
 
-  const freshOrders = await Promise.all(
-    createdOrders.map((o) => store.findOrderById(o.id).catch(() => o))
-  );
+  if (queuedCount > 0 || createdOrders.some((o) => o.order_status === 'QUEUED' && o.routing_target !== 'MANUAL_DASHBOARD')) {
+    kickAutomatedOrderCycle();
+  }
 
-  res.status(201).json({
+  res.status(202).json({
     ok: true,
-    orders: freshOrders.filter(Boolean).map(formatAdminOrder),
-    dispatchResults,
+    status: 'ACCEPTED',
+    batchId,
+    orderIds,
+    queuedCount,
+    orders: createdOrders.map(formatAdminOrder),
     count: createdOrders.length,
   });
 });
 
-adminRouter.get('/net-worth', async (_req, res) => {
-  const balances = await getProviderBalancesCached();
-  let apiBalanceInput:
-    | {
-        totalUsdt: number;
-        available: boolean;
-        breakdown: { ragner: number | null; th: number | null; gorib: number | null };
-      }
-    | undefined;
-  if (balances) {
-    const ragnerVal =
-      balances.ragner.configured && balances.ragner.balanceCents !== null
-        ? Math.round(balances.ragner.balanceCents) / 100
-        : balances.ragner.configured && balances.ragner.balance !== null && Number.isFinite(Number(balances.ragner.balance))
-          ? Number(balances.ragner.balance)
-          : null;
-    const thVal =
-      balances.th.configured && balances.th.balanceUsd !== null
-        ? balances.th.balanceUsd
-        : balances.th.configured && balances.th.balanceCents !== null
-          ? Math.round(balances.th.balanceCents) / 100
-          : null;
-    const goribVal =
-      balances.gorib.configured && balances.gorib.balanceUsd !== null
-        ? balances.gorib.balanceUsd
-        : balances.gorib.configured && balances.gorib.balanceCents !== null
-          ? Math.round(balances.gorib.balanceCents) / 100
-          : null;
-    const totalUsdt = (ragnerVal || 0) + (thVal || 0) + (goribVal || 0);
-    const available = ragnerVal !== null || thVal !== null || goribVal !== null;
-    apiBalanceInput = {
-      totalUsdt: Math.round((totalUsdt + Number.EPSILON) * 100) / 100,
-      available,
-      breakdown: {
-        ragner: ragnerVal !== null ? Math.round((ragnerVal + Number.EPSILON) * 100) / 100 : null,
-        th: thVal !== null ? Math.round((thVal + Number.EPSILON) * 100) / 100 : null,
-        gorib: goribVal !== null ? Math.round((goribVal + Number.EPSILON) * 100) / 100 : null,
-      },
-    };
-  }
-  const summary = await store.getNetWorthSummary(apiBalanceInput);
+// ---------------------------------------------------------------------------
+// API $ / USDT SPEND LEDGER & VARIANCE RECONCILIATION (STRICT ADMIN)
+// ---------------------------------------------------------------------------
+adminRouter.get('/api-spend/summary', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawRange = String(req.query.range || '30d').toLowerCase();
+  const range: ApiSpendRange =
+    rawRange === 'today' || rawRange === '7d' || rawRange === '30d' || rawRange === 'all'
+      ? rawRange
+      : '30d';
+  const rawProvider = String(req.query.provider || 'ALL').toUpperCase();
+  const providerFilter: ApiSpendProvider | 'ALL' =
+    rawProvider === 'RAGNER' || rawProvider === 'GORIB' || rawProvider === 'TH_GAMERS'
+      ? rawProvider
+      : rawProvider === 'TH_GAMER'
+        ? 'TH_GAMERS'
+        : 'ALL';
+  const refreshBalances = req.query.refresh === '1' || req.query.refresh === 'true';
+  const liveHints = await getProviderBalanceHints(refreshBalances);
+  const summary = await getApiSpendSummary(range, providerFilter, liveHints);
   res.json(summary);
 });
 
-adminRouter.post('/net-worth/baseline', async (req, res) => {
-  const admin = req.adminUser!;
-  const parsed = netWorthBaselineSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({
-      error: 'VALIDATION_ERROR',
-      message: parsed.error.issues[0]?.message || 'Invalid baseline values.',
-    });
-    return;
-  }
-  const result = await store.setNetWorthBaseline(parsed.data, admin.id);
-  await logAudit({
-    actorType: 'ADMIN',
-    actorId: admin.id,
-    action: 'NET_WORTH_BASELINE',
-    entityType: 'NetWorthState',
-    entityId: 'default',
-    metadata: {
-      previous: result.previous,
-      next: {
-        binanceUsdt: result.summary.binanceUsdt,
-        cashLedgerPkr: result.summary.cashLedgerPkr,
-        otherPkr: result.summary.otherPkr,
-      },
-      note: parsed.data.note || '',
-    },
+adminRouter.get('/api-spend/usage', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawRange = String(req.query.range || 'today').toLowerCase();
+  const range: ApiSpendRange =
+    rawRange === 'today' || rawRange === '7d' || rawRange === '30d' || rawRange === 'all'
+      ? rawRange
+      : 'today';
+  const rawProvider = String(req.query.provider || 'ALL').toUpperCase();
+  const providerFilter: ApiSpendProvider | 'ALL' =
+    rawProvider === 'RAGNER' || rawProvider === 'GORIB' || rawProvider === 'TH_GAMERS'
+      ? rawProvider
+      : rawProvider === 'TH_GAMER'
+        ? 'TH_GAMERS'
+        : 'ALL';
+  const rawDate = typeof req.query.date === 'string' && req.query.date.trim() ? req.query.date.trim() : null;
+  const refreshBalances = req.query.refresh === '1' || req.query.refresh === 'true';
+  const [liveHints, pricing] = await Promise.all([
+    getProviderBalanceHints(refreshBalances),
+    store.getPricingSettings(),
+  ]);
+  const usage = await getApiUsageSummary({
+    range,
+    providerFilter,
+    date: rawDate,
+    usdToPkrRate: pricing?.usdToPkrRate ?? 292,
+    liveHints,
   });
-  res.json({ ok: true, ...result.summary });
+  res.json(usage);
 });
 
-adminRouter.post('/net-worth/convert-usdt', async (req, res) => {
+adminRouter.post('/api-spend/reconcile', async (req, res) => {
   const admin = req.adminUser!;
-  const parsed = netWorthConvertUsdtSchema.safeParse(req.body);
+  const parsed = apiSpendReconcileSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: parsed.error.issues[0]?.message || 'Invalid conversion values.',
+      message: parsed.error.issues[0]?.message || 'Invalid balance checkpoint payload.',
     });
     return;
   }
   try {
-    const result = await store.convertCashToUsdt(parsed.data, admin.id);
+    const entry = await recordBalanceCheckpoint({
+      provider: parsed.data.provider,
+      actualBalanceUsd: parsed.data.actualBalanceUsd,
+      usageCategory: parsed.data.usageCategory ?? null,
+      orderRef: parsed.data.orderRef || 'CHECKPOINT',
+      note: parsed.data.note || '',
+      actorId: admin.id,
+    });
     await logAudit({
       actorType: 'ADMIN',
       actorId: admin.id,
-      action: 'USDT_CONVERSION',
-      entityType: 'NetWorthState',
-      entityId: 'default',
+      action: 'API_SPEND_RECONCILE',
+      entityType: 'ApiSpendLog',
+      entityId: entry.id,
       metadata: {
-        pkrSpent: result.pkrSpent,
-        usdtBought: result.usdtBought,
-        effectiveRate: result.effectiveRate,
-        allowOverride: Boolean(parsed.data.allowOverride),
-        note: parsed.data.note || '',
+        provider: entry.provider,
+        balanceBeforeUsd: entry.balanceBeforeUsd,
+        balanceAfterUsd: entry.balanceAfterUsd,
+        varianceUsd: entry.varianceUsd,
+        usageCategory: entry.usageCategory,
       },
     });
-    res.json({ ok: true, effectiveRate: result.effectiveRate, ...result.summary });
+    const liveHints = await getProviderBalanceHints(false);
+    const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+    res.status(201).json({ ok: true, entry, summary });
   } catch (err: any) {
-    if (err?.message === 'INSUFFICIENT_CASH_LEDGER') {
-      res.status(409).json({
-        error: 'INSUFFICIENT_CASH_LEDGER',
-        message: 'PKR spent exceeds the accumulated cash ledger. Enable override to force record.',
-      });
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
       return;
     }
     throw err;
   }
 });
 
-adminRouter.post('/net-worth/adjust', async (req, res) => {
+adminRouter.post('/api-spend/allocation', async (req, res) => {
   const admin = req.adminUser!;
-  const parsed = netWorthAdjustSchema.safeParse(req.body);
+  const parsed = apiSpendAllocationSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
       error: 'VALIDATION_ERROR',
-      message: parsed.error.issues[0]?.message || 'Invalid adjustment values.',
+      message: parsed.error.issues[0]?.message || 'Invalid diff allocation payload.',
     });
     return;
   }
   try {
-    const result = await store.adjustCashLedger(parsed.data, admin.id);
+    const entry = await recordDiffAllocation({
+      provider: parsed.data.provider,
+      amountUsd: parsed.data.amountUsd,
+      usageCategory: parsed.data.usageCategory,
+      orderId: parsed.data.orderId ?? null,
+      orderRef: parsed.data.orderRef || '',
+      note: parsed.data.note,
+      checkpointId: parsed.data.checkpointId ?? null,
+      actorId: admin.id,
+    });
     await logAudit({
       actorType: 'ADMIN',
       actorId: admin.id,
-      action: 'CASH_ADJUSTMENT',
-      entityType: 'NetWorthState',
-      entityId: 'default',
+      action: 'API_SPEND_DIFF_ALLOCATION',
+      entityType: 'ApiSpendLog',
+      entityId: entry.id,
       metadata: {
-        direction: result.direction,
-        amountPkr: result.amountPkr,
-        note: parsed.data.note,
-        allowOverride: Boolean(parsed.data.allowOverride),
+        provider: entry.provider,
+        amountUsd: entry.amountUsd,
+        usageCategory: entry.usageCategory,
+        orderRef: entry.orderRef,
       },
     });
-    res.json({ ok: true, ...result.summary });
+    const liveHints = await getProviderBalanceHints(false);
+    const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+    res.status(201).json({ ok: true, entry, summary });
   } catch (err: any) {
-    if (err?.message === 'INSUFFICIENT_CASH_LEDGER') {
-      res.status(409).json({
-        error: 'INSUFFICIENT_CASH_LEDGER',
-        message: 'Adjustment exceeds current cash ledger. Enable override to force subtract.',
-      });
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/api-spend/top-up', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = apiSpendTopUpSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid USDT top-up payload.',
+    });
+    return;
+  }
+  try {
+    const result = await recordProviderTopUp({
+      provider: parsed.data.provider,
+      amountUsd: parsed.data.amountUsd,
+      ratePkrPerUsd: parsed.data.ratePkrPerUsd,
+      note: parsed.data.note || '',
+      actorId: admin.id,
+    });
+    await logAudit({
+      actorType: 'ADMIN',
+      actorId: admin.id,
+      action: 'API_SPEND_TOP_UP',
+      entityType: 'ApiSpendLog',
+      entityId: result.entry.id,
+      metadata: {
+        provider: result.entry.provider,
+        amountUsd: result.entry.amountUsd,
+        ratePkrPerUsd: result.entry.ratePkrPerUsd,
+        balanceBeforeUsd: result.entry.balanceBeforeUsd,
+        balanceAfterUsd: result.entry.balanceAfterUsd,
+        avgRatePkrPerUsd: result.providerState.avgRatePkrPerUsd,
+      },
+    });
+    const liveHints = await getProviderBalanceHints(false);
+    const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+    res.status(201).json({
+      ok: true,
+      entry: result.entry,
+      providerState: result.providerState,
+      summary,
+    });
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
       return;
     }
     throw err;
@@ -2343,6 +3294,278 @@ adminRouter.post('/push/test', async (req, res) => {
     }
     res.json({ ok: true, ...result });
   } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.get('/push/discord-status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getAdminDiscordStatus());
+});
+
+adminRouter.post('/push/discord-test', async (_req, res) => {
+  const result = await sendTestAdminDiscord();
+  if (!result.enabled) {
+    res.status(503).json({
+      ok: false,
+      status: null,
+      enabled: false,
+      delivered: false,
+      error: 'DISCORD_NOT_CONFIGURED',
+      message: result.message || 'DISCORD_WEBHOOK_URL is not set on the server.',
+    });
+    return;
+  }
+  res.json({
+    ok: result.ok,
+    status: result.status,
+    enabled: result.enabled,
+    delivered: result.delivered,
+    message: result.message,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CATALOG VISIBILITY SAFEGUARDS & LOW-BALANCE AUTO-HIDE
+// ---------------------------------------------------------------------------
+adminRouter.patch('/packages/:packageId/visibility', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = packageVisibilityUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid visibility update payload.',
+    });
+    return;
+  }
+
+  try {
+    const updated = await updatePackageVisibility({
+      packageId: req.params.packageId,
+      actorId: admin.id,
+      tempRemoved: parsed.data.tempRemoved,
+      tempRemovedReason: parsed.data.tempRemovedReason,
+      tempRemovedUntil: parsed.data.tempRemovedUntil,
+      visibilityMode: parsed.data.visibilityMode,
+      speedBadge: parsed.data.speedBadge,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Package not found.' });
+      return;
+    }
+    res.json({ ok: true, package: updated });
+  } catch (err: any) {
+    if (String(err?.message || '').startsWith('IMMUTABLE_ID_VIOLATION')) {
+      res.status(409).json({ error: 'IMMUTABLE_ID_VIOLATION', message: err.message });
+      return;
+    }
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/providers/:provider/check-low-balance-hide', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = lowBalanceAutoHideCheckSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid low-balance threshold parameters.',
+    });
+    return;
+  }
+  try {
+    const thresholdUsd = parsed.data.thresholdUsd ?? 5;
+    const hysteresisUsd =
+      typeof parsed.data.resumeThresholdUsd === 'number'
+        ? Math.max(0, parsed.data.resumeThresholdUsd - thresholdUsd)
+        : 2;
+    const result = await evaluateLowBalanceAutoHide(req.params.provider, {
+      actorId: admin.id,
+      thresholdUsd,
+      hysteresisUsd,
+      cooldownMinutes: 15,
+    });
+    res.json(result);
+  } catch (err: any) {
+    if (err?.message === 'INVALID_PROVIDER') {
+      res.status(400).json({ error: 'INVALID_PROVIDER', message: 'Unsupported provider.' });
+      return;
+    }
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1-CLICK CUSTOMER DEVICE REGISTRATION CODE & DEVICE RESET
+// ---------------------------------------------------------------------------
+adminRouter.post('/customers/:customerId/device-code', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = issueCustomerDeviceCodeSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid device code options.',
+    });
+    return;
+  }
+
+  const customer = await store.findCustomerById(req.params.customerId);
+  if (!customer) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Customer not found.' });
+    return;
+  }
+
+  const expiresInHours = parsed.data.expiresInHours ?? 24;
+  const maxDevices = 1;
+  const rawCode = generateInviteToken().slice(0, 12).toUpperCase();
+  const codeHash = hashToken(rawCode);
+  const codeHint = rawCode.slice(0, 4);
+  const expiresAt = new Date(Date.now() + expiresInHours * 60 * 60 * 1000).toISOString();
+  const customerName = safeDecrypt(customer.displayNameEnc);
+
+  const record = await store.createInvitationCode({
+    id: uuidv4(),
+    label: (parsed.data.label || `Device code for ${customerName || customer.id.slice(0, 8)}`).slice(0, 80),
+    codeHash,
+    codeHint,
+    maxDevices,
+    expiresAt,
+    createdBy: admin.id,
+  });
+
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'CUSTOMER_DEVICE_CODE_ISSUED',
+    entityType: 'Customer',
+    entityId: customer.id,
+    metadata: {
+      inviteId: record.id,
+      codeHint,
+      maxDevices,
+      expiresInHours,
+    },
+  });
+
+  res.status(201).json({
+    ok: true,
+    code: rawCode,
+    codeHint,
+    expiresAt,
+    maxDevices,
+    inviteId: record.id,
+  });
+});
+
+adminRouter.post('/customers/:customerId/reset-devices', async (req, res) => {
+  const admin = req.adminUser!;
+  const customer = await store.findCustomerById(req.params.customerId);
+  if (!customer) {
+    res.status(404).json({ error: 'NOT_FOUND', message: 'Customer not found.' });
+    return;
+  }
+
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim().length > 0
+      ? req.body.reason.trim().slice(0, 160)
+      : 'Admin reset trusted devices';
+
+  const result = await store.revokeAllDevicesForUser({
+    userId: customer.id,
+    adminId: admin.id,
+    reason,
+  });
+
+  for (const did of result.deviceIds) {
+    clearDeviceCache(customer.id, did);
+  }
+
+  await logAudit({
+    actorType: 'ADMIN',
+    actorId: admin.id,
+    action: 'CUSTOMER_DEVICES_RESET',
+    entityType: 'Customer',
+    entityId: customer.id,
+    metadata: {
+      revokedCount: result.revokedCount,
+      reason,
+    },
+  });
+
+  res.json({
+    ok: true,
+    revokedCount: result.revokedCount,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CHECKPOINT-AWARE SOCIAL REPORT (ZERO PII, ZERO COST/PROFIT)
+// ---------------------------------------------------------------------------
+adminRouter.get('/social-report', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const lastReportedDate =
+      typeof req.query.lastReportedDate === 'string' && req.query.lastReportedDate.trim()
+        ? req.query.lastReportedDate.trim()
+        : null;
+    const report = await getAdminSocialReport({ lastReportedDate });
+    res.json(report);
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/social-report/advance', async (req, res) => {
+  const admin = req.adminUser!;
+  const parsed = socialReportAdvanceSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Invalid checkpoint note.',
+    });
+    return;
+  }
+  try {
+    const report = await advanceSocialReportCheckpoint(admin.id, parsed.data.checkpointAt ?? null);
+    res.json(report);
+  } catch (err: any) {
+    if (err?.message === 'DB_UNAVAILABLE') {
+      res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+      return;
+    }
+    throw err;
+  }
+});
+
+adminRouter.post('/social-report/undo', async (req, res) => {
+  const admin = req.adminUser!;
+  try {
+    const report = await undoSocialReportCheckpoint(admin.id);
+    res.json(report);
+  } catch (err: any) {
+    if (err?.message === 'NO_CHECKPOINT_HISTORY') {
+      res.status(409).json({
+        error: 'NO_CHECKPOINT_HISTORY',
+        message: 'No previous checkpoint available to undo.',
+      });
+      return;
+    }
     if (err?.message === 'DB_UNAVAILABLE') {
       res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
       return;

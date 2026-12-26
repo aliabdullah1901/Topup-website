@@ -2,6 +2,14 @@
  * Intentionally does NOT intercept fetch requests or cache API/app assets.
  */
 
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
 self.addEventListener('push', (event) => {
   let data = {
     title: 'Candy E Store · Admin Alert',

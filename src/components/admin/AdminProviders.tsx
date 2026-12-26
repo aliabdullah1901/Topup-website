@@ -101,15 +101,37 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
   const th = providers?.th;
   const gorib = providers?.gorib;
   const warnThreshold = providers?.lowBalanceWarnCents ?? 2500;
+  const usdToPkrRate =
+    typeof providers?.usdToPkrRate === 'number' && Number.isFinite(providers.usdToPkrRate) && providers.usdToPkrRate > 0
+      ? providers.usdToPkrRate
+      : 292;
+
+  const formatPkrAmt = (val: number | null | undefined) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
+    return `Rs. ${Math.round(val).toLocaleString('en-US')}`;
+  };
+
+  const ragnerUsd =
+    ragner?.configured && typeof ragner.balanceUsd === 'number'
+      ? ragner.balanceUsd
+      : ragner?.configured && ragner.balance !== null && Number.isFinite(Number(ragner.balance))
+        ? Number(ragner.balance)
+        : null;
+  const thUsd = th?.configured && typeof th.balanceUsd === 'number' && Number.isFinite(th.balanceUsd) ? th.balanceUsd : null;
+  const goribUsd = gorib?.configured && typeof gorib.balanceUsd === 'number' && Number.isFinite(gorib.balanceUsd) ? gorib.balanceUsd : null;
 
   const cards = [
     {
       key: 'RAGNER',
       name: 'Ragner (Direct)',
       configured: Boolean(ragner?.configured),
-      balanceText: ragner?.configured && ragner.balance !== null ? `$${Number(ragner.balance).toFixed(2)}` : '—',
+      balanceUsd: ragnerUsd,
+      balanceText: ragnerUsd !== null ? `$${ragnerUsd.toFixed(2)}` : '—',
+      balancePkr: ragner?.balancePkr ?? (ragnerUsd !== null ? ragnerUsd * usdToPkrRate : null),
+      syncStatus: ragner?.syncStatus || (ragner?.error ? 'error' : ragnerUsd !== null ? 'ok' : 'error'),
+      lastSyncedAt: ragner?.lastSyncedAt || providers?.checkedAt || null,
       lowBalance: Boolean(ragner?.lowBalance),
-      error: ragner?.error || null,
+      error: ragner?.lastError || ragner?.error || null,
       envHint: 'RAGNER_API_KEY',
       account: ragner?.username || '',
     },
@@ -117,9 +139,13 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
       key: 'TH_GAMER',
       name: 'TH Gamers (Proxied)',
       configured: Boolean(th?.configured),
-      balanceText: th?.configured && th.balanceUsd !== null ? `$${th.balanceUsd.toFixed(2)}` : '—',
+      balanceUsd: thUsd,
+      balanceText: thUsd !== null ? `$${thUsd.toFixed(2)}` : '—',
+      balancePkr: th?.balancePkr ?? (thUsd !== null ? thUsd * usdToPkrRate : null),
+      syncStatus: th?.syncStatus || (th?.error ? 'error' : thUsd !== null ? 'ok' : 'error'),
+      lastSyncedAt: th?.lastSyncedAt || providers?.checkedAt || null,
       lowBalance: Boolean(th?.lowBalance),
-      error: th?.error || null,
+      error: th?.lastError || th?.error || null,
       envHint: 'TH_API_KEY',
       account: proxyState?.activeIp ? `IP ${proxyState.activeIp}` : '',
     },
@@ -127,18 +153,26 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
       key: 'GORIB',
       name: 'GORIB (Direct)',
       configured: Boolean(gorib?.configured),
-      balanceText: gorib?.configured && gorib.balanceUsd !== null ? `$${gorib.balanceUsd.toFixed(2)}` : '—',
+      balanceUsd: goribUsd,
+      balanceText: goribUsd !== null ? `$${goribUsd.toFixed(2)}` : '—',
+      balancePkr: gorib?.balancePkr ?? (goribUsd !== null ? goribUsd * usdToPkrRate : null),
+      syncStatus: gorib?.syncStatus || (gorib?.error ? 'error' : goribUsd !== null ? 'ok' : 'error'),
+      lastSyncedAt: gorib?.lastSyncedAt || providers?.checkedAt || null,
       lowBalance: Boolean(gorib?.lowBalance),
-      error: gorib?.error || null,
+      error: gorib?.lastError || gorib?.error || null,
       envHint: 'GORIB_API_KEY',
       account: gorib?.accountName || '',
     },
   ];
 
-  const totalUsdCents =
-    (ragner?.configured && ragner.balanceCents ? ragner.balanceCents : 0) +
-    (th?.configured && th.balanceCents ? th.balanceCents : 0) +
-    (gorib?.configured && gorib.balanceCents ? gorib.balanceCents : 0);
+  const totalUsd =
+    typeof providers?.totalAvailableUsd === 'number' && Number.isFinite(providers.totalAvailableUsd)
+      ? providers.totalAvailableUsd
+      : (ragnerUsd ?? 0) + (thUsd ?? 0) + (goribUsd ?? 0);
+  const totalPkr =
+    typeof providers?.totalAvailablePkr === 'number' && Number.isFinite(providers.totalAvailablePkr)
+      ? providers.totalAvailablePkr
+      : totalUsd * usdToPkrRate;
 
   const proxyBadgeTone =
     proxyState?.status === 'ACTIVE'
@@ -150,20 +184,23 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
           : 'neutral';
 
   return (
-    <div className="space-y-5">
-      <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden">
+    <div className="space-y-5 min-w-0">
+      <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-x-clip min-w-0">
         <div className="p-4 border-b border-[#22242A] flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-[14px] font-semibold text-[#F4F4F5]">Balance Check</h2>
+            <h2 className="text-[14px] font-semibold text-[#F4F4F5]">Available API Balances (PKR)</h2>
             <p className="text-[12px] text-[#8E929E] mt-0.5">
-              Live supplier balances in USD. Low balance warning below {formatUsd(warnThreshold)} moves new orders to Manual Processing automatically.
+              Live supplier balances converted directly at Rs. {usdToPkrRate.toFixed(2)} / USD. Low balance warning below {formatUsd(warnThreshold)}. Failed syncs never trigger auto-hide.
             </p>
           </div>
-          <div className="flex items-center gap-3">
-            <div className="text-right hidden sm:block">
-              <div className="text-[11px] text-[#8E929E]">Combined Available (USD)</div>
-              <div className="text-[14px] font-semibold font-mono tabular-nums text-[#F4F4F5]">
-                {formatUsd(totalUsdCents)}
+          <div className="flex items-center gap-4">
+            <div className="text-right">
+              <div className="text-[10.5px] uppercase tracking-wider text-[#8E929E]">Total Available</div>
+              <div className="text-[15px] font-semibold font-mono tabular-nums text-[#4ADE80]">
+                {formatPkrAmt(totalPkr)}
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-[#8E929E]">
+                ${totalUsd.toFixed(2)} USD
               </div>
             </div>
             <button
@@ -173,7 +210,7 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
                 onRefresh();
                 loadProxyAndStorage();
               }}
-              className="h-8 px-3 text-[12px] font-medium text-[#F4F4F5] bg-[#0B0C0E] hover:bg-[#1A1C21] disabled:opacity-50 border border-[#22242A] rounded-[4px] flex items-center gap-1.5 transition-colors"
+              className="h-8 px-3 text-[12px] font-medium text-[#F4F4F5] bg-[#0B0C0E] hover:bg-[#1A1C21] disabled:opacity-50 border border-[#22242A] rounded-[4px] flex items-center gap-1.5 transition-colors whitespace-nowrap"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               {loading ? 'Checking...' : 'Refresh'}
@@ -183,48 +220,61 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
 
         <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-[#22242A]">
           {cards.map((card) => {
+            const hasError = card.configured && (card.syncStatus === 'error' || Boolean(card.error));
             const statusLabel = !card.configured
-              ? 'Not Connected'
-              : card.error
-                ? 'Unavailable'
+              ? 'Unset'
+              : hasError
+                ? 'Sync Error'
                 : card.lowBalance
                   ? 'Low Balance'
-                  : 'Ready';
+                  : 'Synced';
             const statusTone = !card.configured
               ? 'neutral'
-              : card.error
+              : hasError
                 ? 'danger'
                 : card.lowBalance
                   ? 'warning'
                   : 'success';
 
             return (
-              <div key={card.key} className="p-6 flex flex-col justify-between gap-4">
+              <div key={card.key} className="p-5 flex flex-col justify-between gap-4 min-w-0">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-[15px] font-semibold text-[#F4F4F5]">{card.name}</h3>
+                  <div className="min-w-0">
+                    <h3 className="text-[14.5px] font-semibold text-[#F4F4F5] truncate">{card.name}</h3>
                     {card.account && (
-                      <div className="text-[12px] text-[#8E929E] mt-0.5 font-mono">{card.account}</div>
+                      <div className="text-[11.5px] text-[#8E929E] mt-0.5 font-mono truncate">{card.account}</div>
                     )}
                   </div>
                   <StatusTag label={statusLabel} tone={statusTone} />
                 </div>
 
                 <div>
-                  <div className="text-[11px] text-[#8E929E]">Available Balance (USD)</div>
+                  <div className="text-[11px] text-[#8E929E]">Available (PKR Equivalent)</div>
                   <div
-                    className={`text-[30px] font-semibold font-mono tabular-nums mt-1 ${
-                      card.lowBalance ? 'text-[#FBBF24]' : 'text-[#F4F4F5]'
+                    className={`text-[28px] font-semibold font-mono tabular-nums mt-0.5 ${
+                      hasError
+                        ? 'text-[#FCA5A5]'
+                        : card.lowBalance
+                          ? 'text-[#FBBF24]'
+                          : 'text-[#F4F4F5]'
                     }`}
                   >
-                    {card.balanceText}
+                    {card.balancePkr !== null ? formatPkrAmt(card.balancePkr) : '—'}
                   </div>
-                  {card.error && (
-                    <p className="text-[12px] text-[#F87171] mt-2">{card.error}</p>
+                  <div className="text-[12px] font-mono tabular-nums text-[#93C5FD] mt-0.5">
+                    Raw: {card.balanceText} USD
+                  </div>
+                  {card.error && card.configured && (
+                    <p className="text-[11.5px] text-[#F87171] mt-2 break-words">{card.error}</p>
                   )}
                   {!card.configured && (
-                    <p className="text-[12px] text-[#8E929E] mt-2">
+                    <p className="text-[11.5px] text-[#8E929E] mt-2">
                       Server secret <span className="font-mono text-[#D4D6DC]">{card.envHint}</span> is not set in this environment.
+                    </p>
+                  )}
+                  {card.lastSyncedAt && (
+                    <p className="text-[10.5px] font-mono text-[#71717A] mt-2">
+                      Synced {formatTimestamp(card.lastSyncedAt)}
                     </p>
                   )}
                 </div>
@@ -235,7 +285,7 @@ export function AdminProviders({ providers, loading, onRefresh }: AdminProviders
 
         {providers?.checkedAt && (
           <div className="px-4 py-2.5 border-t border-[#22242A] bg-[#0F1013] text-[11px] text-[#8E929E] font-mono">
-            Last checked {formatTimestamp(providers.checkedAt)}
+            Last checked {formatTimestamp(providers.checkedAt)} · Conversion rate: Rs. {usdToPkrRate.toFixed(2)} / USD
           </div>
         )}
       </section>

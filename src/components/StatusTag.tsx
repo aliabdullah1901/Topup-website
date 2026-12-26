@@ -28,7 +28,9 @@ export function paymentStatusTone(status: string): StatusTagProps['tone'] {
 export function orderStatusTone(status: string): StatusTagProps['tone'] {
   if (status === 'COMPLETED') return 'success';
   if (status === 'QUEUED') return 'accent';
-  if (status === 'MANUAL_PROCESSING' || status === 'PENDING_PAYMENT') return 'warning';
+  if (status === 'MANUAL_PROCESSING' || status === 'PENDING_PAYMENT' || status === 'HELD_REVIEW') {
+    return 'warning';
+  }
   return 'danger';
 }
 

@@ -62,11 +62,18 @@ export function getAuthHeaders(): Record<string, string> {
 export class ApiError extends Error {
   status: number;
   code: string;
+  details: Record<string, unknown> | null;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: Record<string, unknown> | null = null
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -104,14 +111,23 @@ export async function apiFetch<T>(
   }
 
   if (!res.ok) {
-    if ((res.status === 401 || res.status === 403) && !skipAuthReset) {
+    const errCode = data?.error || `HTTP_${res.status}`;
+    const isAuthRevocation =
+      res.status === 401 ||
+      (res.status === 403 &&
+        (errCode === 'DEVICE_NOT_REGISTERED' ||
+          errCode === 'ACCOUNT_BLOCKED' ||
+          errCode === 'SESSION_REVOKED' ||
+          errCode === 'SESSION_EXPIRED'));
+    if (isAuthRevocation && !skipAuthReset) {
       clearAuthToken();
       if (unauthorizedHandler) unauthorizedHandler();
     }
     throw new ApiError(
       res.status,
-      data?.error || `HTTP_${res.status}`,
-      data?.message || `Request failed with status ${res.status}`
+      errCode,
+      data?.message || `Request failed with status ${res.status}`,
+      data && typeof data === 'object' ? (data as Record<string, unknown>) : null
     );
   }
 

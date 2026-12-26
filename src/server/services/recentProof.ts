@@ -101,8 +101,10 @@ export function recordCompletedOrderProof(input: {
   playerId?: string | null;
   playerIdEnc?: string | null;
   completedAt: string;
+  visibilityMode?: string | null;
 }): void {
   try {
+    if (input.visibilityMode === 'ADMIN_ONLY_TEMP') return;
     const rawId = input.playerId ?? (input.playerIdEnc ? safeDecrypt(input.playerIdEnc) : '');
     const id = makeAnonId(`proof:${input.orderId}`);
     const entry: InternalProofEntry = {
@@ -116,6 +118,33 @@ export function recordCompletedOrderProof(input: {
     lastLoadedAt = Date.now();
   } catch {
     // Never let proof cache errors affect order completion
+  }
+}
+
+/**
+ * Fail-closed wrapper for completion sites: verifies the package is not ADMIN_ONLY_TEMP
+ * before pushing into the public login proof feed.
+ */
+export async function recordCompletedOrderProofIfPublic(input: {
+  orderId: string;
+  packageId?: string | null;
+  packageName: string;
+  playerId?: string | null;
+  playerIdEnc?: string | null;
+  completedAt: string;
+}): Promise<void> {
+  try {
+    if (input.packageId && isMongooseConnected()) {
+      const pkg = (await PackageModel.findById(input.packageId)
+        .select({ visibilityMode: 1 })
+        .lean()) as { visibilityMode?: string | null } | null;
+      if (pkg?.visibilityMode === 'ADMIN_ONLY_TEMP') {
+        return;
+      }
+    }
+    recordCompletedOrderProof(input);
+  } catch {
+    // Fail-closed: never risk exposing an admin-only order on public proof feed
   }
 }
 
@@ -141,40 +170,49 @@ async function warmProofCacheFromDb(): Promise<void> {
           updatedAt: 1,
           createdAt: 1,
         })
-        .sort({ completedAt: -1 })
+        .sort({ completedAt: -1, updatedAt: -1 })
         .limit(MAX_ITEMS)
+        .maxTimeMS(6000)
         .lean()) as any[];
 
-      // Only query PackageModel for completed orders missing packageNameSnapshot
-      const missingPkgIds = Array.from(
-        new Set(docs.filter((d) => !d.packageNameSnapshot && d.packageId).map((d) => String(d.packageId)))
+      const allPkgIds = Array.from(
+        new Set(docs.filter((d) => d.packageId).map((d) => String(d.packageId)))
       );
       const pkgMap = new Map<string, string>();
-      if (missingPkgIds.length > 0) {
-        const pkgs = (await PackageModel.find({ _id: { $in: missingPkgIds } })
-          .select({ _id: 1, name: 1 })
+      const adminOnlyPkgIds = new Set<string>();
+      if (allPkgIds.length > 0) {
+        const pkgs = (await PackageModel.find({ _id: { $in: allPkgIds } })
+          .select({ _id: 1, name: 1, visibilityMode: 1 })
           .lean()) as any[];
         for (const p of pkgs) {
-          if (p?._id && p?.name) pkgMap.set(String(p._id), String(p.name));
+          if (!p?._id) continue;
+          const pid = String(p._id);
+          if (p.visibilityMode === 'ADMIN_ONLY_TEMP') {
+            adminOnlyPkgIds.add(pid);
+          }
+          if (p.name) pkgMap.set(pid, String(p.name));
         }
       }
 
-      const entries: InternalProofEntry[] = docs.map((d) => {
-        const rawPkg = d.packageNameSnapshot || pkgMap.get(String(d.packageId)) || 'Top-Up Pack';
-        const rawPlayer = d.playerIdEnc ? safeDecrypt(d.playerIdEnc) : '';
-        return {
-          id: makeAnonId(`proof:${d._id}`),
-          maskedPlayerId: maskPlayerId(rawPlayer),
-          packageLabel: dedupeAdjacentWords(rawPkg).slice(0, 48),
-          completedAt: d.completedAt || d.updatedAt || d.createdAt || new Date().toISOString(),
-        };
-      });
+      const entries: InternalProofEntry[] = docs
+        .filter((d) => !(d.packageId && adminOnlyPkgIds.has(String(d.packageId))))
+        .map((d) => {
+          const rawPkg = d.packageNameSnapshot || pkgMap.get(String(d.packageId)) || 'Top-Up Pack';
+          const rawPlayer = d.playerIdEnc ? safeDecrypt(d.playerIdEnc) : '';
+          return {
+            id: makeAnonId(`proof:${d._id}`),
+            maskedPlayerId: maskPlayerId(rawPlayer),
+            packageLabel: dedupeAdjacentWords(rawPkg).slice(0, 48),
+            completedAt: d.completedAt || d.updatedAt || d.createdAt || new Date().toISOString(),
+          };
+        });
 
       // Keep newest first in case any legacy completed order had null completedAt
       entries.sort((a, b) => (Date.parse(b.completedAt) || 0) - (Date.parse(a.completedAt) || 0));
 
       proofRing = entries.slice(0, MAX_ITEMS);
       lastLoadedAt = Date.now();
+      console.info(`[recent-proof] Warmed ${proofRing.length} completed order proof item(s).`);
     } catch (err: any) {
       // Keep stale cache if DB is temporarily waking/unavailable and retry shortly
       lastLoadedAt = Date.now() - CACHE_TTL_MS + RETRY_ON_ERROR_MS;

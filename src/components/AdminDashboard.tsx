@@ -10,12 +10,14 @@ import {
   Megaphone,
   Menu,
   RefreshCw,
+  Share2,
   SlidersHorizontal,
   Smartphone,
   TrendingUp,
   Users,
   Wallet,
   X,
+  Zap,
 } from 'lucide-react';
 import { apiFetch, ApiError } from '../lib/api';
 import { fetchPublicManualNotices } from '../lib/noticeUtils';
@@ -33,12 +35,14 @@ import { AdminCatalogSync } from './admin/AdminCatalogSync';
 import { AdminCategories } from './admin/AdminCategories';
 import { AdminCustomers } from './admin/AdminCustomers';
 import { AdminDevices } from './admin/AdminDevices';
+import { AdminDirectOrder, type DirectOrderAcceptedInfo } from './admin/AdminDirectOrder';
 import { AdminManualNotices } from './admin/AdminManualNotices';
 import { AdminOrdersQueue } from './admin/AdminOrdersQueue';
 import { AdminPackages } from './admin/AdminPackages';
 import { AdminPaymentMethods } from './admin/AdminPaymentMethods';
-import { AdminProfitNetWorth } from './admin/AdminProfitNetWorth';
+import { AdminProfit } from './admin/AdminProfit';
 import { AdminProviders } from './admin/AdminProviders';
+import { AdminSocialReport } from './admin/AdminSocialReport';
 import { AdminVerifications } from './admin/AdminVerifications';
 
 interface AdminDashboardProps {
@@ -49,8 +53,10 @@ interface AdminDashboardProps {
 type AdminSection =
   | 'profit'
   | 'verifications'
+  | 'direct-order'
   | 'queues'
   | 'notices'
+  | 'social'
   | 'sync'
   | 'packages'
   | 'categories'
@@ -61,10 +67,12 @@ type AdminSection =
   | 'audit';
 
 const NAV_ITEMS: Array<{ key: AdminSection; label: string; icon: typeof CheckSquare }> = [
-  { key: 'profit', label: 'Profit & Worth', icon: TrendingUp },
+  { key: 'profit', label: 'Profit & API Spend', icon: TrendingUp },
   { key: 'verifications', label: 'Approvals', icon: CheckSquare },
+  { key: 'direct-order', label: 'Direct Order', icon: Zap },
   { key: 'queues', label: 'Orders & Chat', icon: Layers },
   { key: 'notices', label: 'Manual Notices', icon: Megaphone },
+  { key: 'social', label: 'Social Report', icon: Share2 },
   { key: 'sync', label: 'All Items', icon: GitCompare },
   { key: 'packages', label: 'Products & Prices', icon: SlidersHorizontal },
   { key: 'categories', label: 'Categories', icon: FolderTree },
@@ -95,10 +103,42 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
   const [loadingProviders, setLoadingProviders] = useState(false);
   const [siteNotices, setSiteNotices] = useState<PublicManualNoticesResponse | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
+  const [directInitialPkgId, setDirectInitialPkgId] = useState<string | null>(null);
+  const [focusBatch, setFocusBatch] = useState<{
+    batchId: string;
+    orderIds: string[];
+    startedAt: number;
+  } | null>(null);
 
   const notify = useCallback((tone: 'success' | 'error', text: string) => {
     setNotice({ tone, text });
   }, []);
+
+  const openDirectOrderSection = useCallback((pkgId?: string | null) => {
+    setDrawerOpen(false);
+    setDirectInitialPkgId(pkgId || null);
+    setSection('direct-order');
+  }, []);
+
+  const handleDirectOrderAccepted = useCallback(
+    (info: DirectOrderAcceptedInfo) => {
+      setDirectInitialPkgId(null);
+      setSection('queues');
+      const ids = info.orderIds && info.orderIds.length > 0
+        ? info.orderIds
+        : info.orders.map((o) => o.id);
+      if (ids.length > 0) {
+        setFocusBatch({
+          batchId: info.batchId || `direct-${Date.now()}`,
+          orderIds: ids,
+          startedAt: Date.now(),
+        });
+      }
+      void loadPending();
+      notify('success', info.message);
+    },
+    [notify] // eslint-disable-line react-hooks/exhaustive-deps
+  );
 
   const loadSiteNotices = useCallback(async () => {
     const res = await fetchPublicManualNotices();
@@ -301,9 +341,9 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
   }
 
   return (
-    <div className="min-h-screen bg-[#0B0C0E] text-[#F4F4F5] flex flex-col lg:flex-row overflow-x-hidden">
+    <div className="min-h-screen bg-[#0B0C0E] text-[#F4F4F5] flex flex-col lg:flex-row overflow-x-clip">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:w-[236px] lg:shrink-0 flex-col bg-[#131417] border-r border-[#22242A]">
+      <aside className="hidden lg:flex lg:w-[236px] lg:shrink-0 lg:sticky lg:top-0 lg:h-screen flex-col bg-[#131417] border-r border-[#22242A]">
         {renderSidebarContent(false)}
       </aside>
 
@@ -393,7 +433,9 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
             </div>
           )}
 
-          {section === 'profit' && <AdminProfitNetWorth onNotify={notify} />}
+          {section === 'profit' && (
+            <AdminProfit onNotify={notify} onOpenDirectOrder={() => openDirectOrderSection()} />
+          )}
 
           {section === 'verifications' && (
             <AdminVerifications
@@ -402,18 +444,45 @@ export function AdminDashboard({ user, onLogout }: AdminDashboardProps) {
               loading={loadingPending}
               onRefresh={loadPending}
               onNotify={notify}
+              onOpenDirectOrder={() => openDirectOrderSection()}
+            />
+          )}
+
+          {section === 'direct-order' && (
+            <AdminDirectOrder
+              initialPackageId={directInitialPkgId}
+              onClearInitialPackage={() => setDirectInitialPkgId(null)}
+              onNotify={notify}
+              onOrderAccepted={handleDirectOrderAccepted}
             />
           )}
 
           {section === 'queues' && (
-            <AdminOrdersQueue onNotify={notify} onSyncPendingCount={loadPending} />
+            <AdminOrdersQueue
+              onNotify={notify}
+              onSyncPendingCount={loadPending}
+              focusBatch={focusBatch}
+              onClearFocusBatch={() => setFocusBatch(null)}
+            />
           )}
 
           {section === 'notices' && <AdminManualNotices onNotify={notify} />}
 
-          {section === 'sync' && <AdminCatalogSync onNotify={notify} />}
+          {section === 'social' && <AdminSocialReport onNotify={notify} />}
 
-          {section === 'packages' && <AdminPackages onNotify={notify} />}
+          {section === 'sync' && (
+            <AdminCatalogSync
+              onNotify={notify}
+              onOpenDirectOrder={(pkgId) => openDirectOrderSection(pkgId)}
+            />
+          )}
+
+          {section === 'packages' && (
+            <AdminPackages
+              onNotify={notify}
+              onOpenDirectOrder={(pkgId) => openDirectOrderSection(pkgId)}
+            />
+          )}
 
           {section === 'categories' && <AdminCategories onNotify={notify} />}
 

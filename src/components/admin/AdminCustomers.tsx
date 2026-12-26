@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { Copy, KeyRound, Plus, RefreshCw, Search, Wallet, X } from 'lucide-react';
+import { AlertTriangle, Copy, KeyRound, Plus, RefreshCw, Search, ShieldAlert, ShieldCheck, Wallet, X } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../../lib/api';
 import type { CustomerRecord, CustomerType } from '../../types/portal';
 import { StatusTag } from '../StatusTag';
+import { WalletIntegrityModal } from './WalletIntegrityModal';
 
 interface AdminCustomersProps {
   onNotify: (tone: 'success' | 'error', text: string) => void;
@@ -49,6 +50,9 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
     reason: string;
   } | null>(null);
 
+  // Scoped Wallet Integrity Diagnostic & Re-Seal Modal
+  const [integrityCustomer, setIntegrityCustomer] = useState<CustomerRecord | null>(null);
+
   const loadCustomers = useCallback(async () => {
     setLoading(true);
     try {
@@ -60,6 +64,51 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
       setLoading(false);
     }
   }, [onNotify]);
+
+  async function handleIssueDeviceCode(c: CustomerRecord) {
+    if (busyId === c.id) return;
+    setBusyId(c.id);
+    try {
+      const res = await apiFetch<{ code: string; expiresAt: string }>(
+        `/api/v1/admin/customers/${c.id}/device-code`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ expiresInHours: 24 }),
+        }
+      );
+      setCredentialsModal({
+        title: `One-Time Device Code for ${c.displayName} (expires in 24h)`,
+        accessCode: res.code,
+      });
+      onNotify('success', `Issued one-time device code for ${c.displayName}.`);
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Failed to issue device code.');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleResetDevices(c: CustomerRecord) {
+    if (busyId === c.id) return;
+    setBusyId(c.id);
+    try {
+      const res = await apiFetch<{ revokedCount: number }>(
+        `/api/v1/admin/customers/${c.id}/reset-devices`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'Admin 1-click trusted device reset' }),
+        }
+      );
+      onNotify(
+        'success',
+        `Revoked ${res.revokedCount} trusted device${res.revokedCount === 1 ? '' : 's'} for ${c.displayName}.`
+      );
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Failed to reset devices.');
+    } finally {
+      setBusyId(null);
+    }
+  }
 
   useEffect(() => {
     loadCustomers();
@@ -223,6 +272,11 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
     }
   }
 
+  const mismatchedCount = useMemo(
+    () => customers.filter((c) => c.integrity && !c.integrity.isHealthy).length,
+    [customers]
+  );
+
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return customers.filter((c) => {
@@ -299,6 +353,15 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
         </select>
       </div>
 
+      {mismatchedCount > 0 && (
+        <div className="px-4 py-2.5 border-b border-[#EF4444]/30 bg-[#EF4444]/10 flex items-center gap-2 text-[12px] text-[#FCA5A5]">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {mismatchedCount} {mismatchedCount === 1 ? 'account has' : 'accounts have'} a wallet integrity mismatch. Click <span className="font-semibold text-[#F4F4F5]">Re-Seal</span> on the affected row to inspect Live Unpaid, Signed Snapshot, Gap, and Wallet Drift.
+          </span>
+        </div>
+      )}
+
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
@@ -357,6 +420,21 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                     ) : (
                       <span className="text-[#F4F4F5]">Wallet: {formatPkr(c.walletBalance)}</span>
                     )}
+                    {c.integrity && !c.integrity.isHealthy && (
+                      <div className="text-[11px] text-[#F87171] mt-0.5">
+                        {c.integrity.reason === 'MISSING_SNAPSHOT'
+                          ? 'Snapshot missing'
+                          : c.integrity.unpaidGapMinor !== null && c.integrity.unpaidGapMinor !== 0
+                          ? `Snap: ${formatPkr(c.integrity.snapshotUnpaidMinor ?? 0)} · Gap ${
+                              c.integrity.unpaidGapMinor > 0 ? '+' : '-'
+                            }${formatPkr(Math.abs(c.integrity.unpaidGapMinor))}`
+                          : c.integrity.walletDriftMinor !== null && c.integrity.walletDriftMinor !== 0
+                          ? `Wallet drift ${c.integrity.walletDriftMinor > 0 ? '+' : '-'}${formatPkr(
+                              Math.abs(c.integrity.walletDriftMinor)
+                            )}`
+                          : c.integrity.reason}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 px-3 font-mono text-[11px] text-[#8E929E] tabular-nums whitespace-nowrap">
                     {formatTimestamp(c.createdAt)}
@@ -393,6 +471,40 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
                       >
                         <Wallet className="w-3 h-3" />
                         Balance
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIntegrityCustomer(c)}
+                        className={`px-2 py-1 text-[11px] font-medium rounded-[4px] border inline-flex items-center gap-1 whitespace-nowrap ${
+                          c.integrity && !c.integrity.isHealthy
+                            ? 'border-[#EF4444]/60 bg-[#EF4444]/15 text-[#FCA5A5] hover:bg-[#EF4444]/25'
+                            : 'border-[#22242A] text-[#A1A5B0] hover:text-[#F4F4F5] hover:bg-[#1A1C21]'
+                        }`}
+                      >
+                        {c.integrity && !c.integrity.isHealthy ? (
+                          <ShieldAlert className="w-3 h-3" />
+                        ) : (
+                          <ShieldCheck className="w-3 h-3" />
+                        )}
+                        {c.integrity && !c.integrity.isHealthy ? 'Re-Seal' : 'Integrity'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === c.id}
+                        onClick={() => handleIssueDeviceCode(c)}
+                        className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#38BDF8]/40 text-[#7DD3FC] hover:bg-[#38BDF8]/10 whitespace-nowrap disabled:opacity-40"
+                        title="Issue a 24h single-use device registration code"
+                      >
+                        Device Code
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === c.id}
+                        onClick={() => handleResetDevices(c)}
+                        className="px-2 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#FCA5A5] hover:bg-[#EF4444]/10 whitespace-nowrap disabled:opacity-40"
+                        title="Revoke all trusted devices for this account"
+                      >
+                        Reset Devices
                       </button>
                       {c.customerType === 'REGULAR' && c.unpaidLedgerBalance > 0 && (
                         <button
@@ -745,6 +857,18 @@ export function AdminCustomers({ onNotify }: AdminCustomersProps) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Scoped Wallet Integrity Diagnostic & Re-Seal Modal */}
+      {integrityCustomer && (
+        <WalletIntegrityModal
+          customer={integrityCustomer}
+          onClose={() => setIntegrityCustomer(null)}
+          onNotify={onNotify}
+          onResealed={async () => {
+            await loadCustomers();
+          }}
+        />
       )}
     </section>
   );

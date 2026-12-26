@@ -109,7 +109,7 @@ export function CustomerReceiptModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-4">
       <div className="w-full max-w-[540px] bg-[#131417] border border-[#22242A] rounded-[8px] overflow-hidden max-h-[92vh] flex flex-col">
         <div className="px-4 py-3 border-b border-[#22242A] flex items-center justify-between gap-3">
           <div className="min-w-0">

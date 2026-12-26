@@ -8,15 +8,22 @@ import helmet from 'helmet';
 import { env } from './src/server/config/env.ts';
 import { getDbEngine, store } from './src/server/db/store.ts';
 import { requireAdmin, requireAuth, verifyCsrfProtection } from './src/server/middleware/auth.ts';
-import { adminRouter } from './src/server/routes/admin.ts';
+import {
+  adminRouter,
+  handleGetWalletIntegrity,
+  handleResealWalletIntegrity,
+  walletResealRateLimiter,
+} from './src/server/routes/admin.ts';
 import { authRouter } from './src/server/routes/auth.ts';
 import { customerRouter } from './src/server/routes/customer.ts';
 import { webhooksRouter } from './src/server/routes/webhooks.ts';
 import { isMongooseConnected } from './src/server/db/mongoose.ts';
 import {
+  getAdminDiscordStatus,
   getAdminPushPublicKey,
   removeAdminPushSubscription,
   saveAdminPushSubscription,
+  sendTestAdminDiscord,
   sendTestAdminPush,
 } from './src/server/services/adminPush.ts';
 import {
@@ -24,13 +31,33 @@ import {
   getPublicManualNotices,
   saveAdminManualNotices,
 } from './src/server/services/manualNotices.ts';
-import { startPeriodicCatalogSync, startPeriodicOrderStatusSync } from './src/server/services/providers.ts';
+import {
+  getApiSpendSummary,
+  recordBalanceCheckpoint,
+  recordDiffAllocation,
+  recordProviderTopUp,
+  type ApiSpendProvider,
+  type ApiSpendRange,
+} from './src/server/services/apiSpend.ts';
+import {
+  getProviderBalanceHints,
+  startPeriodicCatalogSync,
+  startPeriodicOrderStatusSync,
+} from './src/server/services/providers.ts';
 import { getPublicRecentProof, warmProofCacheOnStartup } from './src/server/services/recentProof.ts';
+import {
+  getPublicDailyStats,
+  getPublicDeliveryEtas,
+  getPublicGuestOrderLookup,
+} from './src/server/services/telemetry.ts';
 import { thProxyService } from './src/server/services/thProxyService.ts';
 import { logAudit } from './src/server/utils/audit.ts';
 import {
   adminPushSubscribeSchema,
   adminPushUnsubscribeSchema,
+  apiSpendAllocationSchema,
+  apiSpendReconcileSchema,
+  apiSpendTopUpSchema,
   manualNoticesUpdateSchema,
 } from './src/server/validation/schemas.ts';
 
@@ -144,8 +171,99 @@ publicRouter.get('/notices', publicNoticesLimiter, async (_req: Request, res: Re
   }
 });
 
+const publicStatsLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Please try again shortly.' },
+});
+
+const publicLookupLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'RATE_LIMITED', message: 'Too many order lookup attempts. Please wait a minute.' },
+});
+
+publicRouter.get('/delivery-etas', publicStatsLimiter, async (_req: Request, res: Response) => {
+  try {
+    const payload = await getPublicDeliveryEtas();
+    if (!isMongooseConnected()) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=600');
+    }
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ items: [], updatedAt: new Date().toISOString() });
+  }
+});
+
+publicRouter.get('/daily-stats', publicStatsLimiter, async (_req: Request, res: Response) => {
+  try {
+    const payload = await getPublicDailyStats();
+    if (!isMongooseConnected()) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=300');
+    }
+    res.json(payload);
+  } catch {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      dayKey: new Date().toISOString().slice(0, 10),
+      timezone: 'Asia/Karachi',
+      totalCompleted: 0,
+      packs: [],
+      updatedAt: new Date().toISOString(),
+    });
+  }
+});
+
+publicRouter.get('/orders/lookup', publicLookupLimiter, async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const code = String(req.query.orderCode || req.query.code || '').trim();
+  if (!code) {
+    res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Enter a valid order code.' });
+    return;
+  }
+  try {
+    const result = await getPublicGuestOrderLookup(code);
+    if (!result) {
+      res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'No matching order found for that code.' });
+      return;
+    }
+    res.json({ order: result });
+  } catch {
+    res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'No matching order found for that code.' });
+  }
+});
+
 app.use('/api/public', publicRouter);
 app.use('/api/v1/public', publicRouter);
+
+// Defensive Cache-Control: no-store isolation for all authenticated/sensitive routes
+const noStoreMiddleware = (_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+};
+app.use('/api/admin', noStoreMiddleware);
+app.use('/api/v1/auth', noStoreMiddleware);
+app.use('/api/v1/customer', noStoreMiddleware);
+app.use('/api/v1/admin', noStoreMiddleware);
+
+// Alias route for /api/auth/register -> delegates to authRouter /register
+app.use('/api/auth', noStoreMiddleware, verifyCsrfProtection, (req, res, next) => {
+  if (req.path === '/register' && req.method === 'POST') {
+    authRouter(req, res, next);
+    return;
+  }
+  next();
+});
 
 // Admin alias routes for /api/admin/notices (protected identically to /api/v1/admin/notices)
 app.get('/api/admin/notices', requireAuth, requireAdmin, async (_req: Request, res: Response) => {
@@ -270,6 +388,230 @@ app.post(
       throw err;
     }
   }
+);
+app.get('/api/admin/push/discord-status', requireAuth, requireAdmin, (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getAdminDiscordStatus());
+});
+app.post(
+  '/api/admin/push/discord-test',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (_req: Request, res: Response) => {
+    const result = await sendTestAdminDiscord();
+    if (!result.enabled) {
+      res.status(503).json({
+        ok: false,
+        status: null,
+        enabled: false,
+        delivered: false,
+        error: 'DISCORD_NOT_CONFIGURED',
+        message: result.message || 'DISCORD_WEBHOOK_URL is not set on the server.',
+      });
+      return;
+    }
+    res.json({
+      ok: result.ok,
+      status: result.status,
+      enabled: result.enabled,
+      delivered: result.delivered,
+      message: result.message,
+    });
+  }
+);
+
+// Admin-only alias routes for /api/admin/api-spend/* (strictly protected identically to /api/v1/admin/api-spend/*)
+app.get('/api/admin/api-spend/summary', requireAuth, requireAdmin, async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawRange = String(req.query.range || '30d').toLowerCase();
+  const range: ApiSpendRange =
+    rawRange === 'today' || rawRange === '7d' || rawRange === '30d' || rawRange === 'all'
+      ? rawRange
+      : '30d';
+  const rawProvider = String(req.query.provider || 'ALL').toUpperCase();
+  const providerFilter: ApiSpendProvider | 'ALL' =
+    rawProvider === 'RAGNER' || rawProvider === 'GORIB' || rawProvider === 'TH_GAMERS'
+      ? rawProvider
+      : rawProvider === 'TH_GAMER'
+        ? 'TH_GAMERS'
+        : 'ALL';
+  const refreshBalances = req.query.refresh === '1' || req.query.refresh === 'true';
+  const liveHints = await getProviderBalanceHints(refreshBalances);
+  const summary = await getApiSpendSummary(range, providerFilter, liveHints);
+  res.json(summary);
+});
+app.post(
+  '/api/admin/api-spend/reconcile',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    const parsed = apiSpendReconcileSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message || 'Invalid balance checkpoint payload.',
+      });
+      return;
+    }
+    try {
+      const entry = await recordBalanceCheckpoint({
+        provider: parsed.data.provider,
+        actualBalanceUsd: parsed.data.actualBalanceUsd,
+        usageCategory: parsed.data.usageCategory ?? null,
+        orderRef: parsed.data.orderRef || 'CHECKPOINT',
+        note: parsed.data.note || '',
+        actorId: admin.id,
+      });
+      await logAudit({
+        actorType: 'ADMIN',
+        actorId: admin.id,
+        action: 'API_SPEND_RECONCILE',
+        entityType: 'ApiSpendLog',
+        entityId: entry.id,
+        metadata: {
+          provider: entry.provider,
+          balanceBeforeUsd: entry.balanceBeforeUsd,
+          balanceAfterUsd: entry.balanceAfterUsd,
+          varianceUsd: entry.varianceUsd,
+          usageCategory: entry.usageCategory,
+        },
+      });
+      const liveHints = await getProviderBalanceHints(false);
+      const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+      res.status(201).json({ ok: true, entry, summary });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+app.post(
+  '/api/admin/api-spend/allocation',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    const parsed = apiSpendAllocationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message || 'Invalid diff allocation payload.',
+      });
+      return;
+    }
+    try {
+      const entry = await recordDiffAllocation({
+        provider: parsed.data.provider,
+        amountUsd: parsed.data.amountUsd,
+        usageCategory: parsed.data.usageCategory,
+        orderId: parsed.data.orderId ?? null,
+        orderRef: parsed.data.orderRef || '',
+        note: parsed.data.note,
+        checkpointId: parsed.data.checkpointId ?? null,
+        actorId: admin.id,
+      });
+      await logAudit({
+        actorType: 'ADMIN',
+        actorId: admin.id,
+        action: 'API_SPEND_DIFF_ALLOCATION',
+        entityType: 'ApiSpendLog',
+        entityId: entry.id,
+        metadata: {
+          provider: entry.provider,
+          amountUsd: entry.amountUsd,
+          usageCategory: entry.usageCategory,
+          orderRef: entry.orderRef,
+        },
+      });
+      const liveHints = await getProviderBalanceHints(false);
+      const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+      res.status(201).json({ ok: true, entry, summary });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+app.post(
+  '/api/admin/api-spend/top-up',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  async (req: Request, res: Response) => {
+    const admin = req.adminUser!;
+    const parsed = apiSpendTopUpSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'VALIDATION_ERROR',
+        message: parsed.error.issues[0]?.message || 'Invalid USDT top-up payload.',
+      });
+      return;
+    }
+    try {
+      const result = await recordProviderTopUp({
+        provider: parsed.data.provider,
+        amountUsd: parsed.data.amountUsd,
+        ratePkrPerUsd: parsed.data.ratePkrPerUsd,
+        note: parsed.data.note || '',
+        actorId: admin.id,
+      });
+      await logAudit({
+        actorType: 'ADMIN',
+        actorId: admin.id,
+        action: 'API_SPEND_TOP_UP',
+        entityType: 'ApiSpendLog',
+        entityId: result.entry.id,
+        metadata: {
+          provider: result.entry.provider,
+          amountUsd: result.entry.amountUsd,
+          ratePkrPerUsd: result.entry.ratePkrPerUsd,
+          balanceBeforeUsd: result.entry.balanceBeforeUsd,
+          balanceAfterUsd: result.entry.balanceAfterUsd,
+          avgRatePkrPerUsd: result.providerState.avgRatePkrPerUsd,
+        },
+      });
+      const liveHints = await getProviderBalanceHints(false);
+      const summary = await getApiSpendSummary('30d', 'ALL', liveHints);
+      res.status(201).json({
+        ok: true,
+        entry: result.entry,
+        providerState: result.providerState,
+        summary,
+      });
+    } catch (err: any) {
+      if (err?.message === 'DB_UNAVAILABLE') {
+        res.status(503).json({ error: 'DB_UNAVAILABLE', message: 'Database unavailable. Try again.' });
+        return;
+      }
+      throw err;
+    }
+  }
+);
+
+app.get(
+  '/api/admin/wallets/:customerId/integrity',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  handleGetWalletIntegrity
+);
+app.post(
+  '/api/admin/wallets/:customerId/integrity/re-seal',
+  verifyCsrfProtection,
+  requireAuth,
+  requireAdmin,
+  walletResealRateLimiter,
+  handleResealWalletIntegrity
 );
 
 // Lightweight memory backpressure guard for Render/512MB instances

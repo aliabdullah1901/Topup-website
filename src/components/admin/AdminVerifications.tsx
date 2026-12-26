@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { RefreshCw, Search, X } from 'lucide-react';
+import { RefreshCw, Search, X, Zap } from 'lucide-react';
 import { apiFetch, ApiError, formatPkr, formatTimestamp } from '../../lib/api';
 import type { AdminOrder, PendingTopup } from '../../types/portal';
 import { formatLabel, StatusTag } from '../StatusTag';
@@ -10,6 +10,7 @@ interface AdminVerificationsProps {
   loading: boolean;
   onRefresh: () => Promise<void>;
   onNotify: (tone: 'success' | 'error', text: string) => void;
+  onOpenDirectOrder?: () => void;
 }
 
 type VerifyTab = 'orders' | 'topups';
@@ -20,6 +21,7 @@ export function AdminVerifications({
   loading,
   onRefresh,
   onNotify,
+  onOpenDirectOrder,
 }: AdminVerificationsProps) {
   const [tab, setTab] = useState<VerifyTab>('orders');
   const [searchQuery, setSearchQuery] = useState('');
@@ -28,6 +30,7 @@ export function AdminVerifications({
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
 
   async function executeOrderAction(orderId: string, action: 'approve' | 'reject') {
+    if (busyId) return;
     setBusyId(orderId);
     try {
       await apiFetch(`/api/v1/admin/verifications/orders/${orderId}/${action}`, {
@@ -45,6 +48,7 @@ export function AdminVerifications({
   }
 
   async function executeTopupAction(tx: PendingTopup, action: 'approve' | 'reject') {
+    if (busyId) return;
     setBusyId(tx.id);
     try {
       await apiFetch(`/api/v1/admin/verifications/topups/${tx.id}/${action}`, {
@@ -157,6 +161,16 @@ export function AdminVerifications({
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
           </button>
+          {onOpenDirectOrder && (
+            <button
+              type="button"
+              onClick={onOpenDirectOrder}
+              className="h-8 px-3 text-[12px] font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-[4px] flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              Place Direct Order
+            </button>
+          )}
         </div>
       </div>
 
@@ -217,6 +231,15 @@ export function AdminVerifications({
                                 : formatLabel(o.paymentMethod))}
                           </div>
                           <div className="font-mono text-[11px] text-[#FBBF24]">{o.paymentRef || '—'}</div>
+                          {o.refundStatus === 'REFUNDED' ? (
+                            <div className="text-[10.5px] font-mono text-[#4ADE80] mt-0.5">
+                              Refunded {formatPkr(o.refundedUsd || o.unitPriceSnapshot)}
+                            </div>
+                          ) : o.refundStatus === 'NEEDS_MANUAL_CHECK' ? (
+                            <div className="text-[10.5px] font-mono text-[#F87171] mt-0.5">
+                              Refund: Needs Manual Check
+                            </div>
+                          ) : null}
                         </td>
                         <td className="py-2.5 px-3">
                           {o.screenshotUrl ? (
@@ -266,15 +289,17 @@ export function AdminVerifications({
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
+                                disabled={busyId === o.id}
                                 onClick={() => setConfirmState({ id: o.id, action: 'approve' })}
-                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10"
+                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10 disabled:opacity-50"
                               >
                                 Approve
                               </button>
                               <button
                                 type="button"
+                                disabled={busyId === o.id}
                                 onClick={() => setConfirmState({ id: o.id, action: 'reject' })}
-                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#F87171] hover:bg-[#EF4444]/10"
+                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#F87171] hover:bg-[#EF4444]/10 disabled:opacity-50"
                               >
                                 Reject
                               </button>
@@ -475,15 +500,17 @@ export function AdminVerifications({
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
+                                disabled={busyId === tx.id}
                                 onClick={() => setConfirmState({ id: tx.id, action: 'approve' })}
-                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10"
+                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#22C55E]/35 text-[#4ADE80] hover:bg-[#22C55E]/10 disabled:opacity-50"
                               >
                                 Approve
                               </button>
                               <button
                                 type="button"
+                                disabled={busyId === tx.id}
                                 onClick={() => setConfirmState({ id: tx.id, action: 'reject' })}
-                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#F87171] hover:bg-[#EF4444]/10"
+                                className="px-2.5 py-1 text-[11px] font-medium rounded-[4px] border border-[#EF4444]/35 text-[#F87171] hover:bg-[#EF4444]/10 disabled:opacity-50"
                               >
                                 Reject
                               </button>

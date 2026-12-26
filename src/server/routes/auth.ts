@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
+import { v4 as uuidv4 } from 'uuid';
 import { store } from '../db/store.ts';
 import {
   ADMIN_SESSION_MAX_AGE_MS,
@@ -15,6 +16,8 @@ import {
 import { logAudit } from '../utils/audit.ts';
 import {
   blindIndex,
+  encrypt,
+  hashSecret,
   hashToken,
   safeDecrypt,
   verifySecret,
@@ -22,10 +25,36 @@ import {
 import {
   adminLoginSchema,
   customerLoginSchema,
+  customerRegisterSchema,
   registerDeviceSchema,
 } from '../validation/schemas.ts';
 
 export const authRouter = Router();
+
+/**
+ * Normalizes Pakistani WhatsApp numbers consistently (e.g., 0300-1234567 -> 923001234567,
+ * +92 300 1234567 -> 923001234567, 00923001234567 -> 923001234567).
+ * Falls back to digit-only string for international numbers.
+ */
+export function normalizeWhatsappNumber(raw: string): string {
+  const digits = String(raw || '').replace(/\D+/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('0092') && digits.length >= 13) return digits.slice(2);
+  if (digits.startsWith('03') && digits.length === 11) return `92${digits.slice(1)}`;
+  if (digits.startsWith('3') && digits.length === 10) return `92${digits}`;
+  return digits;
+}
+
+const registerRateLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'RATE_LIMITED',
+    message: 'Too many registration attempts from this network. Please try again later.',
+  },
+});
 
 const loginRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -105,6 +134,123 @@ authRouter.post('/admin/login', adminLoginRateLimiter, async (req, res) => {
   });
 });
 
+// Self-serve customer registration with mandatory WhatsApp, honeypot, IP limit, and auto first-device binding
+authRouter.post('/register', registerRateLimiter, async (req, res) => {
+  const parsed = customerRegisterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: parsed.error.issues[0]?.message || 'Please complete all required registration fields.',
+    });
+    return;
+  }
+
+  // Silent honeypot reject for automated bots
+  if (parsed.data.website && parsed.data.website.trim().length > 0) {
+    res.status(201).json({
+      ok: true,
+      role: 'CUSTOMER',
+      requiresDeviceRegistration: false,
+      message: 'Account created.',
+    });
+    return;
+  }
+
+  const normalizedWhatsapp = normalizeWhatsappNumber(parsed.data.whatsapp);
+  if (normalizedWhatsapp.length < 10 || normalizedWhatsapp.length > 15) {
+    res.status(400).json({
+      error: 'VALIDATION_ERROR',
+      message: 'Enter a valid WhatsApp number (10–15 digits).',
+    });
+    return;
+  }
+
+  const contactIndex = blindIndex(normalizedWhatsapp);
+  const rawIndex = blindIndex(parsed.data.whatsapp.trim());
+  const existingByNorm = await store.findCustomerByBlindIndex(contactIndex);
+  const existingByRaw =
+    rawIndex !== contactIndex ? await store.findCustomerByBlindIndex(rawIndex) : null;
+
+  if (existingByNorm || existingByRaw) {
+    res.status(409).json({
+      error: 'ACCOUNT_EXISTS',
+      message: 'An account with this WhatsApp number already exists. Please sign in instead.',
+    });
+    return;
+  }
+
+  const customerId = uuidv4();
+  const accessCodeHash = await hashSecret(parsed.data.password);
+  const nowIso = new Date().toISOString();
+  const cleanEmail = parsed.data.email ? parsed.data.email.trim().toLowerCase() : '';
+
+  try {
+    await store.createCustomer({
+      id: customerId,
+      displayNameEnc: encrypt(parsed.data.name.trim()),
+      contactEnc: encrypt(normalizedWhatsapp),
+      contactBlindIndex: contactIndex,
+      accessCodeHash,
+      customerType: 'NON_REGULAR',
+      walletBalance: 0,
+      creditLimit: 0,
+      inviteTokenHash: null,
+      inviteExpiresAt: null,
+      inviteVerified: true,
+      signupSource: 'SELF_SERVE',
+      emailEnc: cleanEmail ? encrypt(cleanEmail) : null,
+      createdAt: nowIso,
+    });
+  } catch (err: any) {
+    if (err?.code === 11000 || String(err?.message || '').includes('duplicate key')) {
+      res.status(409).json({
+        error: 'ACCOUNT_EXISTS',
+        message: 'An account with this WhatsApp number already exists. Please sign in instead.',
+      });
+      return;
+    }
+    throw err;
+  }
+
+  const deviceId = parsed.data.deviceId || extractDeviceId(req) || `srv-${uuidv4().slice(0, 16)}`;
+  const deviceLabel = (parsed.data.deviceLabel || 'Primary Browser Device').trim().slice(0, 80);
+  const device = await store.bindFirstDeviceForSelfServe({
+    userId: customerId,
+    deviceId,
+    deviceLabel,
+  });
+  clearDeviceCache(customerId, device.deviceId);
+
+  const createdRow = await store.findCustomerById(customerId);
+
+  await logAudit({
+    actorType: 'CUSTOMER',
+    actorId: customerId,
+    action: 'CUSTOMER_SELF_REGISTER',
+    entityType: 'Customer',
+    entityId: customerId,
+    metadata: {
+      signupSource: 'SELF_SERVE',
+      hasEmail: Boolean(cleanEmail),
+      deviceBound: true,
+    },
+  });
+
+  const token = signSessionToken(customerId, 'CUSTOMER', {
+    did: device.deviceId,
+    dtv: device.tokenVersion,
+  });
+  setSessionCookie(req, res, token);
+
+  res.status(201).json({
+    ok: true,
+    role: 'CUSTOMER',
+    token,
+    requiresDeviceRegistration: false,
+    user: formatCustomerUser(createdRow),
+  });
+});
+
 // Invitation code gate moved from login -> first-time device registration
 authRouter.post('/customer/login', loginRateLimiter, async (req, res) => {
   const parsed = customerLoginSchema.safeParse(req.body);
@@ -114,8 +260,17 @@ authRouter.post('/customer/login', loginRateLimiter, async (req, res) => {
   }
 
   const { contact, accessCode } = parsed.data;
-  const cIndex = blindIndex(contact);
-  const row = await store.findCustomerByBlindIndex(cIndex);
+  const rawContact = contact.trim();
+  const cIndex = blindIndex(rawContact);
+  let row = await store.findCustomerByBlindIndex(cIndex);
+
+  // Legacy-compatible fallback: match PK-normalized WhatsApp numbers if raw contact wasn't found
+  if (!row && !rawContact.includes('@')) {
+    const normalizedWhatsapp = normalizeWhatsappNumber(rawContact);
+    if (normalizedWhatsapp && normalizedWhatsapp !== rawContact) {
+      row = await store.findCustomerByBlindIndex(blindIndex(normalizedWhatsapp));
+    }
+  }
 
   if (!row || !(await verifySecret(accessCode, row.accessCodeHash))) {
     res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Invalid phone/email or password.' });

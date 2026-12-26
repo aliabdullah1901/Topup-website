@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { sendNotification, setVapidDetails, type RequestOptions } from 'web-push';
-import { getVapidConfig } from '../config/env.ts';
+import { env, getDiscordWebhookConfig, getVapidConfig } from '../config/env.ts';
 import { AdminPushSubscriptionModel, isMongooseConnected } from '../db/mongoose.ts';
 
 export interface AdminPushPayload {
@@ -148,7 +148,7 @@ export async function saveAdminPushSubscription(input: {
         createdAt: now,
       },
     },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: 'after' }
   );
 
   return { id, endpoint };
@@ -176,6 +176,138 @@ export interface SendPushSummary {
   failed: number;
   deduped?: boolean;
   message?: string | null;
+  discordEnabled?: boolean;
+  discordDelivered?: boolean;
+}
+
+export interface AdminDiscordStatus {
+  enabled: boolean;
+  message: string | null;
+}
+
+function resolveAdminClickUrl(rawPath?: string): string | null {
+  const safePath = sanitizeNotificationUrl(rawPath);
+  try {
+    const base = new URL(env.appUrl);
+    if (base.protocol !== 'https:' && base.protocol !== 'http:') return null;
+    return `${base.origin}${safePath}`;
+  } catch {
+    return null;
+  }
+}
+
+export function getAdminDiscordStatus(): AdminDiscordStatus {
+  const cfg = getDiscordWebhookConfig();
+  return {
+    enabled: cfg.enabled,
+    message: cfg.enabled ? null : cfg.error,
+  };
+}
+
+export async function sendDiscordNotification(
+  payload: AdminPushPayload
+): Promise<{ enabled: boolean; delivered: boolean; status: number | null; message: string | null }> {
+  const cfg = getDiscordWebhookConfig();
+  if (!cfg.enabled) {
+    return {
+      enabled: false,
+      delivered: false,
+      status: null,
+      message: cfg.error,
+    };
+  }
+
+  const safeTitle = String(payload.title || 'Admin Alert')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  const safeBody = String(payload.body || 'New admin alert.')
+    .replace(/\r/g, '')
+    .trim()
+    .slice(0, 400);
+  const clickUrl = resolveAdminClickUrl(payload.url);
+
+  const embed: Record<string, unknown> = {
+    title: safeTitle || 'Admin Alert',
+    description: safeBody || 'New admin alert.',
+    color: 0x2563eb,
+    timestamp: new Date().toISOString(),
+  };
+  if (clickUrl) {
+    embed.url = clickUrl;
+  }
+
+  try {
+    const res = await fetch(cfg.webhookUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        embeds: [embed],
+      }),
+      signal: AbortSignal.timeout(4000),
+    });
+
+    if (!res.ok) {
+      const retryAfter = res.headers.get('retry-after');
+      console.warn(
+        `[admin-discord] Delivery failed (HTTP ${res.status}${retryAfter ? `, retry-after=${retryAfter}` : ''})`
+      );
+      let message = `Discord returned HTTP ${res.status}.`;
+      if (res.status === 429) {
+        message = retryAfter
+          ? `Discord rate limit hit (HTTP 429). Retry after ${retryAfter}s.`
+          : 'Discord rate limit hit (HTTP 429). Wait briefly and try again.';
+      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        message = `Discord webhook rejected request (HTTP ${res.status}). Verify DISCORD_WEBHOOK_URL in server env.`;
+      }
+      return {
+        enabled: true,
+        delivered: false,
+        status: res.status,
+        message,
+      };
+    }
+
+    return {
+      enabled: true,
+      delivered: true,
+      status: res.status,
+      message: null,
+    };
+  } catch (err: any) {
+    const reason =
+      err?.name === 'TimeoutError' || err?.name === 'AbortError'
+        ? 'timeout'
+        : 'network_error';
+    console.warn(`[admin-discord] Delivery skipped (${reason})`);
+    return {
+      enabled: true,
+      delivered: false,
+      status: null,
+      message: reason === 'timeout' ? 'Discord webhook timed out.' : 'Unable to reach Discord webhook.',
+    };
+  }
+}
+
+export async function sendTestAdminDiscord(): Promise<{
+  ok: boolean;
+  enabled: boolean;
+  delivered: boolean;
+  status: number | null;
+  message: string | null;
+}> {
+  const result = await sendDiscordNotification({
+    title: 'Candy E Store · Test Alert',
+    body: 'Discord webhook admin alerts are active.',
+    url: '/_ops-gate?section=verifications',
+    tag: 'admin-discord-test',
+  });
+  return {
+    ok: result.delivered,
+    ...result,
+  };
 }
 
 export async function deliverPushToSubscriptions(
@@ -256,30 +388,58 @@ export async function notifyAdmins(
   opts?: { dedupeMs?: number }
 ): Promise<SendPushSummary> {
   try {
-    const vapid = ensureVapidConfigured();
-    if (!vapid.configured) {
-      return { configured: false, sent: 0, removed: 0, failed: 0 };
-    }
-    if (!isMongooseConnected()) {
-      return { configured: true, sent: 0, removed: 0, failed: 0 };
-    }
     const tag = String(payload.tag || '').trim();
     if (tag && !shouldSendForTag(tag, opts?.dedupeMs ?? DEFAULT_DEDUPE_MS)) {
-      return { configured: true, sent: 0, removed: 0, failed: 0, deduped: true };
+      return {
+        configured: isAdminPushConfigured(),
+        sent: 0,
+        removed: 0,
+        failed: 0,
+        deduped: true,
+        discordEnabled: getDiscordWebhookConfig().enabled,
+        discordDelivered: false,
+      };
     }
 
-    const subs = (await AdminPushSubscriptionModel.find({})
-      .select({ _id: 1, userId: 1, endpoint: 1, keys: 1, createdAt: 1 })
-      .lean()) as StoredSubscription[];
-    if (subs.length === 0) {
-      return { configured: true, sent: 0, removed: 0, failed: 0 };
-    }
+    const vapid = ensureVapidConfigured();
+    const discordCfg = getDiscordWebhookConfig();
 
-    const summary = await deliverPushToSubscriptions(subs, payload);
-    return { configured: true, ...summary };
+    const webPushTask = (async (): Promise<{ sent: number; removed: number; failed: number }> => {
+      if (!vapid.configured || !isMongooseConnected()) {
+        return { sent: 0, removed: 0, failed: 0 };
+      }
+      const subs = (await AdminPushSubscriptionModel.find({})
+        .select({ _id: 1, userId: 1, endpoint: 1, keys: 1, createdAt: 1 })
+        .lean()) as StoredSubscription[];
+      if (subs.length === 0) {
+        return { sent: 0, removed: 0, failed: 0 };
+      }
+      return deliverPushToSubscriptions(subs, payload);
+    })();
+
+    const discordTask = discordCfg.enabled
+      ? sendDiscordNotification(payload)
+      : Promise.resolve({ enabled: false, delivered: false, status: null, message: null });
+
+    const [pushSettled, discordSettled] = await Promise.allSettled([webPushTask, discordTask]);
+    const pushSummary =
+      pushSettled.status === 'fulfilled'
+        ? pushSettled.value
+        : { sent: 0, removed: 0, failed: 1 };
+    const discordSummary =
+      discordSettled.status === 'fulfilled'
+        ? discordSettled.value
+        : { enabled: discordCfg.enabled, delivered: false };
+
+    return {
+      configured: vapid.configured,
+      ...pushSummary,
+      discordEnabled: discordSummary.enabled,
+      discordDelivered: discordSummary.delivered,
+    };
   } catch (err: any) {
     console.warn('[admin-push] notifyAdmins skipped:', err?.message || err);
-    return { configured: false, sent: 0, removed: 0, failed: 1 };
+    return { configured: false, sent: 0, removed: 0, failed: 1, discordDelivered: false };
   }
 }
 

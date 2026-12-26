@@ -7,6 +7,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Shield,
   Trash2,
   Upload,
   X,
@@ -18,14 +19,16 @@ import type {
   AdminPackage,
   PriceGroupItem,
   PriceGroupRecord,
+  PricingSettings,
   ProviderCode,
-  RoutingMode,
   SyncedProviderItem,
 } from '../../types/portal';
 import { StatusTag } from '../StatusTag';
+import { ProductFormModal } from './ProductFormModal';
 
 interface AdminCatalogSyncProps {
   onNotify: (tone: 'success' | 'error', text: string) => void;
+  onOpenDirectOrder?: (pkgId?: string | null) => void;
 }
 
 type StockFilter = 'ALL' | 'IN_STOCK' | 'OUT_OF_STOCK';
@@ -77,7 +80,7 @@ function formatShortTime(iso: string | null): string {
   return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
+export function AdminCatalogSync({ onNotify, onOpenDirectOrder }: AdminCatalogSyncProps) {
   const [innerTab, setInnerTab] = useState<InnerTab>('ITEMS');
   const [providerFilter, setProviderFilter] = useState<'ALL' | ProviderCode>('ALL');
   const [stockFilter, setStockFilter] = useState<StockFilter>('ALL');
@@ -117,21 +120,17 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
   const [applyingGroup, setApplyingGroup] = useState(false);
   const [uploadingApplyImg, setUploadingApplyImg] = useState(false);
 
-  // Single-item Publish modal
+  // Single-item Publish modal (uses shared ProductFormModal)
   const [publishItem, setPublishItem] = useState<SyncedProviderItem | null>(null);
-  const [pubName, setPubName] = useState('');
-  const [pubSubtitle, setPubSubtitle] = useState('');
-  const [pubCatId, setPubCatId] = useState('');
-  const [pubPricePkr, setPubPricePkr] = useState('');
-  const [pubImageUrl, setPubImageUrl] = useState('');
-  const [pubRouting, setPubRouting] = useState<RoutingMode>('AUTO_PROVIDER');
-  const [pubPriceGroupId, setPubPriceGroupId] = useState('');
-  const [pubPreferredProvider, setPubPreferredProvider] = useState<ProviderCode>('RAGNER');
-  const [pubMinMarginPkr, setPubMinMarginPkr] = useState('0');
-  const [pubAllowBulkIds, setPubAllowBulkIds] = useState(false);
-  const [pubEnableNameVerify, setPubEnableNameVerify] = useState(true);
-  const [uploadingImg, setUploadingImg] = useState(false);
-  const [publishing, setPublishing] = useState(false);
+  const [pricingSettings, setPricingSettings] = useState<
+    Pick<PricingSettings, 'usdToPkrRate' | 'targetProfitMinPkr' | 'targetProfitMaxPkr'>
+  >({
+    usdToPkrRate: 292,
+    targetProfitMinPkr: 20,
+    targetProfitMaxPkr: 30,
+  });
+  const [quickDirectBusyKey, setQuickDirectBusyKey] = useState<string | null>(null);
+  const [quickDirectAddedMap, setQuickDirectAddedMap] = useState<Record<string, string>>({});
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -140,13 +139,16 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
         apiFetch<{ categories: AdminCategory[] }>('/api/v1/admin/categories'),
         apiFetch<{ items: SyncedProviderItem[]; syncStatus: any[] }>('/api/v1/admin/providers/catalog'),
         apiFetch<{ groups: PriceGroupRecord[] }>('/api/v1/admin/price-groups'),
-        apiFetch<{ packages: AdminPackage[] }>('/api/v1/admin/packages'),
+        apiFetch<{ packages: AdminPackage[]; pricingSettings?: PricingSettings }>('/api/v1/admin/packages'),
       ]);
       setCategories(catRes.categories);
       setSyncedItems(catalogRes.items);
       setSyncStatus(catalogRes.syncStatus || []);
       setPriceGroups(groupRes.groups || []);
       setPackages(pkgRes.packages || []);
+      if (pkgRes.pricingSettings) {
+        setPricingSettings(pkgRes.pricingSettings);
+      }
     } catch (err) {
       onNotify('error', err instanceof ApiError ? err.message : 'Failed to load supplier items.');
     } finally {
@@ -181,17 +183,55 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
 
   function openPublishModal(item: SyncedProviderItem) {
     setPublishItem(item);
-    setPubName(item.title);
-    setPubSubtitle('');
-    setPubCatId(categories[0]?.id || '');
-    setPubPricePkr('');
-    setPubImageUrl('');
-    setPubRouting('AUTO_PROVIDER');
-    setPubPriceGroupId('');
-    setPubPreferredProvider(item.provider);
-    setPubMinMarginPkr('0');
-    setPubAllowBulkIds(false);
-    setPubEnableNameVerify(true);
+  }
+
+  const directPackageByItemKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of packages) {
+      if (p.visibilityMode !== 'ADMIN_ONLY_TEMP' || !p.providerRef) continue;
+      if (p.preferredProvider) {
+        map.set(itemKey(p.preferredProvider, p.providerRef), p.id);
+      }
+    }
+    for (const [k, id] of Object.entries(quickDirectAddedMap)) {
+      map.set(k, id);
+    }
+    return map;
+  }, [packages, quickDirectAddedMap]);
+
+  async function handleQuickAddDirect(item: SyncedProviderItem) {
+    const key = itemKey(item.provider, item.externalSkuOrPid);
+    const existingPkgId = directPackageByItemKey.get(key);
+    if (existingPkgId && onOpenDirectOrder) {
+      onOpenDirectOrder(existingPkgId);
+      return;
+    }
+    if (quickDirectBusyKey) return;
+    setQuickDirectBusyKey(key);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        alreadyExists?: boolean;
+        packageId: string;
+        message: string;
+      }>('/api/v1/admin/catalog/quick-direct', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: item.provider,
+          externalSkuOrPid: item.externalSkuOrPid,
+        }),
+      });
+      setQuickDirectAddedMap((prev) => ({ ...prev, [key]: res.packageId }));
+      onNotify('success', res.message || `Added "${item.title}" to Direct (Admin Only).`);
+      const pkgRes = await apiFetch<{ packages: AdminPackage[]; pricingSettings?: PricingSettings }>(
+        '/api/v1/admin/packages'
+      );
+      setPackages(pkgRes.packages || []);
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Could not add item to Direct.');
+    } finally {
+      setQuickDirectBusyKey(null);
+    }
   }
 
   function uploadProductImage(
@@ -233,57 +273,6 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
       }
     };
     reader.readAsDataURL(file);
-  }
-
-  async function handlePublishSubmit(e: FormEvent) {
-    e.preventDefault();
-    if (!publishItem) return;
-    if (!pubCatId) {
-      onNotify('error', 'Create at least one category in the Categories tab first.');
-      return;
-    }
-    const priceMinor = Math.round(Number(pubPricePkr) * 100);
-    const marginMinor = Math.max(0, Math.round(Number(pubMinMarginPkr || '0') * 100));
-    if (!Number.isFinite(priceMinor) || priceMinor <= 0) {
-      onNotify('error', 'Enter a valid selling price in PKR.');
-      return;
-    }
-
-    setPublishing(true);
-    try {
-      const pubRes = await apiFetch<{ packageId?: string }>('/api/v1/admin/catalog/publish', {
-        method: 'POST',
-        body: JSON.stringify({
-          provider: publishItem.provider,
-          externalSkuOrPid: publishItem.externalSkuOrPid,
-          name: pubName.trim(),
-          subtitle: pubSubtitle.trim(),
-          categoryId: pubCatId,
-          price: priceMinor,
-          imageUrl: pubImageUrl.trim(),
-          routingMode: pubRouting,
-          priceGroupId: pubRouting === 'AUTO_BEST_PRICE' ? (pubPriceGroupId || null) : null,
-          preferredProvider: pubRouting === 'AUTO_PROVIDER' ? pubPreferredProvider : publishItem.provider,
-          minMarginCents: marginMinor,
-          allowBulkIds: pubAllowBulkIds,
-          enableNameVerification: pubEnableNameVerify,
-          isAvailable: true,
-        }),
-      });
-      if (pubRouting === 'AUTO_BEST_PRICE' && pubPriceGroupId && pubRes.packageId) {
-        await apiFetch(`/api/v1/admin/price-groups/${pubPriceGroupId}/apply-best-price`, {
-          method: 'POST',
-          body: JSON.stringify({ mode: 'EXISTING', packageId: pubRes.packageId }),
-        });
-      }
-      setPublishItem(null);
-      onNotify('success', `Added "${pubName.trim()}" to your store.`);
-      await loadAll();
-    } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Could not add item to store.');
-    } finally {
-      setPublishing(false);
-    }
   }
 
   const filteredSynced = useMemo(() => {
@@ -511,7 +500,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
     .join(' · ');
 
   return (
-    <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden">
+    <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-x-clip min-w-0">
       <div className="p-4 border-b border-[#22242A] flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
@@ -637,7 +626,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
             </div>
           )}
 
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto min-w-0">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-[#22242A] text-[11px] font-medium text-[#8E929E]">
@@ -712,15 +701,45 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                         <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium text-[#F4F4F5]">
                           {formatUsd(item.effectiveCostUsd, item.costExactUsd)}
                         </td>
-                        <td className="py-2.5 px-4 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openPublishModal(item)}
-                            className="h-7 px-2.5 text-[11px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] inline-flex items-center gap-1 whitespace-nowrap"
-                          >
-                            <Plus className="w-3 h-3" />
-                            Add to Store
-                          </button>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                          {(() => {
+                            const existingDirectId = directPackageByItemKey.get(key);
+                            const isBusyDirect = quickDirectBusyKey === key;
+                            return (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusyDirect}
+                                  onClick={() => void handleQuickAddDirect(item)}
+                                  title={
+                                    existingDirectId
+                                      ? 'Already in Direct (Admin Only) — click to open'
+                                      : 'One-click add as Admin-Only Direct Order product (hidden from storefront)'
+                                  }
+                                  className={`h-7 px-2.5 text-[11px] font-medium rounded-[4px] border inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 transition-colors ${
+                                    existingDirectId
+                                      ? 'border-[#F59E0B]/45 bg-[#F59E0B]/15 text-[#FBBF24] hover:bg-[#F59E0B]/25'
+                                      : 'border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10'
+                                  }`}
+                                >
+                                  <Shield className="w-3 h-3" />
+                                  {isBusyDirect
+                                    ? 'Adding...'
+                                    : existingDirectId
+                                      ? 'In Direct'
+                                      : 'Add to Direct'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openPublishModal(item)}
+                                  className="h-7 px-2.5 text-[11px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  Add to Store
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </td>
                       </tr>
                     );
@@ -800,7 +819,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto min-w-0">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="border-b border-[#22242A] text-[11px] font-medium text-[#8E929E]">
@@ -935,7 +954,7 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
                 <div className="px-3 py-1.5 bg-[#0F1013] border-b border-[#22242A] text-[11px] font-medium text-[#8E929E]">
                   Selected Items ({selectedItems.length}) — Sorted Lowest First
                 </div>
-                <div className="divide-y divide-[#22242A] max-h-[220px] overflow-y-auto">
+                <div className="divide-y divide-[#22242A]">
                   {selectedItems.map((it, idx) => (
                     <div key={itemKey(it.provider, it.externalSkuOrPid)} className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]">
                       <div className="min-w-0">
@@ -1202,251 +1221,23 @@ export function AdminCatalogSync({ onNotify }: AdminCatalogSyncProps) {
         </div>
       )}
 
-      {/* Single-Item Add to Store Modal */}
-      {publishItem && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-[460px] bg-[#131417] border border-[#22242A] rounded-[6px] p-5 max-h-[92vh] overflow-y-auto">
-            <div className="flex items-start justify-between gap-2 mb-4">
-              <div>
-                <h3 className="text-[14px] font-semibold text-[#F4F4F5]">Add Item to Store</h3>
-                <p className="text-[12px] text-[#8E929E] mt-0.5 font-mono">
-                  {providerLabel(publishItem.provider)} · Supplier Cost{' '}
-                  {formatUsd(publishItem.effectiveCostUsd, publishItem.costExactUsd)}
-                  {publishItem.stockCount !== null ? ` · Stock ${publishItem.stockCount}` : ''}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPublishItem(null)}
-                className="text-[#8E929E] hover:text-[#F4F4F5]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {categories.length === 0 && (
-              <div className="mb-3 p-3 rounded-[4px] border border-[#F59E0B]/35 bg-[#F59E0B]/10 text-[12px] text-[#FBBF24]">
-                No store categories exist yet. Create a category first so this product appears on the storefront.
-              </div>
-            )}
-
-            <form onSubmit={handlePublishSubmit} className="space-y-3">
-              <div>
-                <label className="block text-[12px] text-[#A1A5B0] mb-1">Display Name</label>
-                <input
-                  type="text"
-                  required
-                  value={pubName}
-                  onChange={(e) => setPubName(e.target.value)}
-                  className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[12px] text-[#A1A5B0] mb-1">Subtitle / Short Description (Optional)</label>
-                <input
-                  type="text"
-                  maxLength={180}
-                  value={pubSubtitle}
-                  onChange={(e) => setPubSubtitle(e.target.value)}
-                  placeholder="e.g. Global UID · Instant delivery"
-                  className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5] placeholder:text-[#5E626E]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[12px] text-[#A1A5B0] mb-1">Category</label>
-                <select
-                  required
-                  value={pubCatId}
-                  onChange={(e) => setPubCatId(e.target.value)}
-                  className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                >
-                  {categories.length === 0 && <option value="">Create a category first</option>}
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] text-[#A1A5B0] mb-1">Selling Price (PKR)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="1"
-                    required
-                    value={pubPricePkr}
-                    onChange={(e) => setPubPricePkr(e.target.value)}
-                    placeholder="e.g. 280"
-                    className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12px] text-[#A1A5B0] mb-1">Min Profit Lock (PKR)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={pubMinMarginPkr}
-                    onChange={(e) => setPubMinMarginPkr(e.target.value)}
-                    className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[12px] text-[#A1A5B0]">Product Image (ImageKit / URL)</label>
-                  <label className="text-[11px] text-[#60A5FA] hover:text-[#93C5FD] cursor-pointer inline-flex items-center gap-1">
-                    <Upload className="w-3 h-3" />
-                    {uploadingImg ? 'Uploading...' : 'Upload Image'}
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
-                      disabled={uploadingImg}
-                      onChange={(e) => uploadProductImage(e, setPubImageUrl, setUploadingImg)}
-                      className="hidden"
-                    />
-                  </label>
-                </div>
-                <input
-                  type="url"
-                  value={pubImageUrl}
-                  onChange={(e) => setPubImageUrl(e.target.value)}
-                  placeholder="https://ik.imagekit.io/..."
-                  className="w-full h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                />
-                {pubImageUrl.trim() ? (
-                  <div className="mt-2 h-24 rounded-[4px] border border-[#22242A] bg-[#0B0C0E] overflow-hidden relative flex items-center justify-center">
-                    <img
-                      src={pubImageUrl.trim()}
-                      alt="Product preview"
-                      className="w-full h-full object-cover"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setPubImageUrl('')}
-                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-[4px] bg-black/70 text-[#F4F4F5] flex items-center justify-center hover:bg-black"
-                      aria-label="Remove image"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <div className="mt-1.5 text-[11px] text-[#8E929E] flex items-center gap-1.5">
-                    <ImageIcon className="w-3.5 h-3.5" />
-                    Optional. Upload via ImageKit or paste a direct image URL.
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[12px] text-[#A1A5B0] mb-1">Processing Mode</label>
-                  <select
-                    value={pubRouting}
-                    onChange={(e) => setPubRouting(e.target.value as RoutingMode)}
-                    className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                  >
-                    <option value="AUTO_BEST_PRICE">Automatic (Best Price)</option>
-                    <option value="AUTO_PROVIDER">Automatic (Fixed Supplier)</option>
-                    <option value="FALLBACK_CHAIN">Automatic (Fallback Chain)</option>
-                    <option value="MANUAL_DASHBOARD">Manual Processing</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[12px] text-[#A1A5B0] mb-1">Preferred Supplier</label>
-                  <select
-                    value={pubPreferredProvider}
-                    onChange={(e) => setPubPreferredProvider(e.target.value as ProviderCode)}
-                    className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                  >
-                    <option value="RAGNER">Ragner</option>
-                    <option value="TH_GAMER">TH Gamers</option>
-                    <option value="GORIB">GORIB</option>
-                  </select>
-                </div>
-              </div>
-
-              {pubRouting === 'AUTO_BEST_PRICE' && (
-                <div>
-                  <label className="block text-[12px] text-[#A1A5B0] mb-1">Price Group for Best Price (Optional)</label>
-                  <select
-                    value={pubPriceGroupId}
-                    onChange={(e) => setPubPriceGroupId(e.target.value)}
-                    className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5]"
-                  >
-                    <option value="">This item only</option>
-                    {priceGroups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name} ({g.items.length} supplier{g.items.length === 1 ? '' : 's'})
-                      </option>
-                    ))}
-                  </select>
-                  {priceGroups.length === 0 && (
-                    <p className="text-[11px] text-[#8E929E] mt-1">
-                      Select multiple items in All Items and click Create Price Group to compare suppliers here.
-                    </p>
-                  )}
-                </div>
-              )}
-
-              <div className="space-y-2 pt-1 border-t border-[#22242A]">
-                <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={pubEnableNameVerify}
-                    onChange={(e) => setPubEnableNameVerify(e.target.checked)}
-                    className="mt-0.5 accent-[#2563EB]"
-                  />
-                  <div>
-                    <div className="text-[12px] font-medium text-[#F4F4F5]">Enable Player Name Verification</div>
-                    <div className="text-[11px] text-[#8E929E]">
-                      Checks player nickname using Ragner before processing orders.
-                    </div>
-                  </div>
-                </label>
-
-                <label className="flex items-start gap-2.5 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={pubAllowBulkIds}
-                    onChange={(e) => setPubAllowBulkIds(e.target.checked)}
-                    className="mt-0.5 accent-[#2563EB]"
-                  />
-                  <div>
-                    <div className="text-[12px] font-medium text-[#F4F4F5]">Allow Bulk Player IDs</div>
-                    <div className="text-[11px] text-[#8E929E]">
-                      Shows + Add ID and comma-separated paste list at checkout. Name check is skipped for bulk orders.
-                    </div>
-                  </div>
-                </label>
-              </div>
-
-              <div className="pt-2 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPublishItem(null)}
-                  className="h-8 px-3 text-[12px] text-[#A1A5B0] border border-[#22242A] rounded-[4px]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={publishing || uploadingImg || categories.length === 0}
-                  className="h-8 px-4 text-[12px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] disabled:opacity-50"
-                >
-                  {publishing ? 'Adding...' : 'Add to Store'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      {/* Shared Add / Edit Product Modal */}
+      <ProductFormModal
+        open={Boolean(publishItem)}
+        mode="add"
+        syncedItem={publishItem}
+        categories={categories}
+        priceGroups={priceGroups}
+        usdToPkrRate={pricingSettings.usdToPkrRate}
+        targetProfitMinPkr={pricingSettings.targetProfitMinPkr}
+        targetProfitMaxPkr={pricingSettings.targetProfitMaxPkr}
+        onClose={() => setPublishItem(null)}
+        onSaved={async (msg) => {
+          onNotify('success', msg);
+          await loadAll();
+        }}
+        onNotify={onNotify}
+      />
     </section>
   );
 }

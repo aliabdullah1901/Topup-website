@@ -1,243 +1,37 @@
-import { useCallback, useEffect, useMemo, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calculator,
-  CheckCircle2,
+  Clock,
   ImageIcon,
-  Layers,
   Pencil,
   Plus,
-  ReceiptText,
   RefreshCw,
   Search,
-  ShieldCheck,
   ShoppingCart,
-  Ticket,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
-import { PlaceDirectOrderModal } from './PlaceDirectOrderModal';
+import { PRODUCT_ROUTING_OPTIONS, ProductFormModal } from './ProductFormModal';
 import { apiFetch, ApiError, formatPkr } from '../../lib/api';
-import { computeLivePricingPreview } from '../../lib/pricing';
 import type {
   AdminCategory,
   AdminPackage,
   PriceGroupRecord,
   PricingSettings,
-  ProfitMarginMode,
-  ProviderCode,
   RoutingMode,
 } from '../../types/portal';
-import {
-  PRODUCT_RECEIPT_TYPE_OPTIONS,
-  type ProductReceiptType,
-} from '../../types/receipt';
 import { StatusTag } from '../StatusTag';
 
 interface AdminPackagesProps {
   onNotify: (tone: 'success' | 'error', text: string) => void;
+  onOpenDirectOrder?: (pkgId?: string | null) => void;
 }
-
-interface ProductFormState {
-  name: string;
-  subtitle: string;
-  slug: string;
-  categoryId: string;
-  notes: string;
-  pricePkr: string;
-  minMarginPkr: string;
-  apiCostUsd: string;
-  profitMarginMode: ProfitMarginMode;
-  profitMarginValue: string;
-  roundingStep: 1 | 5 | 10;
-  imageUrl: string;
-  isAvailable: boolean;
-  requiresPlayerId: boolean;
-  allowBulkIds: boolean;
-  enableNameVerification: boolean;
-  routingMode: RoutingMode;
-  priceGroupId: string;
-  preferredProvider: string;
-  providerRef: string;
-  receiptType: ProductReceiptType;
-  receiptUcAmount: string;
-  receiptGameTitle: string;
-  receiptProductName: string;
-  receiptVipPoints: string;
-}
-
-const ROUTING_OPTIONS: Array<{ value: RoutingMode; label: string }> = [
-  { value: 'AUTO_BEST_PRICE', label: 'Auto (Best Price)' },
-  { value: 'AUTO_PROVIDER', label: 'Auto (Fixed)' },
-  { value: 'FALLBACK_CHAIN', label: 'Auto (Fallback)' },
-  { value: 'MANUAL_DASHBOARD', label: 'Manual' },
-];
-
-const MARGIN_MODE_OPTIONS: Array<{ value: ProfitMarginMode; label: string }> = [
-  { value: 'GLOBAL_RANGE', label: 'Global Range (PKR)' },
-  { value: 'FIXED_PKR', label: 'Fixed Profit (PKR)' },
-  { value: 'PERCENT', label: 'Markup (%)' },
-];
-
-const ROUNDING_STEPS: Array<1 | 5 | 10> = [1, 5, 10];
 
 function getRoutingLabel(mode: RoutingMode): string {
-  return ROUTING_OPTIONS.find((o) => o.value === mode)?.label || mode;
+  return PRODUCT_ROUTING_OPTIONS.find((o) => o.value === mode)?.label || mode;
 }
 
-function emptyForm(defaultCategoryId = ''): ProductFormState {
-  return {
-    name: '',
-    subtitle: '',
-    slug: '',
-    categoryId: defaultCategoryId,
-    notes: '',
-    pricePkr: '',
-    minMarginPkr: '0',
-    apiCostUsd: '',
-    profitMarginMode: 'GLOBAL_RANGE',
-    profitMarginValue: '',
-    roundingStep: 1,
-    imageUrl: '',
-    isAvailable: true,
-    requiresPlayerId: true,
-    allowBulkIds: false,
-    enableNameVerification: true,
-    routingMode: 'MANUAL_DASHBOARD',
-    priceGroupId: '',
-    preferredProvider: '',
-    providerRef: '',
-    receiptType: 'NONE',
-    receiptUcAmount: '',
-    receiptGameTitle: 'PUBG MOBILE',
-    receiptProductName: '',
-    receiptVipPoints: '',
-  };
-}
-
-interface ToggleSwitchCardProps {
-  icon: ReactNode;
-  title: string;
-  description: string;
-  checked: boolean;
-  disabled?: boolean;
-  accent?: 'blue' | 'emerald' | 'amber';
-  onChange: (next: boolean) => void;
-}
-
-function ToggleSwitchCard({
-  icon,
-  title,
-  description,
-  checked,
-  disabled = false,
-  accent = 'blue',
-  onChange,
-}: ToggleSwitchCardProps) {
-  const activeBorder =
-    accent === 'emerald'
-      ? 'border-[#10B981]/50 bg-[#10B981]/8'
-      : accent === 'amber'
-        ? 'border-[#F59E0B]/50 bg-[#F59E0B]/8'
-        : 'border-[#2563EB]/55 bg-[#2563EB]/10';
-  const activeTrack =
-    accent === 'emerald'
-      ? 'bg-[#10B981]'
-      : accent === 'amber'
-        ? 'bg-[#F59E0B]'
-        : 'bg-[#2563EB]';
-  const activeIcon =
-    accent === 'emerald'
-      ? 'text-[#34D399]'
-      : accent === 'amber'
-        ? 'text-[#FBBF24]'
-        : 'text-[#60A5FA]';
-
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`w-full text-left flex items-center justify-between gap-3 px-3.5 py-3 rounded-[8px] border transition-colors ${
-        disabled
-          ? 'opacity-45 cursor-not-allowed border-[#22242A] bg-[#0B0C0E]/60'
-          : checked
-            ? activeBorder
-            : 'border-[#22242A] bg-[#0B0C0E] hover:border-[#343844]'
-      }`}
-    >
-      <div className="flex items-start gap-2.5 min-w-0">
-        <div
-          className={`mt-0.5 w-7 h-7 rounded-[6px] border border-white/5 bg-[#131417] flex items-center justify-center shrink-0 ${
-            checked && !disabled ? activeIcon : 'text-[#71717A]'
-          }`}
-        >
-          {icon}
-        </div>
-        <div className="min-w-0">
-          <div className="text-[12.5px] font-medium text-[#F4F4F5] leading-snug">{title}</div>
-          <div className="text-[11px] text-[#8E929E] leading-snug mt-0.5">{description}</div>
-        </div>
-      </div>
-
-      <span
-        aria-hidden="true"
-        className={`relative inline-flex h-6 w-11 shrink-0 rounded-full p-0.5 transition-colors ${
-          checked && !disabled ? activeTrack : 'bg-[#272A32]'
-        }`}
-      >
-        <span
-          className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${
-            checked ? 'translate-x-5' : 'translate-x-0'
-          }`}
-        />
-      </span>
-    </button>
-  );
-}
-
-interface ReceiptTypeSelectorProps {
-  value: ProductReceiptType;
-  disabled?: boolean;
-  onChange: (next: ProductReceiptType) => void;
-}
-
-function ReceiptTypeSelector({ value, disabled = false, onChange }: ReceiptTypeSelectorProps) {
-  return (
-    <div className={`grid grid-cols-1 sm:grid-cols-2 gap-2 ${disabled ? 'opacity-45 pointer-events-none' : ''}`}>
-      {PRODUCT_RECEIPT_TYPE_OPTIONS.map((opt) => {
-        const active = value === opt.value;
-        return (
-          <button
-            key={opt.value}
-            type="button"
-            disabled={disabled}
-            onClick={() => onChange(opt.value)}
-            className={`text-left p-2.5 rounded-[7px] border transition-colors ${
-              active
-                ? 'border-[#2563EB]/70 bg-[#2563EB]/12'
-                : 'border-[#22242A] bg-[#0B0C0E] hover:border-[#343844]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className={`text-[12px] font-semibold ${active ? 'text-[#93C5FD]' : 'text-[#F4F4F5]'}`}>
-                {opt.label}
-              </span>
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#181A20] text-[#9CA3AF] border border-[#262932]">
-                {opt.prefix}
-              </span>
-            </div>
-            <p className="text-[10.5px] text-[#8E929E] mt-1 leading-snug">{opt.description}</p>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-export function AdminPackages({ onNotify }: AdminPackagesProps) {
+export function AdminPackages({ onNotify, onOpenDirectOrder }: AdminPackagesProps) {
   const [packages, setPackages] = useState<AdminPackage[]>([]);
   const [categories, setCategories] = useState<AdminCategory[]>([]);
   const [priceGroups, setPriceGroups] = useState<PriceGroupRecord[]>([]);
@@ -257,16 +51,16 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
   // Unified Add / Edit Product Modal State
   const [modalMode, setModalMode] = useState<'closed' | 'add' | 'edit'>('closed');
   const [editingPkg, setEditingPkg] = useState<AdminPackage | null>(null);
-  const [form, setForm] = useState<ProductFormState>(() => emptyForm());
-  const [previewRate, setPreviewRate] = useState<string>('292');
-  const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
-  const [modalError, setModalError] = useState<string | null>(null);
-  const [uploadingImage, setUploadingImage] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [directOrderModal, setDirectOrderModal] = useState<{
-    open: boolean;
-    pkg: AdminPackage | null;
-  }>({ open: false, pkg: null });
+  const [tempModalPkg, setTempModalPkg] = useState<AdminPackage | null>(null);
+  const [tempToggleValue, setTempToggleValue] = useState<boolean>(true);
+  const [tempReason, setTempReason] = useState<string>('');
+  const [tempDurationMinutes, setTempDurationMinutes] = useState<number | null>(null);
+  const [savingTemp, setSavingTemp] = useState(false);
+  const [archivePromptPkg, setArchivePromptPkg] = useState<{
+    pkg: AdminPackage;
+    count: number;
+    message: string;
+  } | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -290,6 +84,125 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
       setLoading(false);
     }
   }, [onNotify]);
+
+  async function togglePackageVisibility(
+    pkg: AdminPackage,
+    patch: {
+      tempRemoved?: boolean;
+      tempRemovedReason?: string;
+      tempRemovedUntil?: string | null;
+      visibilityMode?: 'PUBLIC' | 'ADMIN_ONLY_TEMP';
+      autoHiddenByLowBalance?: boolean;
+    },
+    label: string
+  ) {
+    if (deletingId === pkg.id) return;
+    setDeletingId(pkg.id);
+    const snapshot = packages;
+    setPackages((prev) =>
+      prev.map((item) => (item.id === pkg.id ? { ...item, ...patch } : item))
+    );
+    try {
+      const res = await apiFetch<{ package?: Partial<AdminPackage> }>(
+        `/api/v1/admin/packages/${encodeURIComponent(pkg.id)}/visibility`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      if (res?.package) {
+        setPackages((prev) =>
+          prev.map((item) =>
+            item.id === pkg.id ? { ...item, ...res.package } : item
+          )
+        );
+      }
+      onNotify('success', `${label}: ${pkg.name}`);
+      await loadData();
+    } catch (err) {
+      setPackages(snapshot);
+      onNotify('error', err instanceof ApiError ? err.message : 'Unable to update visibility.');
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  function openTempModal(pkg: AdminPackage) {
+    setTempModalPkg(pkg);
+    setTempToggleValue(Boolean(pkg.tempRemoved));
+    setTempReason(pkg.tempRemovedReason || '');
+    setTempDurationMinutes(null);
+  }
+
+  async function saveTempModal() {
+    if (!tempModalPkg || savingTemp) return;
+    const pkg = tempModalPkg;
+    const nextRemoved = tempToggleValue;
+    const nextReason = tempReason.trim().slice(0, 160);
+    const nextUntil =
+      nextRemoved && tempDurationMinutes && tempDurationMinutes > 0
+        ? new Date(Date.now() + tempDurationMinutes * 60 * 1000).toISOString()
+        : null;
+
+    const patch = {
+      tempRemoved: nextRemoved,
+      tempRemovedReason: nextRemoved ? nextReason : '',
+      tempRemovedUntil: nextRemoved ? nextUntil : null,
+    };
+
+    const snapshot = packages;
+    setSavingTemp(true);
+    setPackages((prev) =>
+      prev.map((item) => (item.id === pkg.id ? { ...item, ...patch } : item))
+    );
+
+    try {
+      const res = await apiFetch<{ package?: Partial<AdminPackage> }>(
+        `/api/v1/admin/packages/${encodeURIComponent(pkg.id)}/visibility`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(patch),
+        }
+      );
+      if (res?.package) {
+        setPackages((prev) =>
+          prev.map((item) =>
+            item.id === pkg.id ? { ...item, ...res.package } : item
+          )
+        );
+      }
+      setTempModalPkg(null);
+      onNotify(
+        'success',
+        nextRemoved
+          ? `Temp disabled: ${pkg.name}${tempDurationMinutes ? ` (${tempDurationMinutes >= 60 ? `${tempDurationMinutes / 60}h` : `${tempDurationMinutes}m`})` : ''}`
+          : `Temp enabled on storefront: ${pkg.name}`
+      );
+      await loadData();
+    } catch (err) {
+      setPackages(snapshot);
+      onNotify('error', err instanceof ApiError ? err.message : 'Unable to save Temp setting.');
+    } finally {
+      setSavingTemp(false);
+    }
+  }
+
+  async function runLowBalanceCheck(provider: 'RAGNER' | 'GORIB' | 'TH_GAMERS') {
+    if (deletingId === `bal_${provider}`) return;
+    setDeletingId(`bal_${provider}`);
+    try {
+      const res = await apiFetch<{ status: string; reason: string; ok: boolean }>(
+        `/api/v1/admin/providers/${provider}/check-low-balance-hide`,
+        { method: 'POST', body: JSON.stringify({ thresholdUsd: 5, hysteresisUsd: 2, cooldownMinutes: 15 }) }
+      );
+      onNotify(res.ok ? 'success' : 'error', `${provider}: ${res.reason}`);
+      await loadData();
+    } catch (err) {
+      onNotify('error', err instanceof ApiError ? err.message : 'Low-balance check failed.');
+    } finally {
+      setDeletingId(null);
+    }
+  }
 
   async function handleSavePricing() {
     const rate = Number(pricingRate);
@@ -332,7 +245,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
     const targetMinorUnits = Math.round(targetPricePkr * 100);
     setApplyingPkgId(pkg.id);
     try {
-      await apiFetch(`/api/v1/admin/packages/${pkg.id}`, {
+      await apiFetch(`/api/v1/admin/packages/${encodeURIComponent(pkg.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({ price: targetMinorUnits }),
       });
@@ -351,295 +264,59 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
 
   function openAddModal() {
     setEditingPkg(null);
-    setForm(emptyForm(categories[0]?.id || ''));
-    setPreviewRate(pricingRate || '292');
-    setSlugManuallyEdited(false);
-    setModalError(null);
     setModalMode('add');
   }
 
   function openEditModal(pkg: AdminPackage) {
-    const linkedGroupId =
-      pkg.priceGroupId ||
-      priceGroups.find((g) => g.linkedPackageId === pkg.id)?.id ||
-      '';
     setEditingPkg(pkg);
-    setPreviewRate(pricingRate || '292');
-    setSlugManuallyEdited(true);
-    setModalError(null);
-    setForm({
-      name: pkg.name,
-      subtitle: pkg.subtitle || '',
-      slug: pkg.slug,
-      categoryId: pkg.categoryId || categories[0]?.id || '',
-      notes: pkg.notes || '',
-      pricePkr: (pkg.price / 100).toFixed(pkg.price % 100 === 0 ? 0 : 2),
-      minMarginPkr: ((pkg.minMarginCents || 0) / 100).toFixed(
-        (pkg.minMarginCents || 0) % 100 === 0 ? 0 : 2
-      ),
-      apiCostUsd:
-        typeof pkg.manualApiCostUsd === 'number' && pkg.manualApiCostUsd > 0
-          ? String(pkg.manualApiCostUsd)
-          : '',
-      profitMarginMode: pkg.profitMarginMode || 'GLOBAL_RANGE',
-      profitMarginValue:
-        typeof pkg.profitMarginValue === 'number' && Number.isFinite(pkg.profitMarginValue)
-          ? String(pkg.profitMarginValue)
-          : '',
-      roundingStep:
-        pkg.roundingStep === 5 || pkg.roundingStep === 10 ? pkg.roundingStep : 1,
-      imageUrl: pkg.imageUrl || '',
-      isAvailable: pkg.isAvailable,
-      requiresPlayerId: pkg.requiresPlayerId !== false,
-      allowBulkIds: Boolean(pkg.allowBulkIds),
-      enableNameVerification: pkg.enableNameVerification !== false,
-      routingMode: pkg.routingMode,
-      priceGroupId: linkedGroupId,
-      preferredProvider: pkg.preferredProvider || '',
-      providerRef: pkg.providerRef || '',
-      receiptType: (pkg.receiptType as ProductReceiptType) || 'NONE',
-      receiptUcAmount:
-        typeof pkg.receiptUcAmount === 'number' && pkg.receiptUcAmount > 0
-          ? String(pkg.receiptUcAmount)
-          : '',
-      receiptGameTitle: pkg.receiptGameTitle || 'PUBG MOBILE',
-      receiptProductName: pkg.receiptProductName || '',
-      receiptVipPoints:
-        typeof pkg.receiptVipPoints === 'number' && pkg.receiptVipPoints > 0
-          ? String(pkg.receiptVipPoints)
-          : '',
-    });
     setModalMode('edit');
   }
 
   function closeModal() {
-    if (submitting) return;
     setModalMode('closed');
     setEditingPkg(null);
-    setModalError(null);
   }
 
-  function patchForm(patch: Partial<ProductFormState>) {
-    setModalError(null);
-    setForm((prev) => ({ ...prev, ...patch }));
-  }
-
-  function handleImageUpload(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
-      onNotify('error', 'Upload a PNG, JPG, WebP, or GIF image.');
-      return;
-    }
-    if (file.size > 2_500_000) {
-      onNotify('error', 'Image must be smaller than 2.5 MB.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = async () => {
-      if (typeof reader.result !== 'string') return;
-      setUploadingImage(true);
-      try {
-        const res = await apiFetch<{ url: string }>('/api/v1/admin/upload-image', {
-          method: 'POST',
-          body: JSON.stringify({
-            dataUrl: reader.result,
-            fileName: file.name.replace(/\.[^.]+$/, ''),
-            folder: '/topupstore/products',
-          }),
-        });
-        patchForm({ imageUrl: res.url });
-        onNotify('success', 'Image uploaded to ImageKit.');
-      } catch (err) {
-        onNotify('error', err instanceof ApiError ? err.message : 'Image upload failed.');
-      } finally {
-        setUploadingImage(false);
-      }
-    };
-    reader.readAsDataURL(file);
-  }
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setModalError(null);
-    const priceNum = Number(form.pricePkr);
-    const marginNum = Number(form.minMarginPkr || '0');
-    if (!Number.isFinite(priceNum) || priceNum <= 0) {
-      setModalError('Enter a valid selling price in PKR.');
-      return;
-    }
-    if (!Number.isFinite(marginNum) || marginNum < 0) {
-      setModalError('Minimum safety margin must be 0 or greater.');
-      return;
-    }
-    if (!form.categoryId) {
-      setModalError('Create a category in Categories first.');
-      return;
-    }
-
-    const parsedApiCostUsd = form.apiCostUsd.trim() ? Number(form.apiCostUsd) : null;
-    if (
-      parsedApiCostUsd !== null &&
-      (!Number.isFinite(parsedApiCostUsd) || parsedApiCostUsd < 0 || parsedApiCostUsd > 100_000)
-    ) {
-      setModalError('API Cost (USD) must be a valid non-negative number.');
-      return;
-    }
-
-    const parsedProfitMarginValue =
-      form.profitMarginMode === 'GLOBAL_RANGE'
-        ? null
-        : form.profitMarginValue.trim()
-          ? Number(form.profitMarginValue)
-          : null;
-    if (
-      form.profitMarginMode !== 'GLOBAL_RANGE' &&
-      parsedProfitMarginValue !== null &&
-      (!Number.isFinite(parsedProfitMarginValue) || parsedProfitMarginValue < 0 || parsedProfitMarginValue > 1_000_000)
-    ) {
-      setModalError('Enter a valid non-negative profit margin value.');
-      return;
-    }
-
-    const parsedUc = form.receiptUcAmount.trim() ? Math.floor(Number(form.receiptUcAmount)) : null;
-    if (parsedUc !== null && (!Number.isFinite(parsedUc) || parsedUc <= 0)) {
-      setModalError('Receipt UC amount must be a positive number.');
-      return;
-    }
-
-    const parsedVipPoints = form.receiptVipPoints.trim()
-      ? Math.floor(Number(form.receiptVipPoints))
-      : null;
-    if (parsedVipPoints !== null && (!Number.isFinite(parsedVipPoints) || parsedVipPoints < 0)) {
-      setModalError('VIP Points must be 0 or a positive number.');
-      return;
-    }
-
-    const normalizedSlug = (form.slug || form.name)
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/(^-+|-+$)/g, '');
-    if (modalMode === 'add' && !normalizedSlug) {
-      setModalError('Enter a valid product slug (letters, numbers, and hyphens).');
-      return;
-    }
-
-    const effectiveReceiptType: ProductReceiptType = form.requiresPlayerId
-      ? form.receiptType
-      : 'NONE';
-    const targetGroupId =
-      form.routingMode === 'AUTO_BEST_PRICE' ? (form.priceGroupId || null) : null;
-
-    const sharedPayload = {
-      name: form.name.trim(),
-      subtitle: form.subtitle.trim(),
-      notes: form.notes.trim(),
-      categoryId: form.categoryId,
-      price: Math.round(priceNum * 100),
-      imageUrl: form.imageUrl.trim(),
-      minMarginCents: Math.max(0, Math.round(marginNum * 100)),
-      apiCostUsd: parsedApiCostUsd !== null ? Number(parsedApiCostUsd.toFixed(4)) : null,
-      profitMarginMode: form.profitMarginMode,
-      profitMarginValue:
-        parsedProfitMarginValue !== null ? Number(parsedProfitMarginValue.toFixed(2)) : null,
-      roundingStep: form.roundingStep,
-      isAvailable: form.isAvailable,
-      allowBulkIds: form.requiresPlayerId ? form.allowBulkIds : false,
-      enableNameVerification: form.requiresPlayerId ? form.enableNameVerification : false,
-      requiresPlayerId: form.requiresPlayerId,
-      receiptType: effectiveReceiptType,
-      receiptUcAmount: effectiveReceiptType !== 'NONE' ? parsedUc : null,
-      receiptGameTitle: form.receiptGameTitle.trim() || 'PUBG MOBILE',
-      receiptProductName:
-        effectiveReceiptType === 'ORDER_CARD_SG' ? form.receiptProductName.trim() : '',
-      receiptVipPoints:
-        effectiveReceiptType === 'ORDER_CARD_SG' && parsedVipPoints && parsedVipPoints > 0
-          ? parsedVipPoints
-          : null,
-      routingMode: form.routingMode,
-      priceGroupId: targetGroupId,
-      preferredProvider: (form.preferredProvider || null) as ProviderCode | null,
-    };
-
-    setSubmitting(true);
-    try {
-      if (modalMode === 'add') {
-        const createRes = await apiFetch<{ package?: { id?: string; priceGroupId?: string | null } }>(
-          '/api/v1/admin/packages',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              ...sharedPayload,
-              slug: normalizedSlug,
-              providerRef: form.providerRef.trim() || undefined,
-            }),
-          }
-        );
-
-        if (
-          targetGroupId &&
-          createRes.package?.id &&
-          createRes.package?.priceGroupId !== targetGroupId
-        ) {
-          await apiFetch(`/api/v1/admin/price-groups/${targetGroupId}/apply-best-price`, {
-            method: 'POST',
-            body: JSON.stringify({ mode: 'EXISTING', packageId: createRes.package.id }),
-          });
-        }
-        onNotify('success', `Added "${form.name.trim()}" to store.`);
-      } else if (modalMode === 'edit' && editingPkg) {
-        const patchRes = await apiFetch<{ package?: { priceGroupId?: string | null } }>(
-          `/api/v1/admin/packages/${editingPkg.id}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({
-              ...sharedPayload,
-              providerRef: form.providerRef.trim(),
-            }),
-          }
-        );
-
-        if (targetGroupId && patchRes.package?.priceGroupId !== targetGroupId) {
-          await apiFetch(`/api/v1/admin/price-groups/${targetGroupId}/apply-best-price`, {
-            method: 'POST',
-            body: JSON.stringify({ mode: 'EXISTING', packageId: editingPkg.id }),
-          });
-        }
-        onNotify('success', `Saved changes to "${form.name.trim()}".`);
-      }
-
-      setModalMode('closed');
-      setEditingPkg(null);
-      setModalError(null);
-      await loadData();
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Failed to save product.';
-      setModalError(msg);
-      onNotify('error', msg);
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleDelete(pkg: AdminPackage) {
+  async function handleDelete(pkg: AdminPackage, archiveOnActive = false) {
     setDeletingId(pkg.id);
     try {
-      const res = await apiFetch<{ ok: boolean; archivedOrders?: number }>(
-        `/api/v1/admin/packages/${pkg.id}`,
+      const qs = archiveOnActive ? '?archiveOnActive=true' : '';
+      const res = await apiFetch<{
+        ok: boolean;
+        archivedInstead?: boolean;
+        archivedOrders?: number;
+        count?: number;
+      }>(
+        `/api/v1/admin/packages/${encodeURIComponent(pkg.id)}${qs}`,
         { method: 'DELETE' }
       );
-      const archived = res?.archivedOrders || 0;
-      onNotify(
-        'success',
-        archived > 0
-          ? `Deleted "${pkg.name}". Preserved ${archived} past order(s) in order history.`
-          : `Deleted "${pkg.name}".`
-      );
+      setArchivePromptPkg(null);
+      if (res?.archivedInstead) {
+        onNotify(
+          'success',
+          `Hid & archived "${pkg.name}" while ${res.count || 0} active order(s) finish.`
+        );
+      } else {
+        const archived = res?.archivedOrders || 0;
+        onNotify(
+          'success',
+          archived > 0
+            ? `Deleted "${pkg.name}". Preserved ${archived} past order(s) in order history.`
+            : `Deleted "${pkg.name}".`
+        );
+      }
       await loadData();
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Cannot delete product.');
+      if (err instanceof ApiError && err.status === 409 && err.code === 'PACKAGE_IN_USE' && !archiveOnActive) {
+        const activeCount = Number((err.details as any)?.count || 0);
+        setArchivePromptPkg({
+          pkg,
+          count: activeCount,
+          message: err.message,
+        });
+      } else {
+        onNotify('error', err instanceof ApiError ? err.message : 'Cannot delete product.');
+      }
     } finally {
       setDeletingId(null);
     }
@@ -668,67 +345,10 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
   const inStockCount = packages.filter((p) => p.isAvailable).length;
   const manualCount = packages.filter((p) => p.routingMode === 'MANUAL_DASHBOARD').length;
 
-  const supplierFallbackCostUsd =
-    modalMode === 'edit' &&
-    editingPkg?.costSupplier &&
-    typeof editingPkg.apiCostUsd === 'number' &&
-    editingPkg.apiCostUsd > 0
-      ? editingPkg.apiCostUsd
-      : null;
-
-  const livePricing = useMemo(() => {
-    const manualCostRaw = form.apiCostUsd.trim();
-    const parsedManual = manualCostRaw ? Number(manualCostRaw) : null;
-    const effectiveCostUsd =
-      parsedManual !== null && Number.isFinite(parsedManual) && parsedManual > 0
-        ? parsedManual
-        : supplierFallbackCostUsd;
-    const parsedPreviewRate = Number(previewRate);
-    const globalRate = Number(pricingRate);
-    const effectiveRate =
-      Number.isFinite(parsedPreviewRate) && parsedPreviewRate > 0
-        ? parsedPreviewRate
-        : Number.isFinite(globalRate) && globalRate > 0
-          ? globalRate
-          : 292;
-    const parsedMinProfit = Number(targetMinPkr);
-    const parsedMaxProfit = Number(targetMaxPkr);
-    const parsedMarginVal = form.profitMarginValue.trim() ? Number(form.profitMarginValue) : null;
-    const parsedSalePrice = form.pricePkr.trim() ? Number(form.pricePkr) : null;
-
-    return computeLivePricingPreview({
-      apiCostUsd: effectiveCostUsd,
-      usdToPkrRate: effectiveRate,
-      targetProfitMinPkr: Number.isFinite(parsedMinProfit) && parsedMinProfit >= 0 ? parsedMinProfit : 20,
-      targetProfitMaxPkr: Number.isFinite(parsedMaxProfit) && parsedMaxProfit >= 0 ? parsedMaxProfit : 30,
-      profitMarginMode: form.profitMarginMode,
-      profitMarginValue:
-        parsedMarginVal !== null && Number.isFinite(parsedMarginVal) && parsedMarginVal >= 0
-          ? parsedMarginVal
-          : null,
-      roundingStep: form.roundingStep,
-      salePricePkr:
-        parsedSalePrice !== null && Number.isFinite(parsedSalePrice) && parsedSalePrice > 0
-          ? parsedSalePrice
-          : null,
-    });
-  }, [
-    form.apiCostUsd,
-    form.profitMarginMode,
-    form.profitMarginValue,
-    form.roundingStep,
-    form.pricePkr,
-    previewRate,
-    pricingRate,
-    targetMinPkr,
-    targetMaxPkr,
-    supplierFallbackCostUsd,
-  ]);
-
   return (
-    <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-hidden">
+    <section className="bg-[#131417] border border-[#22242A] rounded-[6px] overflow-x-clip min-w-0">
       <div className="p-4 border-b border-[#22242A] flex flex-wrap items-center justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-[14px] font-semibold text-[#F4F4F5]">
             Products &amp; Prices (PKR)
           </h2>
@@ -736,11 +356,11 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
             Total: {packages.length} · In stock: {inStockCount} · Manual: {manualCount}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => loadData()}
-            className="h-8 px-2.5 text-[12px] text-[#A1A5B0] hover:text-[#F4F4F5] border border-[#22242A] rounded-[4px] flex items-center gap-1.5"
+            className="h-8 px-2.5 text-[12px] text-[#A1A5B0] hover:text-[#F4F4F5] border border-[#22242A] rounded-[4px] flex items-center gap-1.5 whitespace-nowrap"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             Refresh
@@ -748,16 +368,43 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
           <button
             type="button"
             disabled={packages.length === 0}
-            onClick={() => setDirectOrderModal({ open: true, pkg: packages[0] || null })}
-            className="h-8 px-3 text-[12px] font-medium text-[#93C5FD] hover:text-white border border-[#2563EB]/50 bg-[#2563EB]/10 hover:bg-[#2563EB]/20 disabled:opacity-40 rounded-[4px] flex items-center gap-1.5"
+            onClick={() => onOpenDirectOrder?.(null)}
+            className="h-8 px-3 text-[12px] font-medium text-[#93C5FD] hover:text-white border border-[#2563EB]/50 bg-[#2563EB]/10 hover:bg-[#2563EB]/20 disabled:opacity-40 rounded-[4px] flex items-center gap-1.5 whitespace-nowrap"
           >
             <ShoppingCart className="w-3.5 h-3.5" />
             Direct Order
           </button>
           <button
             type="button"
+            disabled={Boolean(deletingId?.startsWith('bal_'))}
+            onClick={() => runLowBalanceCheck('RAGNER')}
+            className="h-8 px-2.5 text-[11.5px] text-[#FBBF24] hover:bg-[#F59E0B]/10 border border-[#F59E0B]/40 disabled:opacity-40 rounded-[4px] whitespace-nowrap"
+            title="Refresh live balance & fail-closed auto-hide check for Ragner"
+          >
+            {deletingId === 'bal_RAGNER' ? 'Checking...' : 'Check Ragner Bal'}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(deletingId?.startsWith('bal_'))}
+            onClick={() => runLowBalanceCheck('TH_GAMERS')}
+            className="h-8 px-2.5 text-[11.5px] text-[#FBBF24] hover:bg-[#F59E0B]/10 border border-[#F59E0B]/40 disabled:opacity-40 rounded-[4px] whitespace-nowrap"
+            title="Refresh live balance & fail-closed auto-hide check for TH Gamers"
+          >
+            {deletingId === 'bal_TH_GAMERS' ? 'Checking...' : 'Check TH Bal'}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(deletingId?.startsWith('bal_'))}
+            onClick={() => runLowBalanceCheck('GORIB')}
+            className="h-8 px-2.5 text-[11.5px] text-[#FBBF24] hover:bg-[#F59E0B]/10 border border-[#F59E0B]/40 disabled:opacity-40 rounded-[4px] whitespace-nowrap"
+            title="Refresh live balance & fail-closed auto-hide check for GORIB"
+          >
+            {deletingId === 'bal_GORIB' ? 'Checking...' : 'Check GORIB Bal'}
+          </button>
+          <button
+            type="button"
             onClick={openAddModal}
-            className="h-8 px-3 text-[12px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] flex items-center gap-1.5"
+            className="h-8 px-3 text-[12px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[4px] flex items-center gap-1.5 whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Product
@@ -878,7 +525,7 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
         </select>
       </div>
 
-      <div className="overflow-x-auto">
+      <div className="overflow-x-auto min-w-0">
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className="border-b border-[#22242A] text-[11px] font-medium text-[#8E929E]">
@@ -999,17 +646,57 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                         : '—'}
                     </td>
                     <td className="py-3 px-3 whitespace-nowrap">
-                      <StatusTag
-                        label={pkg.isAvailable ? 'In Stock' : 'Out'}
-                        tone={pkg.isAvailable ? 'success' : 'danger'}
-                      />
+                      <div className="flex flex-col items-start gap-1">
+                        <StatusTag
+                          label={pkg.isAvailable ? 'In Stock' : 'Out'}
+                          tone={pkg.isAvailable ? 'success' : 'danger'}
+                        />
+                        {pkg.tempRemoved && (
+                          <div className="flex flex-col gap-0.5">
+                            <StatusTag label="Temp Off" tone="danger" />
+                            {pkg.tempRemovedUntil && (
+                              <span className="text-[10px] font-mono text-[#FCA5A5]/80">
+                                Until {new Date(pkg.tempRemovedUntil).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {pkg.visibilityMode === 'ADMIN_ONLY_TEMP' && (
+                          <StatusTag label="Admin Only" tone="warning" />
+                        )}
+                        {pkg.autoHiddenByLowBalance && (
+                          <StatusTag label="Low Bal Hidden" tone="warning" />
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
-                          onClick={() => setDirectOrderModal({ open: true, pkg })}
-                          title="Place direct order for this product"
+                          disabled={deletingId === pkg.id}
+                          onClick={() =>
+                            togglePackageVisibility(
+                              pkg,
+                              {
+                                visibilityMode:
+                                  pkg.visibilityMode === 'ADMIN_ONLY_TEMP'
+                                    ? 'PUBLIC'
+                                    : 'ADMIN_ONLY_TEMP',
+                              },
+                              pkg.visibilityMode === 'ADMIN_ONLY_TEMP'
+                                ? 'Set Public'
+                                : 'Set Admin Only'
+                            )
+                          }
+                          className="h-7 px-2 text-[11px] font-medium rounded-[4px] border border-[#2A2D35] text-[#A1A5B0] hover:text-[#F4F4F5] hover:border-[#3A3E4A] transition-colors"
+                          title="Toggle Admin-Only temporary visibility"
+                        >
+                          {pkg.visibilityMode === 'ADMIN_ONLY_TEMP' ? 'Make Public' : 'Admin Only'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenDirectOrder?.(pkg.id)}
+                          title="Open in Direct Order section for this product"
                           className="h-7 px-2.5 text-[11.5px] font-medium rounded-[4px] border border-[#2563EB]/45 text-[#93C5FD] hover:bg-[#2563EB]/15 inline-flex items-center gap-1 transition-colors"
                         >
                           <ShoppingCart className="w-3 h-3" />
@@ -1022,6 +709,19 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
                         >
                           <Pencil className="w-3 h-3" />
                           Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openTempModal(pkg)}
+                          title={pkg.tempRemoved ? 'Temporarily disabled — click to manage' : 'Quick Temp off/on toggle'}
+                          className={`h-7 px-2.5 text-[11.5px] font-medium rounded-[4px] border inline-flex items-center gap-1 transition-colors ${
+                            pkg.tempRemoved
+                              ? 'border-[#EF4444]/45 bg-[#EF4444]/10 text-[#FCA5A5] hover:bg-[#EF4444]/20'
+                              : 'border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/10'
+                          }`}
+                        >
+                          <Clock className="w-3 h-3" />
+                          Temp
                         </button>
                         <button
                           type="button"
@@ -1042,658 +742,201 @@ export function AdminPackages({ onNotify }: AdminPackagesProps) {
         </table>
       </div>
 
-      {/* UNIFIED ADD / EDIT PRODUCT POPUP MODAL */}
-      {modalMode !== 'closed' && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3 sm:p-4 overflow-x-hidden">
-          <div className="w-full max-w-[640px] bg-[#131417] border border-[#22242A] rounded-[8px] max-h-[92dvh] flex flex-col overflow-hidden">
-            <div className="px-4 sm:px-5 py-3.5 border-b border-[#22242A] flex items-center justify-between gap-3">
+      {/* UNIFIED ADD / EDIT PRODUCT MODAL */}
+      <ProductFormModal
+        open={modalMode !== 'closed'}
+        mode={modalMode === 'edit' ? 'edit' : 'add'}
+        editingPkg={editingPkg}
+        categories={categories}
+        priceGroups={priceGroups}
+        usdToPkrRate={Number(pricingRate) > 0 ? Number(pricingRate) : 292}
+        targetProfitMinPkr={Number(targetMinPkr) >= 0 ? Number(targetMinPkr) : 20}
+        targetProfitMaxPkr={Number(targetMaxPkr) >= 0 ? Number(targetMaxPkr) : 30}
+        onClose={closeModal}
+        onSaved={async (msg) => {
+          onNotify('success', msg);
+          await loadData();
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* COMPACT QUICK TEMP MODAL */}
+      {tempModalPkg && (
+        <div
+          className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-3"
+          onClick={() => !savingTemp && setTempModalPkg(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[380px] bg-[#131417] border border-[#22242A] rounded-[8px] overflow-hidden"
+          >
+            <div className="px-4 py-3 border-b border-[#22242A] flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <h3 className="text-[15px] font-semibold text-[#F4F4F5] truncate">
-                  {modalMode === 'add' ? 'Add Product' : `Edit Product — ${editingPkg?.name || ''}`}
+                <h3 className="text-[14px] font-semibold text-[#F4F4F5] truncate">
+                  Temp Visibility
                 </h3>
-                <p className="text-[11.5px] text-[#8E929E] mt-0.5">
-                  Configure product details, USD→PKR pricing, profit margins, routing, and receipt format.
-                </p>
+                <p className="text-[11.5px] text-[#8E929E] truncate">{tempModalPkg.name}</p>
               </div>
               <button
                 type="button"
-                onClick={closeModal}
-                aria-label="Close product modal"
-                className="w-7 h-7 rounded-[4px] text-[#8E929E] hover:text-[#F4F4F5] hover:bg-[#1E2026] flex items-center justify-center shrink-0"
+                disabled={savingTemp}
+                onClick={() => setTempModalPkg(null)}
+                aria-label="Close temp dialog"
+                className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#8E929E] hover:text-[#F4F4F5] hover:bg-[#1E2026]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSubmit} className="overflow-y-auto overflow-x-hidden flex-1 p-4 sm:p-5 space-y-5">
-              {/* Basic Info */}
-              <div className="space-y-3">
-                <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold">
-                  Basic Details
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Product Name</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.name}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        patchForm({
-                          name: val,
-                          ...(modalMode === 'add' && !slugManuallyEdited
-                            ? {
-                                slug: val
-                                  .toLowerCase()
-                                  .replace(/[^a-z0-9]+/g, '-')
-                                  .replace(/(^-+|-+$)/g, ''),
-                              }
-                            : {}),
-                        });
-                      }}
-                      placeholder="e.g. 60 UC Global"
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] focus:outline-none focus:border-[#2563EB]"
-                    />
+            <div className="p-4 space-y-4">
+              <label className="flex items-center justify-between gap-3 p-3 rounded-[5px] bg-[#0B0C0E] border border-[#22242A] cursor-pointer">
+                <div>
+                  <div className="text-[13px] font-medium text-[#F4F4F5]">
+                    Temporarily disable on storefront
                   </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Subtitle / Short Description (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={180}
-                      value={form.subtitle}
-                      onChange={(e) => patchForm({ subtitle: e.target.value })}
-                      placeholder="e.g. Global UID · Instant delivery"
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
-                    />
+                  <div className="text-[11px] text-[#8E929E] mt-0.5">
+                    Separate from stock &amp; low-balance auto-hide.
                   </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Slug {modalMode === 'edit' && <span className="text-[#5E626E]">(read-only)</span>}
-                    </label>
-                    <input
-                      type="text"
-                      required={modalMode === 'add'}
-                      readOnly={modalMode === 'edit'}
-                      pattern={modalMode === 'add' ? '[a-z0-9-]+' : undefined}
-                      value={form.slug}
-                      onChange={(e) => {
-                        if (modalMode === 'edit') return;
-                        setSlugManuallyEdited(e.target.value.trim().length > 0);
-                        patchForm({ slug: e.target.value.toLowerCase() });
-                      }}
-                      placeholder="pubg-60-uc"
-                      className={`w-full h-9 px-3 text-[13px] font-mono border border-[#22242A] rounded-[5px] focus:outline-none ${
-                        modalMode === 'edit'
-                          ? 'bg-[#0F1013] text-[#71717A] cursor-not-allowed'
-                          : 'bg-[#0B0C0E] text-[#F4F4F5] focus:border-[#2563EB]'
-                      }`}
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Category</label>
-                    <select
-                      required
-                      value={form.categoryId}
-                      onChange={(e) => patchForm({ categoryId: e.target.value })}
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                    >
-                      {categories.length === 0 && <option value="">Create a category first</option>}
-                      {categories.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Internal Notes (Optional)
-                    </label>
-                    <textarea
-                      rows={2}
-                      maxLength={400}
-                      value={form.notes}
-                      onChange={(e) => patchForm({ notes: e.target.value })}
-                      placeholder="Optional note for delivery rules, region restrictions, or supplier reminders."
-                      className="w-full px-3 py-2 text-[12.5px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB] resize-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Pricing, Margins & Live USD -> PKR Calculator */}
-              <div className="space-y-3 pt-4 border-t border-[#22242A]">
-                <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold">
-                  Pricing &amp; Profit Margin
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Selling Price (PKR)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="1"
-                      required
-                      value={form.pricePkr}
-                      onChange={(e) => patchForm({ pricePkr: e.target.value })}
-                      placeholder="e.g. 2650"
-                      className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Min Safety Margin (PKR)
-                    </label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={form.minMarginPkr}
-                      onChange={(e) => patchForm({ minMarginPkr: e.target.value })}
-                      placeholder="0"
-                      className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      API Cost (USD)
-                      {supplierFallbackCostUsd !== null && !form.apiCostUsd.trim() && (
-                        <span className="ml-1.5 text-[10.5px] text-[#60A5FA]">
-                          ({editingPkg?.costSupplier}: ${supplierFallbackCostUsd.toFixed(2)})
-                        </span>
-                      )}
-                    </label>
-                    <input
-                      type="number"
-                      step="0.0001"
-                      min="0"
-                      value={form.apiCostUsd}
-                      onChange={(e) => patchForm({ apiCostUsd: e.target.value })}
-                      placeholder={
-                        supplierFallbackCostUsd !== null
-                          ? `Auto: ${supplierFallbackCostUsd.toFixed(2)}`
-                          : 'e.g. 0.92'
-                      }
-                      className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Profit Margin Mode</label>
-                    <select
-                      value={form.profitMarginMode}
-                      onChange={(e) =>
-                        patchForm({ profitMarginMode: e.target.value as ProfitMarginMode })
-                      }
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                    >
-                      {MARGIN_MODE_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {form.profitMarginMode !== 'GLOBAL_RANGE' && (
-                    <div>
-                      <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                        {form.profitMarginMode === 'FIXED_PKR'
-                          ? 'Target Profit (PKR)'
-                          : 'Target Markup (%)'}
-                      </label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        value={form.profitMarginValue}
-                        onChange={(e) => patchForm({ profitMarginValue: e.target.value })}
-                        placeholder={form.profitMarginMode === 'FIXED_PKR' ? 'e.g. 40' : 'e.g. 12'}
-                        className="w-full h-9 px-3 text-[13px] font-mono tabular-nums bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  )}
-                  <div className={form.profitMarginMode === 'GLOBAL_RANGE' ? 'sm:col-span-2' : ''}>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Suggested Price Rounding
-                    </label>
-                    <div className="flex items-center gap-2">
-                      {ROUNDING_STEPS.map((step) => {
-                        const active = form.roundingStep === step;
-                        return (
-                          <button
-                            key={step}
-                            type="button"
-                            onClick={() => patchForm({ roundingStep: step })}
-                            className={`flex-1 h-9 text-[12px] font-mono rounded-[5px] border transition-colors ${
-                              active
-                                ? 'border-[#2563EB] bg-[#2563EB]/15 text-[#93C5FD]'
-                                : 'border-[#22242A] bg-[#0B0C0E] text-[#A1A5B0] hover:border-[#343844]'
-                            }`}
-                          >
-                            {step === 1 ? 'Exact (Rs. 1)' : `Nearest Rs. ${step}`}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Live USD -> PKR Pricing Calculator */}
-                <div className="rounded-[7px] border border-[#2563EB]/30 bg-[#0B0E14] p-3.5 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[#93C5FD]">
-                      <Calculator className="w-3.5 h-3.5" />
-                      Live USD → PKR Calculator
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <label className="text-[11px] text-[#8E929E] whitespace-nowrap">
-                        Preview Rate:
-                      </label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        min="1"
-                        max="5000"
-                        value={previewRate}
-                        onChange={(e) => setPreviewRate(e.target.value)}
-                        className="w-20 h-7 px-2 text-[11.5px] font-mono tabular-nums bg-[#131417] border border-[#2A2D35] rounded-[4px] text-[#F4F4F5] focus:outline-none focus:border-[#2563EB]"
-                      />
-                    </div>
-                  </div>
-
-                  {!livePricing.hasCost ? (
-                    <p className="text-[11.5px] text-[#8E929E]">
-                      Enter an API Cost (USD) above to preview converted PKR cost, suggested selling prices, and live profit margin.
-                    </p>
-                  ) : (
-                    <>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
-                        <div className="rounded-[5px] border border-[#22242A] bg-[#131417] px-2.5 py-2">
-                          <div className="text-[#8E929E] text-[10.5px]">Converted Cost</div>
-                          <div className="font-mono tabular-nums text-[#F4F4F5] font-semibold mt-0.5">
-                            Rs. {livePricing.convertedCostPkr?.toLocaleString('en-US', { maximumFractionDigits: 2 })}
-                          </div>
-                        </div>
-                        <div className="rounded-[5px] border border-[#22242A] bg-[#131417] px-2.5 py-2">
-                          <div className="text-[#8E929E] text-[10.5px]">Global Range</div>
-                          <div className="font-mono tabular-nums text-[#93C5FD] font-semibold mt-0.5">
-                            {livePricing.globalMinPkr}–{livePricing.globalMaxPkr}
-                          </div>
-                        </div>
-                        <div className="rounded-[5px] border border-[#22242A] bg-[#131417] px-2.5 py-2">
-                          <div className="text-[#8E929E] text-[10.5px]">Target Price</div>
-                          <div className="font-mono tabular-nums text-[#F4F4F5] font-semibold mt-0.5">
-                            Rs. {livePricing.targetSuggestedPkr?.toLocaleString('en-US')}
-                          </div>
-                        </div>
-                        <div
-                          className={`rounded-[5px] border px-2.5 py-2 ${
-                            livePricing.health === 'negative'
-                              ? 'border-[#EF4444]/45 bg-[#EF4444]/10'
-                              : livePricing.health === 'low'
-                                ? 'border-[#F59E0B]/45 bg-[#F59E0B]/10'
-                                : livePricing.health === 'healthy'
-                                  ? 'border-[#10B981]/45 bg-[#10B981]/10'
-                                  : 'border-[#22242A] bg-[#131417]'
-                          }`}
-                        >
-                          <div className="text-[#8E929E] text-[10.5px]">Live Profit</div>
-                          <div
-                            className={`font-mono tabular-nums font-semibold mt-0.5 ${
-                              livePricing.health === 'negative'
-                                ? 'text-[#FCA5A5]'
-                                : livePricing.health === 'low'
-                                  ? 'text-[#FCD34D]'
-                                  : livePricing.health === 'healthy'
-                                    ? 'text-[#6EE7B7]'
-                                    : 'text-[#8E929E]'
-                            }`}
-                          >
-                            {livePricing.netProfitPkr !== null
-                              ? `${livePricing.netProfitPkr >= 0 ? '+' : ''}Rs. ${livePricing.netProfitPkr.toFixed(0)}${
-                                  livePricing.marginPercent !== null
-                                    ? ` (${livePricing.marginPercent.toFixed(1)}%)`
-                                    : ''
-                                }`
-                              : '—'}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => patchForm({ pricePkr: String(livePricing.globalMinPkr ?? '') })}
-                          className="h-7 px-2.5 text-[11px] font-medium rounded-[4px] border border-[#2A2D35] bg-[#131417] hover:border-[#2563EB] text-[#E4E4E7] transition-colors"
-                        >
-                          Use Min ({livePricing.globalMinPkr})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => patchForm({ pricePkr: String(livePricing.globalMidPkr ?? '') })}
-                          className="h-7 px-2.5 text-[11px] font-medium rounded-[4px] border border-[#2A2D35] bg-[#131417] hover:border-[#2563EB] text-[#E4E4E7] transition-colors"
-                        >
-                          Use Mid ({livePricing.globalMidPkr})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => patchForm({ pricePkr: String(livePricing.globalMaxPkr ?? '') })}
-                          className="h-7 px-2.5 text-[11px] font-medium rounded-[4px] border border-[#2A2D35] bg-[#131417] hover:border-[#2563EB] text-[#E4E4E7] transition-colors"
-                        >
-                          Use Max ({livePricing.globalMaxPkr})
-                        </button>
-                        {form.profitMarginMode !== 'GLOBAL_RANGE' && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              patchForm({ pricePkr: String(livePricing.targetSuggestedPkr ?? '') })
-                            }
-                            className="h-7 px-2.5 text-[11px] font-medium rounded-[4px] border border-[#2563EB]/50 bg-[#2563EB]/15 hover:bg-[#2563EB]/25 text-[#93C5FD] transition-colors"
-                          >
-                            Use Target ({livePricing.targetSuggestedPkr})
-                          </button>
-                        )}
-                      </div>
-                      <p className="text-[10.5px] text-[#71717A]">
-                        Preview Rate only affects this calculator and never changes the global USD/PKR rate or past order snapshots.
-                      </p>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {/* Fulfillment & Routing */}
-              <div className="space-y-3 pt-4 border-t border-[#22242A]">
-                <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold">
-                  Fulfillment &amp; Supplier Routing
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Processing Mode</label>
-                    <select
-                      value={form.routingMode}
-                      onChange={(e) => patchForm({ routingMode: e.target.value as RoutingMode })}
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                    >
-                      {ROUTING_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                      {!ROUTING_OPTIONS.some((o) => o.value === form.routingMode) && (
-                        <option value={form.routingMode}>{form.routingMode}</option>
-                      )}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">Preferred Supplier</label>
-                    <select
-                      value={form.preferredProvider}
-                      onChange={(e) => patchForm({ preferredProvider: e.target.value })}
-                      className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                    >
-                      <option value="">None / Auto</option>
-                      <option value="RAGNER">Ragner</option>
-                      <option value="TH_GAMER">TH Gamers</option>
-                      <option value="GORIB">GORIB</option>
-                    </select>
-                  </div>
-
-                  {form.routingMode === 'AUTO_BEST_PRICE' && (
-                    <div className="sm:col-span-2">
-                      <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                        Price Group for Best Price
-                      </label>
-                      <select
-                        value={form.priceGroupId}
-                        onChange={(e) => patchForm({ priceGroupId: e.target.value })}
-                        className="w-full h-9 px-3 text-[13px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                      >
-                        <option value="">None (use manual supplier ref)</option>
-                        {priceGroups.map((g) => (
-                          <option key={g.id} value={g.id}>
-                            {g.name} ({g.items.length} supplier{g.items.length === 1 ? '' : 's'})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  <div className="sm:col-span-2">
-                    <label className="block text-[12px] text-[#A1A5B0] mb-1">
-                      Supplier Code (Optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={form.providerRef}
-                      onChange={(e) => patchForm({ providerRef: e.target.value })}
-                      placeholder="Leave blank for manual"
-                      className="w-full h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Product Image */}
-              <div className="space-y-2 pt-4 border-t border-[#22242A]">
-                <div className="flex items-center justify-between">
-                  <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold">
-                    Product Image
-                  </div>
-                  <label className="text-[11.5px] text-[#60A5FA] hover:text-[#93C5FD] cursor-pointer inline-flex items-center gap-1">
-                    <Upload className="w-3 h-3" />
-                    {uploadingImage ? 'Uploading...' : 'Upload Image'}
-                    <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp,image/gif"
-                      disabled={uploadingImage}
-                      onChange={handleImageUpload}
-                      className="hidden"
-                    />
-                  </label>
                 </div>
                 <input
-                  type="url"
-                  value={form.imageUrl}
-                  onChange={(e) => patchForm({ imageUrl: e.target.value })}
-                  placeholder="https://ik.imagekit.io/..."
-                  className="w-full h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5]"
+                  type="checkbox"
+                  checked={tempToggleValue}
+                  onChange={(e) => setTempToggleValue(e.target.checked)}
+                  className="w-4 h-4 accent-[#F59E0B] shrink-0"
                 />
-                {form.imageUrl.trim() && (
-                  <div className="h-24 rounded-[5px] border border-[#22242A] bg-[#0B0C0E] overflow-hidden relative">
-                    <img
-                      src={form.imageUrl.trim()}
-                      alt="Product preview"
-                      className="w-full h-full object-cover"
+              </label>
+
+              {tempToggleValue && (
+                <>
+                  <div>
+                    <label className="block text-[11.5px] text-[#A1A5B0] mb-1">
+                      Reason / Note (optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      value={tempReason}
+                      onChange={(e) => setTempReason(e.target.value)}
+                      placeholder="e.g. Supplier maintenance"
+                      className="w-full h-9 px-3 text-[12.5px] bg-[#0B0C0E] border border-[#22242A] rounded-[4px] text-[#F4F4F5] placeholder:text-[#5E626E] focus:outline-none focus:border-[#2563EB]"
                     />
-                    <button
-                      type="button"
-                      onClick={() => patchForm({ imageUrl: '' })}
-                      className="absolute top-1.5 right-1.5 w-6 h-6 rounded-[4px] bg-black/75 text-white flex items-center justify-center hover:bg-black"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
                   </div>
-                )}
-              </div>
 
-              {/* UI-Friendly Toggle Switches (No Raw Checkboxes) */}
-              <div className="space-y-2.5 pt-4 border-t border-[#22242A]">
-                <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold">
-                  Product Settings
-                </div>
-
-                <ToggleSwitchCard
-                  icon={<CheckCircle2 className="w-4 h-4" />}
-                  title="In Stock & Available"
-                  description="Show this product as available for customers to buy right now."
-                  checked={form.isAvailable}
-                  accent="emerald"
-                  onChange={(checked) => patchForm({ isAvailable: checked })}
-                />
-
-                <ToggleSwitchCard
-                  icon={<Ticket className="w-4 h-4" />}
-                  title="Redeem Code / Voucher (No UID)"
-                  description="Customers do not enter a Player ID. Returns redeem code(s) directly in Orders."
-                  checked={!form.requiresPlayerId}
-                  onChange={(isRedeem) => {
-                    patchForm({
-                      requiresPlayerId: !isRedeem,
-                      ...(isRedeem
-                        ? { allowBulkIds: false, enableNameVerification: false, receiptType: 'NONE' }
-                        : {}),
-                    });
-                  }}
-                />
-
-                <ToggleSwitchCard
-                  icon={<ShieldCheck className="w-4 h-4" />}
-                  title="Player Name Verification"
-                  description="Check the player nickname via Ragner before submitting an order."
-                  checked={form.requiresPlayerId && form.enableNameVerification}
-                  disabled={!form.requiresPlayerId}
-                  onChange={(checked) => patchForm({ enableNameVerification: checked })}
-                />
-
-                <ToggleSwitchCard
-                  icon={<Layers className="w-4 h-4" />}
-                  title="Allow Bulk Player IDs"
-                  description="Let customers add multiple Player IDs at once during checkout."
-                  checked={form.requiresPlayerId && form.allowBulkIds}
-                  disabled={!form.requiresPlayerId}
-                  accent="amber"
-                  onChange={(checked) => patchForm({ allowBulkIds: checked })}
-                />
-              </div>
-
-              {/* Receipt Type Selection */}
-              <div className="space-y-2.5 pt-4 border-t border-[#22242A]">
-                <div>
-                  <div className="text-[11px] uppercase tracking-[0.08em] text-[#71717A] font-semibold flex items-center gap-1.5">
-                    <ReceiptText className="w-3.5 h-3.5" />
-                    Order Receipt Template
-                  </div>
-                  <p className="text-[11px] text-[#8E929E] mt-0.5">
-                    Generated only when the customer clicks &ldquo;Get Receipt&rdquo; on a completed order. Order ID &amp; time are locked to when the order completed.
-                  </p>
-                </div>
-
-                <ReceiptTypeSelector
-                  value={form.requiresPlayerId ? form.receiptType : 'NONE'}
-                  disabled={!form.requiresPlayerId}
-                  onChange={(receiptType) => patchForm({ receiptType })}
-                />
-
-                {form.requiresPlayerId && form.receiptType !== 'NONE' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    {form.receiptType === 'ORDER_CARD_SG' ? (
-                      <div>
-                        <label className="block text-[11.5px] text-[#A1A5B0] mb-1">
-                          Product Name on Receipt (Optional)
-                        </label>
-                        <input
-                          type="text"
-                          maxLength={120}
-                          value={form.receiptProductName}
-                          onChange={(e) => patchForm({ receiptProductName: e.target.value })}
-                          placeholder="e.g. Prime (1 Month)"
-                          className="w-full h-9 px-3 text-[12px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E]"
-                        />
-                      </div>
-                    ) : (
-                      <div>
-                        <label className="block text-[11.5px] text-[#A1A5B0] mb-1">
-                          Base UC Amount (Optional)
-                        </label>
-                        <input
-                          type="number"
-                          min="1"
-                          step="1"
-                          value={form.receiptUcAmount}
-                          onChange={(e) => patchForm({ receiptUcAmount: e.target.value })}
-                          placeholder="Auto from name (e.g. 60, 300, 600)"
-                          className="w-full h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E]"
-                        />
-                      </div>
-                    )}
-                    <div>
-                      <label className="block text-[11.5px] text-[#A1A5B0] mb-1">
-                        Game Title on Receipt
-                      </label>
-                      <input
-                        type="text"
-                        maxLength={60}
-                        value={form.receiptGameTitle}
-                        onChange={(e) => patchForm({ receiptGameTitle: e.target.value })}
-                        placeholder="PUBG MOBILE"
-                        className="w-full h-9 px-3 text-[12px] bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E]"
-                      />
+                  <div>
+                    <label className="block text-[11.5px] text-[#A1A5B0] mb-1.5">
+                      Auto re-enable after
+                    </label>
+                    <div className="flex flex-wrap gap-1.5">
+                      {([
+                        { label: 'Indefinite', mins: null },
+                        { label: '30 min', mins: 30 },
+                        { label: '1 hr', mins: 60 },
+                        { label: '2 hr', mins: 120 },
+                        { label: '6 hr', mins: 360 },
+                        { label: '24 hr', mins: 1440 },
+                      ] as Array<{ label: string; mins: number | null }>).map((opt) => (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          onClick={() => setTempDurationMinutes(opt.mins)}
+                          className={`h-7 px-2.5 text-[11px] font-medium rounded-[4px] border transition-colors ${
+                            tempDurationMinutes === opt.mins
+                              ? 'border-[#F59E0B] bg-[#F59E0B]/15 text-[#FBBF24]'
+                              : 'border-[#22242A] bg-[#0B0C0E] text-[#A1A5B0] hover:text-[#F4F4F5]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                     </div>
-                    {form.receiptType === 'ORDER_CARD_SG' && (
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11.5px] text-[#A1A5B0] mb-1">
-                          VIP Points on Receipt (Optional)
-                        </label>
-                        <input
-                          type="number"
-                          min="0"
-                          step="1"
-                          value={form.receiptVipPoints}
-                          onChange={(e) => patchForm({ receiptVipPoints: e.target.value })}
-                          placeholder="Leave blank to hide (e.g. 50, 100, 150)"
-                          className="w-full h-9 px-3 text-[12px] font-mono bg-[#0B0C0E] border border-[#22242A] rounded-[5px] text-[#F4F4F5] placeholder:text-[#5E626E]"
-                        />
-                      </div>
-                    )}
                   </div>
-                )}
-              </div>
-
-              {modalError && (
-                <div className="px-3.5 py-2.5 rounded-[5px] border border-[#EF4444]/40 bg-[#EF4444]/10 text-[12px] text-[#FCA5A5]">
-                  {modalError}
-                </div>
+                </>
               )}
 
-              {/* Sticky Footer */}
-              <div className="pt-3 border-t border-[#22242A] flex items-center justify-end gap-2">
+              {tempModalPkg.autoHiddenByLowBalance && (
+                <p className="text-[11px] text-[#FBBF24] bg-[#F59E0B]/10 border border-[#F59E0B]/30 rounded-[4px] px-2.5 py-2">
+                  This item is also auto-hidden due to low supplier balance. Balance recovery will not clear your manual Temp setting.
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={closeModal}
-                  disabled={submitting}
-                  className="h-9 px-3.5 text-[12.5px] text-[#A1A5B0] hover:text-[#F4F4F5] border border-[#22242A] rounded-[5px]"
+                  disabled={savingTemp}
+                  onClick={() => setTempModalPkg(null)}
+                  className="h-8 px-3 text-[12px] text-[#A1A5B0] border border-[#22242A] rounded-[4px]"
                 >
                   Cancel
                 </button>
                 <button
-                  type="submit"
-                  disabled={submitting || uploadingImage || categories.length === 0}
-                  className="h-9 px-4 text-[12.5px] font-medium bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-[5px] disabled:opacity-50"
+                  type="button"
+                  disabled={savingTemp}
+                  onClick={() => void saveTempModal()}
+                  className={`h-8 px-3.5 text-[12px] font-medium rounded-[4px] text-white disabled:opacity-50 ${
+                    tempToggleValue
+                      ? 'bg-[#D97706] hover:bg-[#B45309]'
+                      : 'bg-[#16A34A] hover:bg-[#15803D]'
+                  }`}
                 >
-                  {submitting
-                    ? modalMode === 'add'
-                      ? 'Adding...'
-                      : 'Saving...'
-                    : modalMode === 'add'
-                      ? 'Add Product'
-                      : 'Save Changes'}
+                  {savingTemp ? 'Saving…' : tempToggleValue ? 'Save Temp Off' : 'Enable on Store'}
                 </button>
               </div>
-            </form>
+            </div>
           </div>
         </div>
       )}
-      <PlaceDirectOrderModal
-        open={directOrderModal.open}
-        packages={packages}
-        initialPackage={directOrderModal.pkg}
-        onClose={() => setDirectOrderModal({ open: false, pkg: null })}
-        onSuccess={(msg) => onNotify('success', msg)}
-        onError={(msg) => onNotify('error', msg)}
-      />
+
+      {archivePromptPkg && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          onClick={() => setArchivePromptPkg(null)}
+        >
+          <div
+            className="w-full max-w-[400px] bg-[#131417] border border-[#22242A] rounded-[8px] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-[#22242A] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-[14px] font-semibold text-[#F4F4F5] truncate">
+                  Product Has Active Orders
+                </h3>
+                <p className="text-[11px] text-[#8E929E] truncate">{archivePromptPkg.pkg.name}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setArchivePromptPkg(null)}
+                aria-label="Close archive prompt"
+                className="w-7 h-7 rounded-[4px] flex items-center justify-center text-[#8E929E] hover:text-[#F4F4F5] hover:bg-[#1E2026]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-4">
+              <p className="text-[12.5px] text-[#D4D4D8] leading-relaxed">
+                {archivePromptPkg.message}
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={deletingId === archivePromptPkg.pkg.id}
+                  onClick={() => setArchivePromptPkg(null)}
+                  className="h-8 px-3 text-[12px] text-[#A1A5B0] border border-[#22242A] rounded-[4px]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingId === archivePromptPkg.pkg.id}
+                  onClick={() => void handleDelete(archivePromptPkg.pkg, true)}
+                  className="h-8 px-3.5 text-[12px] font-medium rounded-[4px] bg-[#D97706] hover:bg-[#B45309] text-white disabled:opacity-50"
+                >
+                  {deletingId === archivePromptPkg.pkg.id ? 'Archiving…' : 'Hide & Archive Instead'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

@@ -26,8 +26,6 @@ import {
   InvitationCodeModel,
   isMongooseConnected,
   ManualOrderQueueModel,
-  NetWorthSnapshotModel,
-  NetWorthStateModel,
   OrderMessageModel,
   OrderModel,
   PackageModel,
@@ -39,12 +37,16 @@ import {
   ProviderSyncStatusModel,
   RegisteredDeviceModel,
   RevokedSessionModel,
+  WalletAuditLogModel,
   WalletBalanceIntegrityModel,
   WalletTransactionModel,
   WebhookEventModel,
 } from './mongoose.ts';
 import { notifyAdmins } from '../services/adminPush.ts';
-import { recordCompletedOrderProof } from '../services/recentProof.ts';
+import { canTransitionOrderState } from '../services/ledgerService.ts';
+import { getEffectiveProviderUsdRate } from '../services/apiSpend.ts';
+import { recordCompletedOrderProofIfPublic } from '../services/recentProof.ts';
+import { computeDurationSeconds } from '../services/telemetry.ts';
 
 function round2(n: number): number {
   if (!Number.isFinite(n)) return 0;
@@ -131,20 +133,31 @@ function isUniqueConstraintError(err: any): boolean {
   return err?.code === 11000 || msg.includes('duplicate key');
 }
 
-async function decrementUnpaidLedgerFloorZero(customerId: string, amount: number): Promise<void> {
-  if (amount <= 0) return;
-  // Standard atomic $inc avoids Mongoose updatePipeline compatibility issues across versions
-  const dec = await CustomerModel.findOneAndUpdate(
-    { _id: customerId, unpaidLedgerBalance: { $gte: amount } },
-    { $inc: { unpaidLedgerBalance: -amount } },
-    { returnDocument: 'after' }
-  );
-  if (!dec) {
-    await CustomerModel.updateOne(
-      { _id: customerId, unpaidLedgerBalance: { $gt: 0 } },
-      { $set: { unpaidLedgerBalance: 0 } }
+async function decrementUnpaidLedgerFloorZero(customerId: string, amount: number): Promise<number> {
+  if (amount <= 0) return 0;
+  // Standard atomic $inc avoids Mongoose updatePipeline compatibility issues across versions.
+  // Returns the exact amount subtracted so compensating rollbacks never over-credit.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const dec = await CustomerModel.findOneAndUpdate(
+      { _id: customerId, unpaidLedgerBalance: { $gte: amount } },
+      { $inc: { unpaidLedgerBalance: -amount, walletVersion: 1 } },
+      { returnDocument: 'after' }
     );
+    if (dec) return amount;
+
+    const clamped = (await CustomerModel.findOneAndUpdate(
+      { _id: customerId, unpaidLedgerBalance: { $gt: 0, $lt: amount } },
+      { $set: { unpaidLedgerBalance: 0 }, $inc: { walletVersion: 1 } },
+      { returnDocument: 'before' }
+    ).lean()) as any;
+    if (clamped) return Number(clamped.unpaidLedgerBalance ?? 0);
+
+    const cur = (await CustomerModel.findById(customerId)
+      .select({ unpaidLedgerBalance: 1 })
+      .lean()) as any;
+    if (!cur || Number(cur.unpaidLedgerBalance ?? 0) <= 0) return 0;
   }
+  return 0;
 }
 
 async function seedMongooseDefaults(): Promise<void> {
@@ -292,88 +305,595 @@ export const store = {
     );
   },
 
-  async verifyAndReadWalletIntegrity(customerId: string): Promise<WalletIntegrityState> {
-    const c = (await CustomerModel.findById(customerId).lean()) as any;
-    if (!c) throw new Error('CUSTOMER_NOT_FOUND');
+  async verifyAndReadWalletIntegrity(
+    customerId: string,
+    context?: { action?: string; actorId?: string }
+  ): Promise<WalletIntegrityState> {
+    const maxReads = 3;
+    for (let attempt = 1; attempt <= maxReads; attempt += 1) {
+      const [c, r] = await Promise.all([
+        CustomerModel.findById(customerId).lean() as Promise<any>,
+        WalletBalanceIntegrityModel.findById(customerId).lean() as Promise<any>,
+      ]);
+      if (!c) throw new Error('CUSTOMER_NOT_FOUND');
 
-    const customer = {
-      id: c._id,
-      walletBalance: c.walletBalance,
-      unpaidLedgerBalance: c.unpaidLedgerBalance,
-      creditLimit: c.creditLimit,
-    };
+      const customer = {
+        id: c._id,
+        walletBalance: Number(c.walletBalance ?? 0),
+        unpaidLedgerBalance: Number(c.unpaidLedgerBalance ?? 0),
+        creditLimit: Number(c.creditLimit ?? 0),
+        walletVersion: Number(c.walletVersion ?? 1),
+      };
 
-    const r = (await WalletBalanceIntegrityModel.findById(customerId).lean()) as any;
-    const integrity = r
-      ? {
-          walletBalanceEnc: r.walletBalanceEnc,
-          integrityHmac: r.integrityHmac,
-          version: r.version,
-        }
-      : null;
+      if (!r) {
+        const initial: WalletIntegrityState = {
+          customerId,
+          walletBalance: customer.walletBalance,
+          unpaidLedgerBalance: customer.unpaidLedgerBalance,
+          creditLimit: customer.creditLimit,
+          version: 1,
+        };
+        await this.writeWalletIntegrity(initial);
+        return initial;
+      }
 
-    if (!integrity) {
-      const initial: WalletIntegrityState = {
+      const expectedHmac = computeBalanceHmac({
         customerId,
         walletBalance: customer.walletBalance,
         unpaidLedgerBalance: customer.unpaidLedgerBalance,
         creditLimit: customer.creditLimit,
-        version: 1,
-      };
-      await this.writeWalletIntegrity(initial);
-      return initial;
-    }
+        version: r.version,
+      });
 
-    const expectedHmac = computeBalanceHmac({
-      customerId,
-      walletBalance: customer.walletBalance,
-      unpaidLedgerBalance: customer.unpaidLedgerBalance,
-      creditLimit: customer.creditLimit,
-      version: integrity.version,
-    });
+      const a = Buffer.from(String(r.integrityHmac || ''), 'utf8');
+      const b = Buffer.from(expectedHmac, 'utf8');
+      const hmacOk = a.length === b.length && crypto.timingSafeEqual(a, b);
 
-    const a = Buffer.from(integrity.integrityHmac, 'utf8');
-    const b = Buffer.from(expectedHmac, 'utf8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      const decWallet = Number(safeDecrypt(r.walletBalanceEnc));
+      const decUnpaid = Number(safeDecrypt(r.unpaidLedgerEnc));
+      const decLimit = Number(safeDecrypt(r.creditLimitEnc));
+      const walletOk = !Number.isFinite(decWallet) || decWallet === customer.walletBalance;
+      const unpaidOk = !Number.isFinite(decUnpaid) || decUnpaid === customer.unpaidLedgerBalance;
+      const limitOk = !Number.isFinite(decLimit) || decLimit === customer.creditLimit;
+
+      if (hmacOk && walletOk) {
+        return {
+          customerId,
+          walletBalance: customer.walletBalance,
+          unpaidLedgerBalance: customer.unpaidLedgerBalance,
+          creditLimit: customer.creditLimit,
+          version: r.version,
+        };
+      }
+
+      // If another local wallet mutation is mid-seal, wait briefly with jitter and re-read
+      // before concluding there is real drift. Never overwrites or fakes a balance.
+      if (attempt < maxReads && !env.hasEphemeralCrypto) {
+        const jitterMs = 25 + Math.floor(Math.random() * 65);
+        await new Promise((resolve) => setTimeout(resolve, jitterMs));
+        const rAfter = (await WalletBalanceIntegrityModel.findById(customerId).select({ version: 1 }).lean()) as any;
+        const cAfter = (await CustomerModel.findById(customerId).select({ walletVersion: 1 }).lean()) as any;
+        if (rAfter?.version !== r.version || Number(cAfter?.walletVersion ?? 1) !== customer.walletVersion) {
+          continue;
+        }
+        // Re-check once more in case the second read caught the finished seal
+        continue;
+      }
+
       if (env.hasEphemeralCrypto) {
         const resealed: WalletIntegrityState = {
           customerId,
           walletBalance: customer.walletBalance,
           unpaidLedgerBalance: customer.unpaidLedgerBalance,
           creditLimit: customer.creditLimit,
-          version: integrity.version + 1,
+          version: r.version + 1,
         };
         await this.writeWalletIntegrity(resealed);
         return resealed;
       }
+
+      // Fail closed on real drift with structured server/admin diagnostics (never leaked to clients)
+      const diag = {
+        walletId: customerId,
+        expectedBalance: Number.isFinite(decWallet) ? decWallet : null,
+        actualBalance: customer.walletBalance,
+        drift: Number.isFinite(decWallet) ? customer.walletBalance - decWallet : null,
+        expectedUnpaid: Number.isFinite(decUnpaid) ? decUnpaid : null,
+        actualUnpaid: customer.unpaidLedgerBalance,
+        expectedCreditLimit: Number.isFinite(decLimit) ? decLimit : null,
+        actualCreditLimit: customer.creditLimit,
+        reason: !hmacOk ? 'HMAC_MISMATCH' : !walletOk ? 'WALLET_BALANCE_DRIFT' : !unpaidOk ? 'UNPAID_DRIFT' : !limitOk ? 'LIMIT_DRIFT' : 'UNKNOWN',
+        integrityVersion: r.version,
+        walletVersion: customer.walletVersion,
+        action: context?.action || 'VERIFY_WALLET_INTEGRITY',
+        actorId: context?.actorId || 'SYSTEM',
+      };
+      console.error('[wallet-integrity] FAIL_CLOSED_MISMATCH', JSON.stringify(diag));
+      await AuditLogModel.create({
+        _id: uuidv4(),
+        actorType: diag.actorId === 'SYSTEM' ? 'SYSTEM' : 'ADMIN',
+        actorId: diag.actorId,
+        action: 'WALLET_INTEGRITY_MISMATCH_DETECTED',
+        entityType: 'Wallet',
+        entityId: customerId,
+        metadataJson: JSON.stringify(diag),
+        createdAt: new Date().toISOString(),
+      }).catch(() => {});
+
       throw new Error('LEDGER_INTEGRITY_MISMATCH');
     }
 
-    const decWallet = Number(safeDecrypt(integrity.walletBalanceEnc));
-    if (Number.isFinite(decWallet) && decWallet !== customer.walletBalance && !env.hasEphemeralCrypto) {
-      throw new Error('LEDGER_INTEGRITY_MISMATCH');
-    }
-
-    return {
-      customerId,
-      walletBalance: customer.walletBalance,
-      unpaidLedgerBalance: customer.unpaidLedgerBalance,
-      creditLimit: customer.creditLimit,
-      version: integrity.version,
-    };
+    throw new Error('LEDGER_INTEGRITY_MISMATCH');
   },
 
   async syncWalletIntegrityFromDb(customerId: string): Promise<void> {
-    const c = (await CustomerModel.findById(customerId).lean()) as any;
-    if (!c) return;
-    const r = (await WalletBalanceIntegrityModel.findById(customerId).lean()) as any;
-    await this.writeWalletIntegrity({
+    const maxAttempts = 6;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const [c, r] = await Promise.all([
+        CustomerModel.findById(customerId).lean() as Promise<any>,
+        WalletBalanceIntegrityModel.findById(customerId).lean() as Promise<any>,
+      ]);
+      if (!c) return;
+
+      const prevVersion = r?.version ?? 0;
+      const nextVersion = prevVersion + 1;
+      const now = new Date().toISOString();
+      const walletBalance = Number(c.walletBalance ?? 0);
+      const unpaidLedgerBalance = Number(c.unpaidLedgerBalance ?? 0);
+      const creditLimit = Number(c.creditLimit ?? 0);
+      const walletBalanceEnc = encrypt(String(walletBalance));
+      const unpaidLedgerEnc = encrypt(String(unpaidLedgerBalance));
+      const creditLimitEnc = encrypt(String(creditLimit));
+      const integrityHmac = computeBalanceHmac({
+        customerId,
+        walletBalance,
+        unpaidLedgerBalance,
+        creditLimit,
+        version: nextVersion,
+      });
+
+      if (!r) {
+        try {
+          await WalletBalanceIntegrityModel.create({
+            _id: customerId,
+            walletBalanceEnc,
+            unpaidLedgerEnc,
+            creditLimitEnc,
+            integrityHmac,
+            version: nextVersion,
+            updatedAt: now,
+          });
+          return;
+        } catch (err) {
+          if (isUniqueConstraintError(err) && attempt < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 45)));
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      const updated = await WalletBalanceIntegrityModel.findOneAndUpdate(
+        { _id: customerId, version: prevVersion },
+        {
+          $set: {
+            walletBalanceEnc,
+            unpaidLedgerEnc,
+            creditLimitEnc,
+            integrityHmac,
+            version: nextVersion,
+            updatedAt: now,
+          },
+        },
+        { returnDocument: 'after' }
+      );
+      if (updated) return;
+
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 55)));
+      }
+    }
+
+    // Never blindly overwrite a concurrently bumped version with stale data.
+    throw new Error('WALLET_INTEGRITY_VERSION_CONFLICT');
+  },
+
+  evaluateWalletIntegritySnapshot(c: any, r: any) {
+    const customerId = String(c._id);
+    const customerType = (c.customerType === 'REGULAR' ? 'REGULAR' : 'NON_REGULAR') as 'REGULAR' | 'NON_REGULAR';
+    const liveWalletMinor = Number(c.walletBalance ?? 0);
+    const liveUnpaidMinor = Number(c.unpaidLedgerBalance ?? 0);
+    const liveCreditLimitMinor = Number(c.creditLimit ?? 0);
+    const walletVersion = Number(c.walletVersion ?? 1);
+
+    if (!r) {
+      return {
+        customerId,
+        customerType,
+        hasSnapshot: false,
+        isHealthy: false,
+        hmacValid: false,
+        reason: 'MISSING_SNAPSHOT' as const,
+        liveWalletMinor,
+        snapshotWalletMinor: null,
+        walletDriftMinor: null,
+        liveUnpaidMinor,
+        snapshotUnpaidMinor: null,
+        unpaidGapMinor: null,
+        liveCreditLimitMinor,
+        snapshotCreditLimitMinor: null,
+        creditLimitDriftMinor: null,
+        integrityVersion: 0,
+        walletVersion,
+        snapshotUpdatedAt: null,
+      };
+    }
+
+    const integrityVersion = Number(r.version ?? 0);
+    const expectedHmac = computeBalanceHmac({
       customerId,
-      walletBalance: c.walletBalance,
-      unpaidLedgerBalance: c.unpaidLedgerBalance,
-      creditLimit: c.creditLimit,
-      version: (r?.version ?? 0) + 1,
+      walletBalance: liveWalletMinor,
+      unpaidLedgerBalance: liveUnpaidMinor,
+      creditLimit: liveCreditLimitMinor,
+      version: integrityVersion,
     });
+    const a = Buffer.from(String(r.integrityHmac || ''), 'utf8');
+    const b = Buffer.from(expectedHmac, 'utf8');
+    const hmacValid = a.length === b.length && crypto.timingSafeEqual(a, b);
+
+    const rawDecWallet = safeDecrypt(r.walletBalanceEnc);
+    const rawDecUnpaid = safeDecrypt(r.unpaidLedgerEnc);
+    const rawDecLimit = safeDecrypt(r.creditLimitEnc);
+    const decWallet = rawDecWallet !== '' ? Number(rawDecWallet) : NaN;
+    const decUnpaid = rawDecUnpaid !== '' ? Number(rawDecUnpaid) : NaN;
+    const decLimit = rawDecLimit !== '' ? Number(rawDecLimit) : NaN;
+
+    const snapshotWalletMinor = Number.isFinite(decWallet) ? decWallet : null;
+    const snapshotUnpaidMinor = Number.isFinite(decUnpaid) ? decUnpaid : null;
+    const snapshotCreditLimitMinor = Number.isFinite(decLimit) ? decLimit : null;
+
+    const walletOk = snapshotWalletMinor !== null && snapshotWalletMinor === liveWalletMinor;
+    const unpaidOk = snapshotUnpaidMinor !== null && snapshotUnpaidMinor === liveUnpaidMinor;
+    const limitOk = snapshotCreditLimitMinor !== null && snapshotCreditLimitMinor === liveCreditLimitMinor;
+    const isHealthy = hmacValid && walletOk && unpaidOk && limitOk;
+
+    const reason = isHealthy
+      ? ('OK' as const)
+      : !hmacValid
+      ? ('HMAC_MISMATCH' as const)
+      : !walletOk
+      ? ('WALLET_BALANCE_DRIFT' as const)
+      : !unpaidOk
+      ? ('UNPAID_DRIFT' as const)
+      : ('LIMIT_DRIFT' as const);
+
+    return {
+      customerId,
+      customerType,
+      hasSnapshot: true,
+      isHealthy,
+      hmacValid,
+      reason,
+      liveWalletMinor,
+      snapshotWalletMinor,
+      walletDriftMinor: snapshotWalletMinor !== null ? liveWalletMinor - snapshotWalletMinor : null,
+      liveUnpaidMinor,
+      snapshotUnpaidMinor,
+      unpaidGapMinor: snapshotUnpaidMinor !== null ? liveUnpaidMinor - snapshotUnpaidMinor : null,
+      liveCreditLimitMinor,
+      snapshotCreditLimitMinor,
+      creditLimitDriftMinor:
+        snapshotCreditLimitMinor !== null ? liveCreditLimitMinor - snapshotCreditLimitMinor : null,
+      integrityVersion,
+      walletVersion,
+      snapshotUpdatedAt: r.updatedAt ? String(r.updatedAt) : null,
+    };
+  },
+
+  async getWalletIntegrityDiagnostic(customerId: string) {
+    const [c, r] = await Promise.all([
+      CustomerModel.findById(customerId).lean() as Promise<any>,
+      WalletBalanceIntegrityModel.findById(customerId).lean() as Promise<any>,
+    ]);
+    if (!c) throw new Error('CUSTOMER_NOT_FOUND');
+    return this.evaluateWalletIntegritySnapshot(c, r);
+  },
+
+  async resealWalletIntegrityAtomic(input: {
+    customerId: string;
+    actorAdminId: string;
+    mode: 'SEAL_LIVE' | 'RESTORE_SNAPSHOT';
+    expectedBalanceMinor: number;
+    reason: string;
+    dryRun: boolean;
+  }) {
+    const [c, r] = await Promise.all([
+      CustomerModel.findById(input.customerId).lean() as Promise<any>,
+      WalletBalanceIntegrityModel.findById(input.customerId).lean() as Promise<any>,
+    ]);
+    if (!c) throw new Error('CUSTOMER_NOT_FOUND');
+
+    const diag = this.evaluateWalletIntegritySnapshot(c, r);
+    const beforeWalletMinor = diag.liveWalletMinor;
+    const beforeUnpaidMinor = diag.liveUnpaidMinor;
+    const beforeCreditLimitMinor = diag.liveCreditLimitMinor;
+    const beforeIntegrityVersion = diag.integrityVersion;
+    const beforeWalletVersion = diag.walletVersion;
+
+    let afterWalletMinor = beforeWalletMinor;
+    let afterUnpaidMinor = beforeUnpaidMinor;
+    let afterCreditLimitMinor = beforeCreditLimitMinor;
+
+    if (input.mode === 'RESTORE_SNAPSHOT') {
+      if (
+        !diag.hasSnapshot ||
+        diag.snapshotWalletMinor === null ||
+        diag.snapshotUnpaidMinor === null ||
+        diag.snapshotCreditLimitMinor === null
+      ) {
+        throw new Error('SNAPSHOT_UNAVAILABLE');
+      }
+      afterWalletMinor = diag.snapshotWalletMinor;
+      afterUnpaidMinor = diag.snapshotUnpaidMinor;
+      afterCreditLimitMinor = diag.snapshotCreditLimitMinor;
+    }
+
+    const expectedTargetMinor =
+      diag.customerType === 'REGULAR' ? afterUnpaidMinor : afterWalletMinor;
+    if (input.expectedBalanceMinor !== expectedTargetMinor) {
+      const err: any = new Error('EXPECTED_BALANCE_MISMATCH');
+      err.details = {
+        expectedTargetMinor,
+        providedMinor: input.expectedBalanceMinor,
+        targetField: diag.customerType === 'REGULAR' ? 'unpaidLedgerBalance' : 'walletBalance',
+      };
+      throw err;
+    }
+
+    const customerFieldsChange =
+      beforeWalletMinor !== afterWalletMinor ||
+      beforeUnpaidMinor !== afterUnpaidMinor ||
+      beforeCreditLimitMinor !== afterCreditLimitMinor;
+    const wouldChange = !diag.isHealthy || customerFieldsChange;
+    const afterIntegrityVersion = diag.hasSnapshot ? beforeIntegrityVersion + 1 : 1;
+    const afterWalletVersion = beforeWalletVersion + 1;
+    const now = new Date().toISOString();
+
+    const preview = {
+      customerId: input.customerId,
+      customerType: diag.customerType,
+      mode: input.mode,
+      wouldChange,
+      previousReason: diag.reason,
+      beforeWalletMinor,
+      afterWalletMinor,
+      beforeUnpaidMinor,
+      afterUnpaidMinor,
+      beforeCreditLimitMinor,
+      afterCreditLimitMinor,
+      walletDriftMinor: diag.walletDriftMinor,
+      unpaidGapMinor: diag.unpaidGapMinor,
+      beforeIntegrityVersion,
+      afterIntegrityVersion,
+      beforeWalletVersion,
+      afterWalletVersion: wouldChange ? afterWalletVersion : beforeWalletVersion,
+      expectedTargetMinor,
+      targetField: diag.customerType === 'REGULAR' ? 'unpaidLedgerBalance' : 'walletBalance',
+      timestamp: now,
+    };
+
+    if (input.dryRun) {
+      return { dryRun: true as const, preview };
+    }
+
+    if (!wouldChange) {
+      throw new Error('ALREADY_HEALTHY');
+    }
+
+    // Step 1: Atomic compare-and-swap on Customer doc so no concurrent order/payment
+    // can slip in between diagnostic read and HMAC re-seal.
+    const lockedCustomer = (await CustomerModel.findOneAndUpdate(
+      {
+        _id: input.customerId,
+        walletBalance: beforeWalletMinor,
+        unpaidLedgerBalance: beforeUnpaidMinor,
+        creditLimit: beforeCreditLimitMinor,
+        walletVersion: beforeWalletVersion,
+      },
+      {
+        ...(customerFieldsChange
+          ? {
+              $set: {
+                walletBalance: afterWalletMinor,
+                unpaidLedgerBalance: afterUnpaidMinor,
+                creditLimit: afterCreditLimitMinor,
+              },
+            }
+          : {}),
+        $inc: { walletVersion: 1 },
+      },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!lockedCustomer) {
+      throw new Error('WALLET_INTEGRITY_VERSION_CONFLICT');
+    }
+
+    // Step 2: Atomic compare-and-swap on WalletBalanceIntegrity snapshot with new HMAC.
+    const walletBalanceEnc = encrypt(String(afterWalletMinor));
+    const unpaidLedgerEnc = encrypt(String(afterUnpaidMinor));
+    const creditLimitEnc = encrypt(String(afterCreditLimitMinor));
+    const integrityHmac = computeBalanceHmac({
+      customerId: input.customerId,
+      walletBalance: afterWalletMinor,
+      unpaidLedgerBalance: afterUnpaidMinor,
+      creditLimit: afterCreditLimitMinor,
+      version: afterIntegrityVersion,
+    });
+
+    try {
+      if (!diag.hasSnapshot) {
+        await WalletBalanceIntegrityModel.create({
+          _id: input.customerId,
+          walletBalanceEnc,
+          unpaidLedgerEnc,
+          creditLimitEnc,
+          integrityHmac,
+          version: afterIntegrityVersion,
+          updatedAt: now,
+        });
+      } else {
+        const updatedIntegrity = await WalletBalanceIntegrityModel.findOneAndUpdate(
+          { _id: input.customerId, version: beforeIntegrityVersion },
+          {
+            $set: {
+              walletBalanceEnc,
+              unpaidLedgerEnc,
+              creditLimitEnc,
+              integrityHmac,
+              version: afterIntegrityVersion,
+              updatedAt: now,
+            },
+          },
+          { returnDocument: 'after' }
+        );
+        if (!updatedIntegrity) {
+          throw new Error('WALLET_INTEGRITY_VERSION_CONFLICT');
+        }
+      }
+    } catch (err) {
+      // Roll back Customer field changes if snapshot seal failed or conflicted.
+      if (customerFieldsChange) {
+        await CustomerModel.findOneAndUpdate(
+          {
+            _id: input.customerId,
+            walletVersion: afterWalletVersion,
+          },
+          {
+            $set: {
+              walletBalance: beforeWalletMinor,
+              unpaidLedgerBalance: beforeUnpaidMinor,
+              creditLimit: beforeCreditLimitMinor,
+            },
+            $inc: { walletVersion: 1 },
+          }
+        ).catch(() => {});
+      }
+      if (isUniqueConstraintError(err)) {
+        throw new Error('WALLET_INTEGRITY_VERSION_CONFLICT');
+      }
+      throw err;
+    }
+
+    // Step 3: Immutable audit log entry with all required fields (zero PII).
+    const auditMetadata = {
+      actorAdminId: input.actorAdminId,
+      customerId: input.customerId,
+      customerType: diag.customerType,
+      mode: input.mode,
+      beforeUnpaidMinor,
+      afterUnpaidMinor,
+      beforeWalletMinor,
+      afterWalletMinor,
+      beforeCreditLimitMinor,
+      afterCreditLimitMinor,
+      beforeIntegrityVersion,
+      afterIntegrityVersion,
+      beforeWalletVersion,
+      afterWalletVersion,
+      previousReason: diag.reason,
+      reason: input.reason,
+      timestamp: now,
+    };
+
+    await AuditLogModel.create({
+      _id: uuidv4(),
+      actorType: 'ADMIN',
+      actorId: input.actorAdminId,
+      action: 'WALLET_INTEGRITY_RESEALED',
+      entityType: 'Wallet',
+      entityId: input.customerId,
+      metadataJson: JSON.stringify(auditMetadata),
+      createdAt: now,
+    });
+
+    return {
+      dryRun: false as const,
+      result: auditMetadata,
+      diagnostic: this.evaluateWalletIntegritySnapshot(lockedCustomer, {
+        _id: input.customerId,
+        walletBalanceEnc,
+        unpaidLedgerEnc,
+        creditLimitEnc,
+        integrityHmac,
+        version: afterIntegrityVersion,
+        updatedAt: now,
+      }),
+    };
+  },
+
+  async recordWalletAuditLog(input: {
+    customerId: string;
+    orderId?: string | null;
+    orderCode?: string | null;
+    txId?: string | null;
+    referenceKey?: string | null;
+    eventType: 'DEPOSIT_APPROVED' | 'ORDER_REFUND' | 'ADMIN_ADJUSTMENT';
+    direction: 'CREDIT' | 'DEBIT';
+    amountMinor: number;
+    balanceBefore: number;
+    balanceAfter: number;
+    reason?: string;
+    actorId?: string;
+    createdAt?: string;
+  }): Promise<void> {
+    try {
+      const amountMinor = Math.max(0, Math.round(input.amountMinor || 0));
+      const payload: Record<string, unknown> = {
+        _id: uuidv4(),
+        customerId: input.customerId,
+        orderId: input.orderId ?? null,
+        orderCode: input.orderCode ?? null,
+        eventType: input.eventType,
+        direction: input.direction,
+        amountMinor,
+        amountPkr: round2(amountMinor / 100),
+        balanceBefore: Math.round(input.balanceBefore || 0),
+        balanceAfter: Math.round(input.balanceAfter || 0),
+        reason: String(input.reason || '').slice(0, 300),
+        actorId: input.actorId || 'SYSTEM',
+        createdAt: input.createdAt || new Date().toISOString(),
+      };
+      if (input.txId) payload.txId = input.txId;
+      if (input.referenceKey) payload.referenceKey = input.referenceKey;
+      await WalletAuditLogModel.create(payload);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) return;
+      console.warn('[wallet-audit] failed to write audit log:', (err as any)?.message || err);
+    }
+  },
+
+  async listWalletAuditLogs(customerId: string, limit = 100) {
+    const safeLimit = Math.max(1, Math.min(200, Math.round(limit)));
+    const docs = (await WalletAuditLogModel.find({ customerId })
+      .sort({ createdAt: -1 })
+      .limit(safeLimit)
+      .lean()) as any[];
+    return docs.map((d) => ({
+      id: String(d._id),
+      customerId: String(d.customerId),
+      orderId: d.orderId || null,
+      orderCode: d.orderCode || null,
+      txId: d.txId || null,
+      eventType: d.eventType,
+      direction: d.direction,
+      amountMinor: Number(d.amountMinor || 0),
+      amountPkr: Number(d.amountPkr || 0),
+      balanceBefore: Number(d.balanceBefore || 0),
+      balanceAfter: Number(d.balanceAfter || 0),
+      reason: String(d.reason || ''),
+      actorId: String(d.actorId || 'SYSTEM'),
+      createdAt: String(d.createdAt || ''),
+    }));
   },
 
   // -------------------------------------------------------------------------
@@ -395,6 +915,8 @@ export const store = {
       inviteTokenHash: r.inviteTokenHash,
       inviteExpiresAt: r.inviteExpiresAt,
       inviteVerified: r.inviteVerified !== false,
+      signupSource: (r.signupSource === 'SELF_SERVE' ? 'SELF_SERVE' : 'ADMIN_CREATED') as 'ADMIN_CREATED' | 'SELF_SERVE',
+      emailEnc: r.emailEnc || null,
       createdAt: r.createdAt,
     };
   },
@@ -415,6 +937,8 @@ export const store = {
       inviteTokenHash: r.inviteTokenHash,
       inviteExpiresAt: r.inviteExpiresAt,
       inviteVerified: r.inviteVerified !== false,
+      signupSource: (r.signupSource === 'SELF_SERVE' ? 'SELF_SERVE' : 'ADMIN_CREATED') as 'ADMIN_CREATED' | 'SELF_SERVE',
+      emailEnc: r.emailEnc || null,
     };
   },
 
@@ -443,8 +967,16 @@ export const store = {
   },
 
   async listCustomers() {
-    const nowIso = new Date().toISOString();
     const rows = (await CustomerModel.find().sort({ createdAt: -1 }).lean()) as any[];
+    const ids = rows.map((r) => r._id);
+    const integrityRows =
+      ids.length > 0
+        ? ((await WalletBalanceIntegrityModel.find({ _id: { $in: ids } }).lean()) as any[])
+        : [];
+    const integrityMap = new Map<string, any>();
+    for (const ir of integrityRows) {
+      integrityMap.set(String(ir._id), ir);
+    }
     return rows.map((r) => ({
       id: r._id,
       displayName: safeDecrypt(r.displayNameEnc),
@@ -458,6 +990,7 @@ export const store = {
       inviteVerified: true,
       inviteExpiresAt: null,
       createdAt: r.createdAt,
+      integrity: this.evaluateWalletIntegritySnapshot(r, integrityMap.get(String(r._id)) || null),
     }));
   },
 
@@ -473,6 +1006,8 @@ export const store = {
     inviteTokenHash: string | null;
     inviteExpiresAt: string | null;
     inviteVerified?: boolean;
+    signupSource?: 'ADMIN_CREATED' | 'SELF_SERVE';
+    emailEnc?: string | null;
     createdAt: string;
   }): Promise<void> {
     const verified = input.inviteVerified !== undefined ? input.inviteVerified : !input.inviteTokenHash;
@@ -490,6 +1025,8 @@ export const store = {
       inviteTokenHash: input.inviteTokenHash,
       inviteExpiresAt: input.inviteExpiresAt,
       inviteVerified: verified,
+      signupSource: input.signupSource || 'ADMIN_CREATED',
+      emailEnc: input.emailEnc || null,
       createdAt: input.createdAt,
     });
     await this.writeWalletIntegrity({
@@ -498,6 +1035,14 @@ export const store = {
       unpaidLedgerBalance: 0,
       creditLimit: input.creditLimit,
       version: 1,
+    });
+  },
+
+  async countActivePendingOrdersForCustomer(customerId: string): Promise<number> {
+    if (!isMongooseConnected()) return 0;
+    return OrderModel.countDocuments({
+      customerId,
+      orderStatus: { $in: ['PENDING_PAYMENT', 'QUEUED', 'MANUAL_PROCESSING', 'HELD_REVIEW'] },
     });
   },
 
@@ -545,13 +1090,16 @@ export const store = {
     if (c.customerType !== 'REGULAR') throw new Error('NOT_REGULAR');
     if (c.unpaidLedgerBalance <= 0) throw new Error('NOTHING_TO_SETTLE');
 
-    await this.verifyAndReadWalletIntegrity(customerId);
+    await this.verifyAndReadWalletIntegrity(customerId, {
+      action: 'SETTLE_LEDGER',
+      actorId: 'ADMIN',
+    });
     const settleAmount =
       requestedAmount !== undefined ? Math.min(requestedAmount, c.unpaidLedgerBalance) : c.unpaidLedgerBalance;
 
     const updated = (await CustomerModel.findOneAndUpdate(
       { _id: customerId, unpaidLedgerBalance: { $gte: settleAmount } },
-      { $inc: { unpaidLedgerBalance: -settleAmount } },
+      { $inc: { unpaidLedgerBalance: -settleAmount, walletVersion: 1 } },
       { returnDocument: 'after' }
     ).lean()) as any;
     if (!updated) throw new Error('NOTHING_TO_SETTLE');
@@ -565,7 +1113,10 @@ export const store = {
   ) {
     const c = await this.findCustomerById(customerId);
     if (!c) throw new Error('NOT_FOUND');
-    await this.verifyAndReadWalletIntegrity(customerId);
+    await this.verifyAndReadWalletIntegrity(customerId, {
+      action: `ADMIN_ADJUST_${input.action}`,
+      actorId: input.adminId,
+    });
 
     const now = new Date().toISOString();
     const txId = uuidv4();
@@ -578,14 +1129,14 @@ export const store = {
       if (input.action === 'REMOVE') {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId, walletBalance: { $gte: input.amount } },
-          { $inc: { walletBalance: -input.amount } },
+          { $inc: { walletBalance: -input.amount, walletVersion: 1 } },
           { returnDocument: 'after' }
         ).lean();
         if (!updated) throw new Error('INSUFFICIENT_BALANCE');
       } else {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId },
-          { $inc: { walletBalance: input.amount } },
+          { $inc: { walletBalance: input.amount, walletVersion: 1 } },
           { returnDocument: 'after' }
         ).lean();
       }
@@ -594,14 +1145,14 @@ export const store = {
       if (input.action === 'REMOVE') {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId, unpaidLedgerBalance: { $gte: input.amount } },
-          { $inc: { unpaidLedgerBalance: -input.amount } },
+          { $inc: { unpaidLedgerBalance: -input.amount, walletVersion: 1 } },
           { returnDocument: 'after' }
         ).lean();
         if (!updated) throw new Error('INSUFFICIENT_BALANCE');
       } else {
         updated = await CustomerModel.findOneAndUpdate(
           { _id: customerId },
-          { $inc: { unpaidLedgerBalance: input.amount } },
+          { $inc: { unpaidLedgerBalance: input.amount, walletVersion: 1 } },
           { returnDocument: 'after' }
         ).lean();
       }
@@ -624,6 +1175,23 @@ export const store = {
     });
 
     await this.syncWalletIntegrityFromDb(customerId);
+    if (c.customerType === 'NON_REGULAR') {
+      const balanceAfter = Number(updated.walletBalance || 0);
+      const balanceBefore = balanceAfter - signedDelta;
+      await this.recordWalletAuditLog({
+        customerId,
+        txId,
+        referenceKey: `admin_adjust:${txId}`,
+        eventType: 'ADMIN_ADJUSTMENT',
+        direction: input.action === 'ADD' ? 'CREDIT' : 'DEBIT',
+        amountMinor: input.amount,
+        balanceBefore,
+        balanceAfter,
+        reason: input.reason,
+        actorId: input.adminId,
+        createdAt: now,
+      });
+    }
     return {
       customerId,
       customerType: c.customerType,
@@ -701,6 +1269,88 @@ export const store = {
     }
   },
 
+  async getOrCreateInternalAdminDirectCategory(now: string) {
+    const existing = (await CategoryModel.findOne({ slug: 'admin-direct-internal' }).lean()) as any;
+    if (existing) {
+      return {
+        id: String(existing._id),
+        name: String(existing.name),
+        slug: String(existing.slug),
+        isActive: Boolean(existing.isActive),
+      };
+    }
+    const id = uuidv4();
+    try {
+      await CategoryModel.create({
+        _id: id,
+        name: 'Admin Direct',
+        slug: 'admin-direct-internal',
+        sortOrder: 999,
+        // Must match Mongoose enum ['AUTO', 'MANUAL', 'MIXED'] — 'DIRECT' caused 500 ValidationError!
+        mode: 'MANUAL' as CategoryMode,
+        isActive: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return { id, name: 'Admin Direct', slug: 'admin-direct-internal', isActive: false };
+    } catch (err: any) {
+      if (isUniqueConstraintError(err)) {
+        const retry = (await CategoryModel.findOne({ slug: 'admin-direct-internal' }).lean()) as any;
+        if (retry) {
+          return {
+            id: String(retry._id),
+            name: String(retry.name),
+            slug: String(retry.slug),
+            isActive: Boolean(retry.isActive),
+          };
+        }
+      }
+      throw new Error(`FAILED_TO_CREATE_INTERNAL_CATEGORY: ${err?.message || 'Unknown error'}`);
+    }
+  },
+
+  async findSyncedCatalogItem(provider: ProviderCode, externalSkuOrPid: string) {
+    const item = (await ProviderCatalogItemModel.findOne({
+      provider,
+      externalSkuOrPid,
+    }).lean()) as any;
+    if (!item) return null;
+    return {
+      id: String(item._id),
+      provider: item.provider as ProviderCode,
+      externalSkuOrPid: String(item.externalSkuOrPid),
+      title: String(item.title || externalSkuOrPid),
+      effectiveCostUsd:
+        typeof item.effectiveCostUsd === 'number' ? item.effectiveCostUsd : null,
+      costExactUsd: item.costExactUsd ? String(item.costExactUsd) : null,
+      inStock: Boolean(item.inStock),
+      regionalPricing: Boolean(item.regionalPricing),
+    };
+  },
+
+  async findAdminOnlyPackageForSupplierSku(provider: ProviderCode, externalSkuOrPid: string) {
+    const mappings = (await ProviderMappingModel.find({
+      provider,
+      externalSkuOrPid,
+    })
+      .select({ catalogItemId: 1 })
+      .lean()) as any[];
+    const pkgIds = mappings.map((m) => String(m.catalogItemId)).filter(Boolean);
+    if (pkgIds.length === 0) return null;
+    const pkg = (await PackageModel.findOne({
+      _id: { $in: pkgIds },
+      visibilityMode: 'ADMIN_ONLY_TEMP',
+    }).lean()) as any;
+    if (!pkg) return null;
+    return {
+      id: String(pkg._id),
+      name: String(pkg.name),
+      price: Number(pkg.price || 0),
+      visibilityMode: 'ADMIN_ONLY_TEMP' as const,
+      isAvailable: Boolean(pkg.isAvailable),
+    };
+  },
+
   async updateCategory(
     id: string,
     patch: { name: string; slug: string; sortOrder: number; mode: CategoryMode; isActive: boolean; previousName: string }
@@ -744,7 +1394,7 @@ export const store = {
   async listCustomerPackagesGrouped() {
     const [categories, pkgs, mappings, catalogItems] = await Promise.all([
       CategoryModel.find({ isActive: true }).sort({ sortOrder: 1, name: 1 }).lean(),
-      PackageModel.find().sort({ price: 1 }).lean(),
+      PackageModel.find({ visibilityMode: { $ne: 'ADMIN_ONLY_TEMP' } }).sort({ price: 1 }).lean(),
       ProviderMappingModel.find({ provider: 'RAGNER' }).lean(),
       ProviderCatalogItemModel.find({ provider: 'RAGNER' }).lean(),
     ]);
@@ -763,8 +1413,18 @@ export const store = {
     const grouped = new Map<string, any[]>();
     for (const c of categories as any[]) grouped.set(c._id, []);
 
+    const nowMs = Date.now();
     const activePkgs = (pkgs as any[])
-      .filter((p) => !p.categoryId || catById.has(p.categoryId))
+      .filter((p) => {
+        if (p.categoryId && !catById.has(p.categoryId)) return false;
+        const tempUntilMs = p.tempRemovedUntil ? Date.parse(String(p.tempRemovedUntil)) : NaN;
+        const tempStillActive =
+          p.tempRemoved === true && (!Number.isFinite(tempUntilMs) || tempUntilMs > nowMs);
+        if (tempStillActive) return false;
+        if (p.visibilityMode === 'ADMIN_ONLY_TEMP') return false;
+        if (p.autoHiddenByLowBalance === true) return false;
+        return true;
+      })
       .sort((a, b) => {
         const sa = catById.get(a.categoryId)?.sortOrder ?? 999;
         const sb = catById.get(b.categoryId)?.sortOrder ?? 999;
@@ -792,6 +1452,10 @@ export const store = {
         receiptGameTitle: String(r.receiptGameTitle || 'PUBG MOBILE'),
         receiptProductName: String(r.receiptProductName || ''),
         receiptVipPoints: typeof r.receiptVipPoints === 'number' ? r.receiptVipPoints : null,
+        speedBadge:
+          r.speedBadge === 'INSTANT' || r.speedBadge === 'ECONOMY' || r.speedBadge === 'MANUAL'
+            ? r.speedBadge
+            : null,
         notes: r.notes || '',
         updatedAt: r.updatedAt,
       };
@@ -854,6 +1518,23 @@ export const store = {
           ? p.profitMarginValue
           : null,
       roundingStep: (p.roundingStep === 5 || p.roundingStep === 10 ? p.roundingStep : 1) as 1 | 5 | 10,
+      tempRemoved: (() => {
+        if (!p.tempRemoved) return false;
+        if (!p.tempRemovedUntil) return true;
+        const ms = Date.parse(String(p.tempRemovedUntil));
+        return !Number.isFinite(ms) || ms > Date.now();
+      })(),
+      tempRemovedReason: p.tempRemovedReason || null,
+      tempRemovedUntil: p.tempRemovedUntil || null,
+      tempRemovedAt: p.tempRemovedAt || null,
+      tempRemovedBy: p.tempRemovedBy || null,
+      visibilityMode: (p.visibilityMode === 'ADMIN_ONLY_TEMP' ? 'ADMIN_ONLY_TEMP' : 'PUBLIC') as
+        | 'PUBLIC'
+        | 'ADMIN_ONLY_TEMP',
+      autoHiddenByLowBalance: Boolean(p.autoHiddenByLowBalance),
+      speedBadge: (p.speedBadge === 'INSTANT' || p.speedBadge === 'ECONOMY' || p.speedBadge === 'MANUAL'
+        ? p.speedBadge
+        : null) as 'INSTANT' | 'ECONOMY' | 'MANUAL' | null,
       notes: p.notes || '',
       catActive,
     };
@@ -961,6 +1642,23 @@ export const store = {
           suggestedTargetPkr,
           currentProfitPkr,
           costSupplier: costInfo?.supplier || null,
+          tempRemoved: (() => {
+            if (!r.tempRemoved) return false;
+            if (!r.tempRemovedUntil) return true;
+            const ms = Date.parse(String(r.tempRemovedUntil));
+            return !Number.isFinite(ms) || ms > Date.now();
+          })(),
+          tempRemovedReason: r.tempRemovedReason || null,
+          tempRemovedUntil: r.tempRemovedUntil || null,
+          tempRemovedAt: r.tempRemovedAt || null,
+          tempRemovedBy: r.tempRemovedBy || null,
+          visibilityMode: (r.visibilityMode === 'ADMIN_ONLY_TEMP' ? 'ADMIN_ONLY_TEMP' : 'PUBLIC') as
+            | 'PUBLIC'
+            | 'ADMIN_ONLY_TEMP',
+          autoHiddenByLowBalance: Boolean(r.autoHiddenByLowBalance),
+          speedBadge: (r.speedBadge === 'INSTANT' || r.speedBadge === 'ECONOMY' || r.speedBadge === 'MANUAL'
+            ? r.speedBadge
+            : null) as 'INSTANT' | 'ECONOMY' | 'MANUAL' | null,
           notes: r.notes || '',
           updatedAt: r.updatedAt,
         };
@@ -993,6 +1691,7 @@ export const store = {
     profitMarginMode?: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
     profitMarginValue?: number | null;
     roundingStep?: 1 | 5 | 10;
+    visibilityMode?: 'PUBLIC' | 'ADMIN_ONLY_TEMP';
     notes: string | null;
     now: string;
   }) {
@@ -1038,6 +1737,8 @@ export const store = {
             ? round2(input.profitMarginValue)
             : null,
         roundingStep: input.roundingStep === 5 || input.roundingStep === 10 ? input.roundingStep : 1,
+        visibilityMode:
+          input.visibilityMode === 'ADMIN_ONLY_TEMP' ? 'ADMIN_ONLY_TEMP' : 'PUBLIC',
         notes: input.notes || '',
         updatedAt: input.now,
       });
@@ -1073,71 +1774,102 @@ export const store = {
       profitMarginMode?: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
       profitMarginValue?: number | null;
       roundingStep?: 1 | 5 | 10;
+      visibilityMode?: 'PUBLIC' | 'ADMIN_ONLY_TEMP';
       notes: string;
       now: string;
     }
   ) {
-    await PackageModel.updateOne(
-      { _id: id },
-      {
-        $set: {
-          name: patch.name,
-          category: patch.categoryName,
-          categoryId: patch.categoryId || null,
-          price: patch.price,
-          isAvailable: patch.isAvailable,
-          routingMode: patch.routingMode,
-          preferredProvider: patch.preferredProvider,
-          minMarginCents: patch.minMarginCents,
-          providerRef: patch.providerRef,
-          imageUrl: patch.imageUrl ?? '',
-          subtitle: patch.subtitle ?? '',
-          allowBulkIds: Boolean(patch.allowBulkIds),
-          enableNameVerification: patch.enableNameVerification !== false,
-          requiresPlayerId: patch.requiresPlayerId !== false,
-          receiptType: normalizeProductReceiptType(patch.receiptType),
-          receiptUcAmount:
-            typeof patch.receiptUcAmount === 'number' && patch.receiptUcAmount > 0
-              ? Math.floor(patch.receiptUcAmount)
-              : null,
-          receiptGameTitle: (patch.receiptGameTitle || '').trim() || 'PUBG MOBILE',
-          receiptProductName: (patch.receiptProductName || '').trim(),
-          receiptVipPoints:
-            typeof patch.receiptVipPoints === 'number' && patch.receiptVipPoints > 0
-              ? Math.floor(patch.receiptVipPoints)
-              : null,
-          apiCostUsd:
-            typeof patch.apiCostUsd === 'number' && Number.isFinite(patch.apiCostUsd) && patch.apiCostUsd >= 0
-              ? round2(patch.apiCostUsd)
-              : null,
-          profitMarginMode:
-            patch.profitMarginMode === 'FIXED_PKR' || patch.profitMarginMode === 'PERCENT'
-              ? patch.profitMarginMode
-              : 'GLOBAL_RANGE',
-          profitMarginValue:
-            typeof patch.profitMarginValue === 'number' && Number.isFinite(patch.profitMarginValue) && patch.profitMarginValue >= 0
-              ? round2(patch.profitMarginValue)
-              : null,
-          roundingStep: patch.roundingStep === 5 || patch.roundingStep === 10 ? patch.roundingStep : 1,
-          notes: patch.notes,
-          updatedAt: patch.now,
-        },
-      }
-    );
+    const setFields: Record<string, unknown> = {
+      name: patch.name,
+      category: patch.categoryName,
+      categoryId: patch.categoryId || null,
+      price: patch.price,
+      isAvailable: patch.isAvailable,
+      routingMode: patch.routingMode,
+      preferredProvider: patch.preferredProvider,
+      minMarginCents: patch.minMarginCents,
+      providerRef: patch.providerRef,
+      imageUrl: patch.imageUrl ?? '',
+      subtitle: patch.subtitle ?? '',
+      allowBulkIds: Boolean(patch.allowBulkIds),
+      enableNameVerification: patch.enableNameVerification !== false,
+      requiresPlayerId: patch.requiresPlayerId !== false,
+      receiptType: normalizeProductReceiptType(patch.receiptType),
+      receiptUcAmount:
+        typeof patch.receiptUcAmount === 'number' && patch.receiptUcAmount > 0
+          ? Math.floor(patch.receiptUcAmount)
+          : null,
+      receiptGameTitle: (patch.receiptGameTitle || '').trim() || 'PUBG MOBILE',
+      receiptProductName: (patch.receiptProductName || '').trim(),
+      receiptVipPoints:
+        typeof patch.receiptVipPoints === 'number' && patch.receiptVipPoints > 0
+          ? Math.floor(patch.receiptVipPoints)
+          : null,
+      apiCostUsd:
+        typeof patch.apiCostUsd === 'number' && Number.isFinite(patch.apiCostUsd) && patch.apiCostUsd >= 0
+          ? round2(patch.apiCostUsd)
+          : null,
+      profitMarginMode:
+        patch.profitMarginMode === 'FIXED_PKR' || patch.profitMarginMode === 'PERCENT'
+          ? patch.profitMarginMode
+          : 'GLOBAL_RANGE',
+      profitMarginValue:
+        typeof patch.profitMarginValue === 'number' && Number.isFinite(patch.profitMarginValue) && patch.profitMarginValue >= 0
+          ? round2(patch.profitMarginValue)
+          : null,
+      roundingStep: patch.roundingStep === 5 || patch.roundingStep === 10 ? patch.roundingStep : 1,
+      notes: patch.notes,
+      updatedAt: patch.now,
+    };
+    if (patch.visibilityMode === 'PUBLIC' || patch.visibilityMode === 'ADMIN_ONLY_TEMP') {
+      setFields.visibilityMode = patch.visibilityMode;
+    }
+    await PackageModel.updateOne({ _id: id }, { $set: setFields });
   },
 
   async deletePackage(
-    id: string
-  ): Promise<{ ok: boolean; reason?: 'NOT_FOUND' | 'ACTIVE_ORDERS'; count?: number; archivedOrders?: number }> {
+    id: string,
+    opts?: { archiveOnActive?: boolean; actorId?: string }
+  ): Promise<{
+    ok: boolean;
+    reason?: 'NOT_FOUND' | 'ACTIVE_ORDERS';
+    archivedInstead?: boolean;
+    count?: number;
+    archivedOrders?: number;
+  }> {
     const existing = await this.findPackageById(id);
     if (!existing) return { ok: false, reason: 'NOT_FOUND' };
 
-    // Only block deletion if there are still in-flight orders actively being processed
+    // Block hard deletion while any order is active, in-progress, or actively in-flight
     const activeCount = await OrderModel.countDocuments({
       packageId: id,
-      orderStatus: { $in: ['PENDING_PAYMENT', 'QUEUED', 'MANUAL_PROCESSING'] },
+      $or: [
+        {
+          orderStatus: {
+            $in: ['PENDING_PAYMENT', 'QUEUED', 'MANUAL_PROCESSING', 'HELD_REVIEW', 'IN_PROGRESS', 'PROCESSING'],
+          },
+        },
+        { dispatchState: 'IN_FLIGHT' },
+      ],
     });
     if (activeCount > 0) {
+      if (opts?.archiveOnActive) {
+        const now = new Date().toISOString();
+        await PackageModel.updateOne(
+          { _id: id },
+          {
+            $set: {
+              isAvailable: false,
+              tempRemoved: true,
+              tempRemovedReason: 'Archived while active orders complete',
+              tempRemovedAt: now,
+              tempRemovedBy: opts.actorId || 'ADMIN',
+              updatedAt: now,
+            },
+          }
+        );
+        return { ok: true, archivedInstead: true, count: activeCount };
+      }
       return { ok: false, reason: 'ACTIVE_ORDERS', count: activeCount };
     }
 
@@ -1190,6 +1922,11 @@ export const store = {
     receiptGameTitle?: string | null;
     receiptProductName?: string | null;
     receiptVipPoints?: number | null;
+    apiCostUsd?: number | null;
+    profitMarginMode?: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT';
+    profitMarginValue?: number | null;
+    roundingStep?: 1 | 5 | 10;
+    visibilityMode?: 'PUBLIC' | 'ADMIN_ONLY_TEMP';
     notes: string | null;
     now: string;
   }) {
@@ -1197,6 +1934,24 @@ export const store = {
       provider: input.provider,
       externalSkuOrPid: input.externalSkuOrPid,
     }).lean()) as any;
+    const manualCostUsd =
+      typeof input.apiCostUsd === 'number' && Number.isFinite(input.apiCostUsd) && input.apiCostUsd >= 0
+        ? Number(input.apiCostUsd.toFixed(4))
+        : null;
+    const marginMode: 'GLOBAL_RANGE' | 'FIXED_PKR' | 'PERCENT' =
+      input.profitMarginMode === 'FIXED_PKR' || input.profitMarginMode === 'PERCENT'
+        ? input.profitMarginMode
+        : 'GLOBAL_RANGE';
+    const marginValue =
+      marginMode !== 'GLOBAL_RANGE' &&
+      typeof input.profitMarginValue === 'number' &&
+      Number.isFinite(input.profitMarginValue) &&
+      input.profitMarginValue >= 0
+        ? Number(input.profitMarginValue.toFixed(2))
+        : null;
+    const roundingStep: 1 | 5 | 10 =
+      input.roundingStep === 5 || input.roundingStep === 10 ? input.roundingStep : 1;
+
     await PackageModel.create({
       _id: input.pkgId,
       name: input.name,
@@ -1225,6 +1980,12 @@ export const store = {
         typeof input.receiptVipPoints === 'number' && input.receiptVipPoints > 0
           ? Math.floor(input.receiptVipPoints)
           : null,
+      apiCostUsd: manualCostUsd,
+      profitMarginMode: marginMode,
+      profitMarginValue: marginValue,
+      roundingStep,
+      visibilityMode:
+        input.visibilityMode === 'ADMIN_ONLY_TEMP' ? 'ADMIN_ONLY_TEMP' : 'PUBLIC',
       notes: input.notes || '',
       updatedAt: input.now,
     });
@@ -1655,7 +2416,10 @@ export const store = {
     }).lean()) as any;
     if (!tx) throw new Error('NOT_FOUND');
     if (tx.status !== 'PENDING_VERIFICATION') throw new Error('ALREADY_REVIEWED');
-    await this.verifyAndReadWalletIntegrity(tx.customerId);
+    await this.verifyAndReadWalletIntegrity(tx.customerId, {
+      action: tx.type === 'PAYMENT_CLEAR' ? 'APPROVE_PAYMENT_CLEAR' : 'APPROVE_DEPOSIT',
+      actorId: adminId,
+    });
     const newHmac = computeTransactionHmac(tx._id, tx.customerId, tx.type, tx.amount, 'APPROVED');
     const prevHmac = tx.integrityHmac ?? computeTransactionHmac(tx._id, tx.customerId, tx.type, tx.amount, 'PENDING_VERIFICATION');
     const upd = await WalletTransactionModel.findOneAndUpdate(
@@ -1663,31 +2427,67 @@ export const store = {
       { $set: { status: 'APPROVED', integrityHmac: newHmac, reviewedBy: adminId, updatedAt: now } }
     );
     if (!upd) throw new Error('ALREADY_REVIEWED');
+    let balanceBefore: number | null = null;
+    let balanceAfter: number | null = null;
+    let walletCredited = false;
+    let ledgerDecrementedAmount = 0;
     try {
       if (tx.type === 'PAYMENT_CLEAR') {
-        await decrementUnpaidLedgerFloorZero(tx.customerId, tx.amount);
+        ledgerDecrementedAmount = await decrementUnpaidLedgerFloorZero(tx.customerId, tx.amount);
       } else {
-        await CustomerModel.updateOne({ _id: tx.customerId }, { $inc: { walletBalance: tx.amount } });
+        const updatedCust = (await CustomerModel.findOneAndUpdate(
+          { _id: tx.customerId },
+          { $inc: { walletBalance: tx.amount, walletVersion: 1 } },
+          { returnDocument: 'after' }
+        ).lean()) as any;
+        if (!updatedCust) throw new Error('CUSTOMER_NOT_FOUND');
+        walletCredited = true;
+        balanceAfter = Number(updatedCust.walletBalance || 0);
+        balanceBefore = balanceAfter - Number(tx.amount || 0);
       }
       await this.syncWalletIntegrityFromDb(tx.customerId);
     } catch (err) {
+      if (walletCredited) {
+        await CustomerModel.updateOne(
+          { _id: tx.customerId },
+          { $inc: { walletBalance: -tx.amount, walletVersion: 1 } }
+        ).catch(() => {});
+        await this.syncWalletIntegrityFromDb(tx.customerId).catch(() => {});
+      } else if (ledgerDecrementedAmount > 0) {
+        await CustomerModel.updateOne(
+          { _id: tx.customerId },
+          { $inc: { unpaidLedgerBalance: ledgerDecrementedAmount, walletVersion: 1 } }
+        ).catch(() => {});
+        await this.syncWalletIntegrityFromDb(tx.customerId).catch(() => {});
+      }
       await WalletTransactionModel.updateOne(
         { _id: tx._id },
         { $set: { status: 'PENDING_VERIFICATION', integrityHmac: prevHmac, reviewedBy: null, updatedAt: new Date().toISOString() } }
       );
       throw err;
     }
-    // Atomically & idempotently accumulate real cash received into netWorthState.cashLedgerPkr
-    await this.creditCashLedgerIdempotent({
-      idempotencyKey: `topup:${tx._id}`,
-      eventType: 'DEPOSIT_IN',
-      amountPkr: round2(tx.amount / 100),
-      note: tx.type === 'PAYMENT_CLEAR' ? 'Approved credit payment clear' : 'Approved wallet deposit',
-      actorId: adminId,
-    }).catch((err) => {
-      console.warn('[net-worth] Failed to credit cashLedgerPkr for topup:', err?.message || err);
-    });
-    return { customerId: tx.customerId, amount: tx.amount, type: tx.type as 'DEPOSIT' | 'PAYMENT_CLEAR' };
+    if (tx.type === 'DEPOSIT' && balanceBefore !== null && balanceAfter !== null) {
+      await this.recordWalletAuditLog({
+        customerId: tx.customerId,
+        txId: tx._id,
+        referenceKey: `deposit_approved:${tx._id}`,
+        eventType: 'DEPOSIT_APPROVED',
+        direction: 'CREDIT',
+        amountMinor: tx.amount,
+        balanceBefore,
+        balanceAfter,
+        reason: tx.paymentMethodName ? `Deposit approved (${tx.paymentMethodName})` : 'Deposit approved',
+        actorId: adminId,
+        createdAt: now,
+      });
+    }
+    return {
+      customerId: tx.customerId,
+      amount: tx.amount,
+      type: tx.type as 'DEPOSIT' | 'PAYMENT_CLEAR',
+      balanceBefore,
+      balanceAfter,
+    };
   },
 
   async rejectTopupDeposit(txId: string, adminId: string): Promise<boolean> {
@@ -1818,6 +2618,12 @@ export const store = {
         dispatched_supplier: o.dispatchedSupplier || o.providerUsed || null,
         dispatched_at: o.dispatchedAt || null,
         dispatch_error_code: o.dispatchErrorCode || null,
+        review_reason: o.reviewReason || null,
+        queue_state: o.queueState || null,
+        queue_seq: typeof o.queueSeq === 'number' ? o.queueSeq : null,
+        dispatch_attempted: Boolean(o.dispatchAttempted),
+        queue_batch_id: o.queueBatchId || null,
+        queue_batch_step_index: typeof o.queueBatchStepIndex === 'number' ? o.queueBatchStepIndex : 0,
         completion_source: o.completionSource || null,
         manual_resolution_status:
           o.manualResolutionStatus ||
@@ -1834,11 +2640,39 @@ export const store = {
         provider_status: o.providerStatus,
         provider_cost_usd: o.providerCostUsd,
         refunded_usd: o.refundedUsd || 0,
+        refunded_at: o.refundedAt || null,
+        refund_tx_id: o.refundTxId || null,
+        refund_status: (() => {
+          if (o.refundStatus === 'NEEDS_MANUAL_CHECK') return 'NEEDS_MANUAL_CHECK';
+          if (o.refundedAt || o.refundTxId) return 'REFUNDED';
+          if ((o.refundedUsd || 0) > 0) {
+            if (o.paymentMethod === 'DIRECT_PAYMENT_VERIFY') return 'NEEDS_MANUAL_CHECK';
+            return 'REFUNDED';
+          }
+          if (
+            o.orderStatus === 'CANCELLED' &&
+            o.paymentStatus === 'APPROVED' &&
+            !o.skipWalletDeduction &&
+            o.customerId !== 'ADMIN_DIRECT'
+          ) {
+            return 'NEEDS_MANUAL_CHECK';
+          }
+          return 'NOT_REFUNDED';
+        })(),
         failover_attempts_json: o.failoverAttemptsJson,
         delivery_codes_enc: o.deliveryCodesEnc,
         admin_notes_enc: o.adminNotesEnc,
         is_bulk_order: resolveIsBulkOrder(o),
         completed_at: o.completedAt || null,
+        duration_seconds:
+          typeof o.durationSeconds === 'number' && Number.isFinite(o.durationSeconds)
+            ? o.durationSeconds
+            : o.orderStatus === 'COMPLETED'
+              ? computeDurationSeconds(o.createdAt, o.completedAt)
+              : null,
+        cancelled_at: o.cancelledAt || null,
+        cancel_source: o.cancelSource || null,
+        cancel_reason: o.cancelReason || null,
         receipt_order_number: o.receiptOrderNumber || null,
         created_at: o.createdAt,
         updated_at: o.updatedAt,
@@ -1884,13 +2718,35 @@ export const store = {
     allowShortfallFallback?: boolean;
     now: string;
   }): Promise<{ order: any; insufficientFallback: boolean; shortfallCents: number }> {
-    const integrity = await this.verifyAndReadWalletIntegrity(input.customerId);
+    const integrity = await this.verifyAndReadWalletIntegrity(input.customerId, {
+      action: 'CREATE_ORDER',
+      actorId: input.customerId,
+    });
     let paymentStatus: 'APPROVED' | 'PENDING_VERIFICATION' = 'APPROVED';
     let orderStatus: 'PENDING_PAYMENT' | 'QUEUED' | 'MANUAL_PROCESSING' =
       getInitialOrderStatusForApprovedPayment(input.routingTarget);
     let routingTarget: RoutingMode = input.routingTarget;
     let insufficientFallback = false;
     let shortfallCents = 0;
+
+    // Resolve immutable pricing/cost/rate snapshots BEFORE mutating wallet or unpaid ledger
+    // so a transient lookup failure can never strand a balance debit without an order.
+    const [pkgSnap, pricing, costMap] = await Promise.all([
+      PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean() as Promise<any>,
+      this.getPricingSettings(),
+      this.getPackageCostMap([input.packageId]),
+    ]);
+    const costInfo = costMap.get(input.packageId);
+    const costUsd = costInfo?.costUsd || 0;
+    const effectiveRate = await getEffectiveProviderUsdRate(
+      costInfo?.supplier,
+      pricing.usdToPkrRate
+    );
+    const profitSnap = computeOrderProfitSnapshot({
+      unitPriceMinorUnits: input.packagePrice,
+      costUsd,
+      usdToPkrRate: effectiveRate,
+    });
 
     let debitedLedger = false;
     let debitedWallet = false;
@@ -1903,7 +2759,7 @@ export const store = {
           status: 'ACTIVE',
           $expr: { $lte: [{ $add: ['$unpaidLedgerBalance', input.packagePrice] }, '$creditLimit'] },
         },
-        { $inc: { unpaidLedgerBalance: input.packagePrice } }
+        { $inc: { unpaidLedgerBalance: input.packagePrice, walletVersion: 1 } }
       );
       if (!upd) {
         if (!input.allowShortfallFallback) throw new Error('CREDIT_LIMIT_EXCEEDED');
@@ -1919,7 +2775,7 @@ export const store = {
     } else if (input.paymentMethod === 'WALLET_BALANCE') {
       const upd = await CustomerModel.findOneAndUpdate(
         { _id: input.customerId, status: 'ACTIVE', walletBalance: { $gte: input.packagePrice } },
-        { $inc: { walletBalance: -input.packagePrice } }
+        { $inc: { walletBalance: -input.packagePrice, walletVersion: 1 } }
       );
       if (!upd) {
         if (!input.allowShortfallFallback) throw new Error('INSUFFICIENT_WALLET_BALANCE');
@@ -1950,7 +2806,7 @@ export const store = {
           // Roll back wallet debit if the idempotency debit record already exists or fails
           await CustomerModel.updateOne(
             { _id: input.customerId },
-            { $inc: { walletBalance: input.packagePrice } }
+            { $inc: { walletBalance: input.packagePrice, walletVersion: 1 } }
           );
           await this.syncWalletIntegrityFromDb(input.customerId);
           throw txErr;
@@ -1961,17 +2817,6 @@ export const store = {
       orderStatus = 'PENDING_PAYMENT';
     }
 
-    const [pkgSnap, pricing, costMap] = await Promise.all([
-      PackageModel.findById(input.packageId).select({ name: 1, category: 1 }).lean() as Promise<any>,
-      this.getPricingSettings(),
-      this.getPackageCostMap([input.packageId]),
-    ]);
-    const costUsd = costMap.get(input.packageId)?.costUsd || 0;
-    const profitSnap = computeOrderProfitSnapshot({
-      unitPriceMinorUnits: input.packagePrice,
-      costUsd,
-      usdToPkrRate: pricing.usdToPkrRate,
-    });
     let doc: any;
     try {
       await this.syncWalletIntegrityFromDb(input.customerId);
@@ -2009,7 +2854,7 @@ export const store = {
       if (debitedWallet) {
         await CustomerModel.updateOne(
           { _id: input.customerId },
-          { $inc: { walletBalance: input.packagePrice } }
+          { $inc: { walletBalance: input.packagePrice, walletVersion: 1 } }
         );
         if (debitTxId) {
           await WalletTransactionModel.deleteOne({ _id: debitTxId });
@@ -2081,32 +2926,87 @@ export const store = {
       { $set: { paymentStatus: 'APPROVED', orderStatus: nextOrderStatus, routingTarget, adminNotesEnc: notesEnc, updatedAt: now } }
     );
     if (!upd) throw new Error('ALREADY_REVIEWED');
-    // Only direct bank/QR transfers add new external cash (never wallet-funded orders).
-    if (order.paymentMethod === 'DIRECT_PAYMENT_VERIFY' && !order.cashLedgerCredited) {
-      const credited = await this.creditCashLedgerIdempotent({
-        idempotencyKey: `order_pay:${order._id}`,
-        eventType: 'ORDER_PAYMENT_IN',
-        amountPkr: round2((order.unitPriceSnapshot || 0) / 100),
-        note: `Approved direct payment for ${order.orderCode}`,
-        actorId: adminId,
-      }).catch(() => false);
-      if (credited) {
-        await OrderModel.updateOne({ _id: order._id }, { $set: { cashLedgerCredited: true } });
-      }
-    }
     return { orderCode: order.orderCode, nextOrderStatus, routingTarget };
   },
 
   async rejectOrderPayment(orderId: string, notes?: string): Promise<boolean> {
     const now = new Date().toISOString();
+    const cleanReason = (notes || '').trim().slice(0, 240) || 'Payment rejected by admin';
     const notesEnc = notes ? encrypt(notes) : null;
-    const update: any = { paymentStatus: 'REJECTED', orderStatus: 'CANCELLED', updatedAt: now };
+    const update: any = {
+      paymentStatus: 'REJECTED',
+      orderStatus: 'CANCELLED',
+      cancelledAt: now,
+      cancelSource: 'admin',
+      cancelReason: cleanReason,
+      updatedAt: now,
+    };
     if (notesEnc) update.adminNotesEnc = notesEnc;
-    const upd = await OrderModel.findOneAndUpdate(
+    const upd = (await OrderModel.findOneAndUpdate(
       { _id: orderId, paymentStatus: 'PENDING_VERIFICATION' },
-      { $set: update }
-    );
-    return Boolean(upd);
+      { $set: update },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!upd) return false;
+    const [hydrated] = await this._hydrateMongoOrders([upd]);
+    if (hydrated) {
+      void this._emitOrderCancelledAlertOnce(hydrated, {
+        source: 'admin',
+        reason: cleanReason,
+        refundedMinor: 0,
+        refundLabel: 'No charge deducted (payment rejected)',
+      });
+    }
+    return true;
+  },
+
+  async _emitOrderCancelledAlertOnce(
+    order: any,
+    meta: {
+      source: 'admin' | 'provider' | 'system';
+      reason: string;
+      refundedMinor: number;
+      refundLabel: string;
+    }
+  ): Promise<void> {
+    try {
+      const now = new Date().toISOString();
+      const claimed = await OrderModel.findOneAndUpdate(
+        {
+          _id: order.id,
+          orderStatus: 'CANCELLED',
+          $or: [{ cancelNotifiedAt: null }, { cancelNotifiedAt: { $exists: false } }],
+        },
+        { $set: { cancelNotifiedAt: now } },
+        { returnDocument: 'after' }
+      ).lean();
+      if (!claimed) return;
+
+      const pid = order.player_id_enc ? safeDecrypt(order.player_id_enc) : '';
+      const providerLabel = order.provider_used || order.dispatched_supplier || order.routing_target || 'MANUAL';
+      const refundText =
+        meta.refundedMinor > 0
+          ? `${meta.refundLabel}: Rs. ${(meta.refundedMinor / 100).toLocaleString('en-US')}`
+          : meta.refundLabel;
+      const bodyLines = [
+        `Order: ${order.order_code || order.id}`,
+        `Pack: ${order.package_name || order.package_id || 'Unknown'}`,
+        `PID: ${pid || 'N/A'} · Provider: ${providerLabel}`,
+        `Source: ${meta.source.toUpperCase()} · Reason: ${meta.reason}`,
+        refundText,
+      ];
+      await notifyAdmins(
+        {
+          title: `Order Cancelled · ${order.order_code || order.id}`,
+          body: bodyLines.join('\n'),
+          url: '/_ops-gate?section=queues',
+          tag: `order-cancelled:${order.id}`,
+        },
+        { dedupeMs: 60 * 60 * 1000 }
+      );
+    } catch (err: any) {
+      console.warn('[cancel-alert] skipped:', err?.message || err);
+    }
   },
 
   async listAdminOrders(filters: { routingTarget?: string; orderStatus?: string; paymentStatus?: string }) {
@@ -2124,7 +3024,7 @@ export const store = {
       {
         _id: orderId,
         paymentStatus: 'APPROVED',
-        orderStatus: { $nin: ['COMPLETED', 'CANCELLED', 'MANUAL_PROCESSING'] },
+        orderStatus: { $nin: ['COMPLETED', 'CANCELLED', 'MANUAL_PROCESSING', 'HELD_REVIEW'] },
         routingTarget: { $ne: 'MANUAL_DASHBOARD' },
         providerOrderId: { $in: [null, ''] },
         providerStatus: { $ne: 'DISPATCHING' },
@@ -2249,12 +3149,17 @@ export const store = {
   },
 
   async reconcileStuckCancelRefunds(): Promise<number> {
-    // Repairs orders cancelled during the previous updatePipeline crash where the
-    // REFUND WalletTransaction row was written, but refundedUsd remained 0 and the
+    // Repairs orders cancelled during earlier crashes where the REFUND
+    // WalletTransaction row was written, but refundedUsd remained 0 and the
     // customer's credit/wallet balance was never updated.
+    // Legacy DIRECT_PAYMENT_VERIFY orders are flagged NEEDS_MANUAL_CHECK instead
+    // of silently auto-crediting in case they were refunded externally.
     const stuckOrders = (await OrderModel.find({
       orderStatus: 'CANCELLED',
       paymentStatus: 'APPROVED',
+      skipWalletDeduction: { $ne: true },
+      customerId: { $ne: 'ADMIN_DIRECT' },
+      refundedAt: { $in: [null, ''] },
       $or: [{ refundedUsd: 0 }, { refundedUsd: null }, { refundedUsd: { $exists: false } }],
     })
       .limit(200)
@@ -2263,13 +3168,27 @@ export const store = {
     let repaired = 0;
     const now = new Date().toISOString();
     for (const order of stuckOrders) {
+      if (order.paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
+        await OrderModel.updateOne(
+          { _id: order._id, refundStatus: { $ne: 'REFUNDED' } },
+          { $set: { refundStatus: 'NEEDS_MANUAL_CHECK', updatedAt: now } }
+        );
+        continue;
+      }
+
       const refundKey = `refund_${order._id}`;
       const existingTx = (await WalletTransactionModel.findOne({
         clientRequestId: refundKey,
         type: 'REFUND',
         status: 'APPROVED',
       }).lean()) as any;
-      if (!existingTx) continue;
+      if (!existingTx) {
+        await OrderModel.updateOne(
+          { _id: order._id, refundStatus: { $ne: 'REFUNDED' } },
+          { $set: { refundStatus: 'NEEDS_MANUAL_CHECK', updatedAt: now } }
+        );
+        continue;
+      }
 
       const refundAmount = Number(existingTx.amount || order.unitPriceSnapshot || 0);
       if (refundAmount <= 0) continue;
@@ -2278,22 +3197,66 @@ export const store = {
         {
           _id: order._id,
           orderStatus: 'CANCELLED',
+          refundedAt: { $in: [null, ''] },
           $or: [{ refundedUsd: 0 }, { refundedUsd: null }, { refundedUsd: { $exists: false } }],
         },
-        { $set: { refundedUsd: refundAmount, updatedAt: now } }
+        {
+          $set: {
+            refundedUsd: refundAmount,
+            refundedAt: now,
+            refundTxId: existingTx._id,
+            refundStatus: 'REFUNDED',
+            updatedAt: now,
+          },
+        }
       );
       if (!claimedFix) continue;
 
-      if (order.paymentMethod === 'WALLET_BALANCE') {
-        await CustomerModel.updateOne(
-          { _id: order.customerId },
-          { $inc: { walletBalance: refundAmount } }
-        );
-      } else if (order.paymentMethod === 'CREDIT_LEDGER') {
-        await decrementUnpaidLedgerFloorZero(order.customerId, refundAmount);
+      try {
+        if (order.paymentMethod === 'WALLET_BALANCE') {
+          const updatedCust = (await CustomerModel.findOneAndUpdate(
+            { _id: order.customerId },
+            { $inc: { walletBalance: refundAmount, walletVersion: 1 } },
+            { returnDocument: 'after' }
+          ).lean()) as any;
+          if (updatedCust) {
+            const balanceAfter = Number(updatedCust.walletBalance || 0);
+            const balanceBefore = balanceAfter - refundAmount;
+            await this.recordWalletAuditLog({
+              customerId: order.customerId,
+              orderId: order._id,
+              orderCode: order.orderCode,
+              txId: existingTx._id,
+              eventType: 'ORDER_REFUND',
+              direction: 'CREDIT',
+              amountMinor: refundAmount,
+              balanceBefore,
+              balanceAfter,
+              reason: `Reconciled stuck refund for ${order.orderCode}`,
+              actorId: 'SYSTEM_RECONCILE',
+              createdAt: now,
+            });
+          }
+        } else if (order.paymentMethod === 'CREDIT_LEDGER') {
+          await decrementUnpaidLedgerFloorZero(order.customerId, refundAmount);
+        }
+        await this.syncWalletIntegrityFromDb(order.customerId);
+        repaired += 1;
+      } catch (err) {
+        await OrderModel.updateOne(
+          { _id: order._id },
+          {
+            $set: {
+              refundedUsd: 0,
+              refundedAt: null,
+              refundTxId: null,
+              refundStatus: 'NEEDS_MANUAL_CHECK',
+              updatedAt: new Date().toISOString(),
+            },
+          }
+        ).catch(() => {});
+        console.warn('[reconcile] failed refund repair:', order.orderCode, (err as any)?.message || err);
       }
-      await this.syncWalletIntegrityFromDb(order.customerId);
-      repaired += 1;
     }
     return repaired;
   },
@@ -2303,7 +3266,8 @@ export const store = {
     orderStatus: string,
     notes: string | undefined,
     adminId: string,
-    deliveryCodesEnc?: string | null
+    deliveryCodesEnc?: string | null,
+    cancelMeta?: { source?: 'admin' | 'provider' | 'system'; reason?: string }
   ) {
     const now = new Date().toISOString();
     const order = (await OrderModel.findById(orderId).lean()) as any;
@@ -2318,49 +3282,90 @@ export const store = {
     const notesEnc = notes !== undefined ? encrypt(notes) : order.adminNotesEnc;
 
     if (orderStatus === 'CANCELLED') {
-      // Claim the CANCELLED transition atomically FIRST so concurrent cancel requests cannot double-refund
+      // Concurrency guard: never cancel/refund an order whose supplier dispatch is actively IN_FLIGHT
+      if (order.dispatchState === 'IN_FLIGHT') {
+        throw new Error('ORDER_IN_FLIGHT');
+      }
+
+      const isDirectSkipWallet = Boolean(
+        order.skipWalletDeduction || order.customerId === 'ADMIN_DIRECT'
+      );
+      const pendingRefundAmount = Math.max(0, (order.unitPriceSnapshot || 0) - (order.refundedUsd || 0));
+
+      // Verify wallet integrity BEFORE transitioning orderStatus to CANCELLED so a
+      // mismatch never strands an order as CANCELLED with an un-credited refund.
+      if (order.paymentStatus === 'APPROVED' && !isDirectSkipWallet && pendingRefundAmount > 0) {
+        await this.verifyAndReadWalletIntegrity(order.customerId, {
+          action: 'CANCEL_ORDER_REFUND',
+          actorId: adminId,
+        });
+      }
+
+      const resolvedCancelSource: 'admin' | 'provider' | 'system' =
+        cancelMeta?.source === 'provider' || cancelMeta?.source === 'system'
+          ? cancelMeta.source
+          : String(adminId || '').toUpperCase().includes('WEBHOOK') ||
+              String(adminId || '').toUpperCase().includes('SYNC')
+            ? 'provider'
+            : String(adminId || '').toUpperCase() === 'SYSTEM'
+              ? 'system'
+              : 'admin';
+      const resolvedCancelReason =
+        String(cancelMeta?.reason || notes || '').trim().slice(0, 240) ||
+        (resolvedCancelSource === 'provider'
+          ? 'Cancelled by supplier'
+          : resolvedCancelSource === 'system'
+            ? 'Cancelled automatically'
+            : 'Cancelled by admin');
+
+      // Claim the CANCELLED transition atomically (and still reject IN_FLIGHT races)
       const claimed = (await OrderModel.findOneAndUpdate(
-        { _id: orderId, orderStatus: { $ne: 'CANCELLED' } },
-        { $set: { orderStatus: 'CANCELLED', adminNotesEnc: notesEnc, updatedAt: now } },
+        {
+          _id: orderId,
+          orderStatus: { $ne: 'CANCELLED' },
+          dispatchState: { $ne: 'IN_FLIGHT' },
+        },
+        {
+          $set: {
+            orderStatus: 'CANCELLED',
+            cancelledAt: now,
+            cancelSource: resolvedCancelSource,
+            cancelReason: resolvedCancelReason,
+            adminNotesEnc: notesEnc,
+            updatedAt: now,
+          },
+        },
         { returnDocument: 'after' }
       ).lean()) as any;
 
       if (!claimed) {
-        // Already cancelled by another request — return current order without refunding again
         const current = (await OrderModel.findById(orderId).lean()) as any;
+        if (current && current.orderStatus !== 'CANCELLED' && current.dispatchState === 'IN_FLIGHT') {
+          throw new Error('ORDER_IN_FLIGHT');
+        }
+        // Already cancelled by another request — return current order without refunding again
         const [hydrated] = await this._hydrateMongoOrders([current || order]);
         return hydrated;
       }
 
       if (claimed.paymentStatus === 'APPROVED') {
-        const refundAmount = Math.max(0, claimed.unitPriceSnapshot - (claimed.refundedUsd || 0));
-        const isDirectSkipWallet = Boolean(
-          claimed.skipWalletDeduction || claimed.customerId === 'ADMIN_DIRECT'
-        );
+        const refundAmount = Math.max(0, (claimed.unitPriceSnapshot || 0) - (claimed.refundedUsd || 0));
         if (refundAmount > 0 && isDirectSkipWallet) {
           if (claimed.cashLedgerCredited && !claimed.cashLedgerRefunded) {
-            const flagClaim = await OrderModel.findOneAndUpdate(
+            await OrderModel.findOneAndUpdate(
               { _id: claimed._id, cashLedgerRefunded: { $ne: true } },
               {
                 $set: {
                   cashLedgerRefunded: true,
                   refundedUsd: (claimed.refundedUsd || 0) + refundAmount,
+                  refundedAt: now,
+                  refundStatus: 'REFUNDED',
                   updatedAt: now,
                 },
               }
             );
-            if (flagClaim) {
-              await this.debitCashLedgerIdempotent({
-                idempotencyKey: `refund_order:${claimed._id}`,
-                eventType: 'REFUND_OUT',
-                amountPkr: round2(refundAmount / 100),
-                note: `Refund for cancelled direct order ${claimed.orderCode}`,
-                actorId: adminId,
-              }).catch(() => {});
-            }
           }
-        } else if (refundAmount > 0) {
-          await this.verifyAndReadWalletIntegrity(claimed.customerId);
+        } else if (refundAmount > 0 && !claimed.refundTxId && !claimed.refundedAt) {
           const txId = uuidv4();
           const refundKey = `refund_${claimed._id}`;
           const hmac = computeTransactionHmac(txId, claimed.customerId, 'REFUND', refundAmount, 'APPROVED');
@@ -2374,11 +3379,7 @@ export const store = {
               type: 'REFUND',
               amount: refundAmount,
               amountEnc: encrypt(String(refundAmount)),
-              paymentRefEnc: encrypt(
-                claimed.paymentMethod === 'DIRECT_PAYMENT_VERIFY'
-                  ? `${claimed.orderCode} (manual refund due)`
-                  : `${claimed.orderCode} (${claimed.paymentMethod})`
-              ),
+              paymentRefEnc: encrypt(`${claimed.orderCode} (${claimed.paymentMethod})`),
               integrityHmac: hmac,
               status: 'APPROVED',
               reviewedBy: adminId,
@@ -2387,41 +3388,94 @@ export const store = {
             });
             refundClaimed = true;
           } catch (err) {
-            if (!isUniqueConstraintError(err)) throw err;
+            if (!isUniqueConstraintError(err)) {
+              await OrderModel.updateOne(
+                { _id: claimed._id },
+                { $set: { orderStatus: order.orderStatus, adminNotesEnc: order.adminNotesEnc, updatedAt: new Date().toISOString() } }
+              ).catch(() => {});
+              throw err;
+            }
           }
 
           if (refundClaimed) {
+            let walletCredited = false;
+            let ledgerDecrementedAmount = 0;
             try {
-              if (claimed.paymentMethod === 'WALLET_BALANCE') {
-                await CustomerModel.updateOne(
+              let balanceBefore: number | null = null;
+              let balanceAfter: number | null = null;
+
+              if (claimed.paymentMethod === 'WALLET_BALANCE' || claimed.paymentMethod === 'DIRECT_PAYMENT_VERIFY') {
+                const updatedCust = (await CustomerModel.findOneAndUpdate(
                   { _id: claimed.customerId },
-                  { $inc: { walletBalance: refundAmount } }
-                );
+                  { $inc: { walletBalance: refundAmount, walletVersion: 1 } },
+                  { returnDocument: 'after' }
+                ).lean()) as any;
+                if (!updatedCust) throw new Error('CUSTOMER_NOT_FOUND');
+                walletCredited = true;
+                balanceAfter = Number(updatedCust.walletBalance || 0);
+                balanceBefore = balanceAfter - refundAmount;
               } else if (claimed.paymentMethod === 'CREDIT_LEDGER') {
-                await decrementUnpaidLedgerFloorZero(claimed.customerId, refundAmount);
-              } else if (claimed.paymentMethod === 'DIRECT_PAYMENT_VERIFY' && claimed.cashLedgerCredited && !claimed.cashLedgerRefunded) {
-                await this.debitCashLedgerIdempotent({
-                  idempotencyKey: `refund_order:${claimed._id}`,
-                  eventType: 'REFUND_OUT',
-                  amountPkr: round2(refundAmount / 100),
-                  note: `Refund for cancelled direct payment order ${claimed.orderCode}`,
-                  actorId: adminId,
-                }).catch(() => {});
+                ledgerDecrementedAmount = await decrementUnpaidLedgerFloorZero(claimed.customerId, refundAmount);
               }
+
               await OrderModel.updateOne(
-                { _id: claimed._id },
+                { _id: claimed._id, refundTxId: { $in: [null, ''] } },
                 {
                   $set: {
                     refundedUsd: (claimed.refundedUsd || 0) + refundAmount,
+                    refundedAt: now,
+                    refundTxId: txId,
+                    refundStatus: 'REFUNDED',
                     ...(claimed.cashLedgerCredited ? { cashLedgerRefunded: true } : {}),
                     updatedAt: now,
                   },
                 }
               );
               await this.syncWalletIntegrityFromDb(claimed.customerId);
+
+              if (balanceBefore !== null && balanceAfter !== null) {
+                await this.recordWalletAuditLog({
+                  customerId: claimed.customerId,
+                  orderId: claimed._id,
+                  orderCode: claimed.orderCode,
+                  txId,
+                  referenceKey: `order_refund:${claimed._id}:full`,
+                  eventType: 'ORDER_REFUND',
+                  direction: 'CREDIT',
+                  amountMinor: refundAmount,
+                  balanceBefore,
+                  balanceAfter,
+                  reason: `Cancelled order refund (${claimed.paymentMethod})`,
+                  actorId: adminId,
+                  createdAt: now,
+                });
+              }
             } catch (refundApplyErr) {
-              // Remove the claimed refund ledger row so a retry can cleanly apply the balance update
+              if (walletCredited) {
+                await CustomerModel.updateOne(
+                  { _id: claimed.customerId },
+                  { $inc: { walletBalance: -refundAmount, walletVersion: 1 } }
+                ).catch(() => {});
+                await this.syncWalletIntegrityFromDb(claimed.customerId).catch(() => {});
+              } else if (ledgerDecrementedAmount > 0) {
+                await CustomerModel.updateOne(
+                  { _id: claimed.customerId },
+                  { $inc: { unpaidLedgerBalance: ledgerDecrementedAmount, walletVersion: 1 } }
+                ).catch(() => {});
+                await this.syncWalletIntegrityFromDb(claimed.customerId).catch(() => {});
+              }
               await WalletTransactionModel.deleteOne({ _id: txId }).catch(() => {});
+              await OrderModel.updateOne(
+                { _id: claimed._id },
+                {
+                  $set: {
+                    orderStatus: order.orderStatus,
+                    adminNotesEnc: order.adminNotesEnc,
+                    refundStatus: 'NEEDS_MANUAL_CHECK',
+                    updatedAt: new Date().toISOString(),
+                  },
+                }
+              ).catch(() => {});
               throw refundApplyErr;
             }
 
@@ -2431,11 +3485,9 @@ export const store = {
               senderRole: 'SYSTEM',
               senderId: 'SYSTEM',
               message:
-                claimed.paymentMethod === 'WALLET_BALANCE'
-                  ? `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been refunded to your wallet.`
-                  : claimed.paymentMethod === 'CREDIT_LEDGER'
-                    ? `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been removed from your unpaid balance.`
-                    : `Order could not be processed. A refund record of Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been created — our team will send it back shortly.`,
+                claimed.paymentMethod === 'CREDIT_LEDGER'
+                  ? `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been removed from your unpaid balance.`
+                  : `Order could not be processed. Rs. ${(refundAmount / 100).toLocaleString('en-US')} has been refunded to your wallet.`,
               requestedAmount: null,
               qrImageUrl: null,
               createdAt: now,
@@ -2446,6 +3498,23 @@ export const store = {
 
       const finalDoc = (await OrderModel.findById(orderId).lean()) as any;
       const [hydrated] = await this._hydrateMongoOrders([finalDoc]);
+      if (hydrated) {
+        const refundedMinor = Number(finalDoc?.refundedUsd || 0);
+        const refundLabel =
+          finalDoc?.refundStatus === 'NEEDS_MANUAL_CHECK'
+            ? 'Refund needs manual check'
+            : finalDoc?.paymentMethod === 'CREDIT_LEDGER' && refundedMinor > 0
+              ? 'Unpaid balance released'
+              : refundedMinor > 0
+                ? 'Refunded to wallet'
+                : 'No wallet refund applicable';
+        void this._emitOrderCancelledAlertOnce(hydrated, {
+          source: resolvedCancelSource,
+          reason: resolvedCancelReason,
+          refundedMinor,
+          refundLabel,
+        });
+      }
       return hydrated;
     }
 
@@ -2460,11 +3529,13 @@ export const store = {
       updateFields.nextSyncAfter = null;
       const hadErrorOrManual =
         order.orderStatus === 'MANUAL_PROCESSING' ||
+        order.orderStatus === 'HELD_REVIEW' ||
         order.dispatchState === 'PENDING_MANUAL_PROCESSING' ||
         Boolean(order.dispatchErrorCode);
       if (hadErrorOrManual) {
         updateFields.manualResolutionStatus = 'RESOLVED_MANUALLY';
         updateFields.dispatchErrorCode = null;
+        updateFields.reviewReason = null;
       }
       if (Array.isArray(order.supplierAttempts) && order.supplierAttempts.length > 0) {
         const attemptsCopy = order.supplierAttempts.map((a: any) => ({ ...a }));
@@ -2486,7 +3557,7 @@ export const store = {
           updateFields.supplierAttempts = attemptsCopy;
         }
       }
-    } else if (orderStatus === 'MANUAL_PROCESSING') {
+    } else if (orderStatus === 'MANUAL_PROCESSING' || orderStatus === 'HELD_REVIEW') {
       updateFields.dispatchState = 'PENDING_MANUAL_PROCESSING';
       updateFields.routingTarget = 'MANUAL_DASHBOARD';
     }
@@ -2505,8 +3576,9 @@ export const store = {
       await this.ensureOrderReceiptMeta(orderId, updatedDoc.packageId, now);
       const refreshedDoc = (await OrderModel.findById(orderId).lean()) as any;
       const targetDoc = refreshedDoc || updatedDoc;
-      recordCompletedOrderProof({
+      await recordCompletedOrderProofIfPublic({
         orderId: String(targetDoc._id),
+        packageId: targetDoc.packageId,
         packageName: targetDoc.packageNameSnapshot || 'Top-Up Pack',
         playerIdEnc: targetDoc.playerIdEnc,
         completedAt: targetDoc.completedAt || now,
@@ -2526,16 +3598,22 @@ export const store = {
     options?: { deterministicLegacy?: boolean }
   ): Promise<{ completedAt: string; receiptOrderNumber: string | null }> {
     const existing = (await OrderModel.findById(orderId)
-      .select({ completedAt: 1, receiptOrderNumber: 1, packageId: 1 })
+      .select({ completedAt: 1, createdAt: 1, durationSeconds: 1, receiptOrderNumber: 1, packageId: 1 })
       .lean()) as any;
     const resolvedCompletedAt = existing?.completedAt || completedAtIso;
+    const computedDuration = computeDurationSeconds(existing?.createdAt, resolvedCompletedAt);
 
     if (existing?.receiptOrderNumber) {
-      if (!existing.completedAt) {
-        await OrderModel.updateOne(
-          { _id: orderId, completedAt: { $in: [null, undefined] } },
-          { $set: { completedAt: resolvedCompletedAt } }
-        );
+      const patchExisting: Record<string, unknown> = {};
+      if (!existing.completedAt) patchExisting.completedAt = resolvedCompletedAt;
+      if (
+        (typeof existing.durationSeconds !== 'number' || !Number.isFinite(existing.durationSeconds)) &&
+        computedDuration !== null
+      ) {
+        patchExisting.durationSeconds = computedDuration;
+      }
+      if (Object.keys(patchExisting).length > 0) {
+        await OrderModel.updateOne({ _id: orderId }, { $set: patchExisting });
       }
       return { completedAt: resolvedCompletedAt, receiptOrderNumber: existing.receiptOrderNumber };
     }
@@ -2552,8 +3630,14 @@ export const store = {
         : generateReceiptOrderNumber(rType, resolvedCompletedAt);
     }
 
-    const setObj: Record<string, string> = {};
+    const setObj: Record<string, unknown> = {};
     if (!existing?.completedAt) setObj.completedAt = resolvedCompletedAt;
+    if (
+      (typeof existing?.durationSeconds !== 'number' || !Number.isFinite(existing?.durationSeconds)) &&
+      computedDuration !== null
+    ) {
+      setObj.durationSeconds = computedDuration;
+    }
     if (receiptOrderNumber) setObj.receiptOrderNumber = receiptOrderNumber;
 
     if (Object.keys(setObj).length > 0) {
@@ -2595,6 +3679,9 @@ export const store = {
     providerStatus: string | null;
     providerCostUsd: number;
     refundedUsd: number;
+    providerBalanceAfterUsd?: number | null;
+    providerIdempotencyKey?: string | null;
+    providerQty?: number;
     orderStatus: string;
     deliveryCodesEnc: string | null;
     failoverAttemptsJson: string | null;
@@ -2628,6 +3715,9 @@ export const store = {
       providerStatus: input.providerStatus,
       providerCostUsd: input.providerCostUsd,
       refundedUsd: input.refundedUsd,
+      ...(input.providerBalanceAfterUsd !== undefined ? { providerBalanceAfterUsd: input.providerBalanceAfterUsd } : {}),
+      ...(input.providerIdempotencyKey ? { providerIdempotencyKey: input.providerIdempotencyKey } : {}),
+      ...(typeof input.providerQty === 'number' && input.providerQty >= 1 ? { providerQty: input.providerQty } : {}),
       orderStatus: input.orderStatus,
       dispatchState: input.orderStatus === 'COMPLETED' ? 'COMPLETED' : 'DISPATCHED',
       dispatchedSupplier: input.providerUsed,
@@ -2648,9 +3738,11 @@ export const store = {
         .select({ unitPriceSnapshot: 1, usdRateAtOrder: 1 })
         .lean()) as any;
       if (existingOrd) {
-        const rate = existingOrd.usdRateAtOrder > 0
-          ? existingOrd.usdRateAtOrder
-          : (await this.getPricingSettings()).usdToPkrRate;
+        const globalRate = (await this.getPricingSettings()).usdToPkrRate;
+        const rate = await getEffectiveProviderUsdRate(
+          input.providerUsed,
+          existingOrd.usdRateAtOrder > 0 ? existingOrd.usdRateAtOrder : globalRate
+        );
         const snap = computeOrderProfitSnapshot({
           unitPriceMinorUnits: existingOrd.unitPriceSnapshot || 0,
           costUsd: input.providerCostUsd / 100,
@@ -2674,8 +3766,9 @@ export const store = {
         .lean()) as any;
       if (ord) {
         await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
-        recordCompletedOrderProof({
+        await recordCompletedOrderProofIfPublic({
           orderId: input.orderId,
+          packageId: ord.packageId,
           packageName: ord.packageNameSnapshot || 'Top-Up Pack',
           playerIdEnc: ord.playerIdEnc,
           completedAt: ord.completedAt || input.now,
@@ -2724,6 +3817,7 @@ export const store = {
         orderStatus: 'MANUAL_PROCESSING',
         dispatchState: 'PENDING_MANUAL_PROCESSING',
         dispatchErrorCode: input.errorCode,
+        reviewReason: `${input.errorCode}: manual verification required on ${input.provider || 'supplier'}.`,
         manualResolutionStatus: needsVerify ? 'NEEDS_VERIFICATION' : 'NONE',
         providerStatus: input.errorCode,
         syncAttempts: 0,
@@ -2826,8 +3920,9 @@ export const store = {
         .lean()) as any;
       if (ord) {
         await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
-        recordCompletedOrderProof({
+        await recordCompletedOrderProofIfPublic({
           orderId: input.orderId,
+          packageId: ord.packageId,
           packageName: ord.packageNameSnapshot || 'Top-Up Pack',
           playerIdEnc: ord.playerIdEnc,
           completedAt: ord.completedAt || input.now,
@@ -2926,8 +4021,9 @@ export const store = {
         .lean()) as any;
       if (ord) {
         await this.ensureOrderReceiptMeta(input.orderId, ord.packageId, input.now);
-        recordCompletedOrderProof({
+        await recordCompletedOrderProofIfPublic({
           orderId: input.orderId,
+          packageId: ord.packageId,
           packageName: ord.packageNameSnapshot || 'Top-Up Pack',
           playerIdEnc: ord.playerIdEnc,
           completedAt: ord.completedAt || input.now,
@@ -3026,13 +4122,187 @@ export const store = {
 
     await this.resolveManualQueueByOrderId(input.orderId).catch(() => {});
     await this.ensureOrderReceiptMeta(input.orderId, existing.packageId, input.now);
-    recordCompletedOrderProof({
+    await recordCompletedOrderProofIfPublic({
       orderId: input.orderId,
+      packageId: existing.packageId,
       packageName: existing.packageNameSnapshot || 'Top-Up Pack',
       playerIdEnc: existing.playerIdEnc,
       completedAt: input.now,
     });
     return true;
+  },
+
+  async attachSupplierOrderAndComplete(input: {
+    orderId: string;
+    providerOrderId?: string;
+    providerUsed?: ProviderCode | null;
+    notes?: string;
+    deliveryCodesEnc?: string | null;
+    now: string;
+  }) {
+    const existing = (await OrderModel.findById(input.orderId).lean()) as any;
+    if (!existing) throw new Error('NOT_FOUND');
+    if (existing.orderStatus === 'CANCELLED') throw new Error('ORDER_ALREADY_CANCELLED');
+    if (existing.paymentStatus !== 'APPROVED') throw new Error('PAYMENT_NOT_APPROVED');
+
+    const cleanExtId = input.providerOrderId ? input.providerOrderId.trim() : '';
+    const resolvedProvider =
+      input.providerUsed ||
+      existing.providerUsed ||
+      existing.dispatchedSupplier ||
+      (existing.routingTarget === 'TH_GAMER_QUEUE' ? 'TH_GAMER' : null);
+
+    const prevError =
+      existing.dispatchErrorCode ||
+      (Array.isArray(existing.supplierAttempts) && existing.supplierAttempts.length > 0
+        ? existing.supplierAttempts[existing.supplierAttempts.length - 1]?.errorCode
+        : null) ||
+      'TIMEOUT_NEEDS_VERIFY';
+
+    const noteText =
+      input.notes && input.notes.trim()
+        ? input.notes.trim()
+        : cleanExtId
+          ? `Manually attached supplier ID ${cleanExtId} and marked completed.`
+          : 'Manually resolved timeout order and marked completed.';
+
+    const attemptsCopy = Array.isArray(existing.supplierAttempts)
+      ? existing.supplierAttempts.map((a: any) => ({ ...a }))
+      : [];
+    if (attemptsCopy.length > 0) {
+      const lastIdx = attemptsCopy.length - 1;
+      const last = attemptsCopy[lastIdx];
+      attemptsCopy[lastIdx] = {
+        ...last,
+        previousErrorCode: last.previousErrorCode || last.errorCode || prevError,
+        errorCode: null,
+        supplierOrderId: cleanExtId || last.supplierOrderId || null,
+        status: 'RESOLVED_MANUALLY',
+        errorMessage: noteText,
+        resolvedAt: input.now,
+      };
+    } else if (resolvedProvider) {
+      attemptsCopy.push({
+        supplier: resolvedProvider,
+        sku: '',
+        idempotencyKey: existing.orderCode,
+        status: 'RESOLVED_MANUALLY',
+        supplierOrderId: cleanExtId || null,
+        errorCode: null,
+        previousErrorCode: prevError,
+        errorMessage: noteText,
+        attemptedAt: input.now,
+        resolvedAt: input.now,
+      });
+    }
+
+    const setObj: Record<string, unknown> = {
+      orderStatus: 'COMPLETED',
+      dispatchState: 'COMPLETED',
+      dispatchErrorCode: null,
+      completionSource: 'MANUAL_ADMIN',
+      manualResolutionStatus: 'RESOLVED_MANUALLY',
+      nextSyncAfter: null,
+      supplierAttempts: attemptsCopy,
+      adminNotesEnc: encrypt(noteText),
+      updatedAt: input.now,
+    };
+    if (!existing.completedAt) {
+      setObj.completedAt = input.now;
+    }
+    if (cleanExtId) {
+      setObj.providerOrderId = cleanExtId;
+    }
+    if (resolvedProvider && !existing.providerUsed) {
+      setObj.providerUsed = resolvedProvider;
+    }
+    if (input.deliveryCodesEnc !== undefined && input.deliveryCodesEnc !== null) {
+      setObj.deliveryCodesEnc = input.deliveryCodesEnc;
+    }
+
+    // Explicitly do NOT mutate historical profit snapshots (costPriceUsd, costPricePkr, salePricePkr, netProfitPkr, usdRateAtOrder)
+    const updatedDoc = (await OrderModel.findOneAndUpdate(
+      { _id: input.orderId, orderStatus: { $ne: 'CANCELLED' }, paymentStatus: 'APPROVED' },
+      { $set: setObj },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!updatedDoc) throw new Error('ORDER_STATE_CHANGED');
+
+    await this.resolveManualQueueByOrderId(input.orderId).catch(() => {});
+    await this.ensureOrderReceiptMeta(input.orderId, updatedDoc.packageId, input.now);
+    const refreshedDoc = (await OrderModel.findById(input.orderId).lean()) as any;
+    const targetDoc = refreshedDoc || updatedDoc;
+    await recordCompletedOrderProofIfPublic({
+      orderId: String(targetDoc._id),
+      packageId: targetDoc.packageId,
+      packageName: targetDoc.packageNameSnapshot || 'Top-Up Pack',
+      playerIdEnc: targetDoc.playerIdEnc,
+      completedAt: targetDoc.completedAt || input.now,
+    });
+    const [hydrated] = await this._hydrateMongoOrders([targetDoc]);
+    return hydrated;
+  },
+
+  async releaseTimeoutOrderForRetry(input: {
+    orderId: string;
+    notes: string;
+    now: string;
+  }) {
+    // Hard safety guard: only release when stuck in PENDING_MANUAL_PROCESSING / TIMEOUT_NEEDS_VERIFY
+    // AND no supplier order ID exists. Never auto-dispatches; admin must explicitly click Dispatch.
+    const existing = (await OrderModel.findOne({
+      _id: input.orderId,
+      dispatchState: 'PENDING_MANUAL_PROCESSING',
+      dispatchErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+      orderStatus: 'MANUAL_PROCESSING',
+      $or: [{ providerOrderId: null }, { providerOrderId: '' }, { providerOrderId: { $exists: false } }],
+    }).lean()) as any;
+    if (!existing) throw new Error('NOT_ELIGIBLE_FOR_RETRY');
+
+    const noteText = `Confirmed not placed on supplier panel: ${input.notes.trim()}`;
+    const attemptsCopy = Array.isArray(existing.supplierAttempts)
+      ? existing.supplierAttempts.map((a: any) => ({ ...a }))
+      : [];
+    if (attemptsCopy.length > 0) {
+      const lastIdx = attemptsCopy.length - 1;
+      const last = attemptsCopy[lastIdx];
+      attemptsCopy[lastIdx] = {
+        ...last,
+        previousErrorCode: last.previousErrorCode || last.errorCode || 'TIMEOUT_NEEDS_VERIFY',
+        errorCode: 'CONFIRMED_NOT_PLACED',
+        status: 'FAILED',
+        errorMessage: noteText,
+        resolvedAt: input.now,
+      };
+    }
+
+    const updatedDoc = (await OrderModel.findOneAndUpdate(
+      {
+        _id: input.orderId,
+        dispatchState: 'PENDING_MANUAL_PROCESSING',
+        dispatchErrorCode: 'TIMEOUT_NEEDS_VERIFY',
+        orderStatus: 'MANUAL_PROCESSING',
+        $or: [{ providerOrderId: null }, { providerOrderId: '' }, { providerOrderId: { $exists: false } }],
+      },
+      {
+        $set: {
+          orderStatus: 'QUEUED',
+          dispatchState: 'PENDING',
+          dispatchErrorCode: null,
+          manualResolutionStatus: 'RESOLVED_MANUALLY',
+          nextSyncAfter: null,
+          supplierAttempts: attemptsCopy,
+          adminNotesEnc: encrypt(noteText),
+          updatedAt: input.now,
+        },
+      },
+      { returnDocument: 'after' }
+    ).lean()) as any;
+    if (!updatedDoc) throw new Error('NOT_ELIGIBLE_FOR_RETRY');
+
+    await this.resolveManualQueueByOrderId(input.orderId).catch(() => {});
+    const [hydrated] = await this._hydrateMongoOrders([updatedDoc]);
+    return hydrated;
   },
 
   async applyPartialRefund(order: any, refundedCents: number, actorId: string) {
@@ -3064,16 +4334,79 @@ export const store = {
       throw err;
     }
 
-    if (order.payment_method === 'WALLET_BALANCE') {
-      await CustomerModel.updateOne({ _id: order.customer_id }, { $inc: { walletBalance: cappedRefund } });
-    } else if (order.payment_method === 'CREDIT_LEDGER') {
-      await decrementUnpaidLedgerFloorZero(order.customer_id, cappedRefund);
+    let walletCredited = false;
+    let ledgerDecrementedAmount = 0;
+    try {
+      let balanceBefore: number | null = null;
+      let balanceAfter: number | null = null;
+
+      if (order.payment_method === 'WALLET_BALANCE' || order.payment_method === 'DIRECT_PAYMENT_VERIFY') {
+        const updatedCust = (await CustomerModel.findOneAndUpdate(
+          { _id: order.customer_id },
+          { $inc: { walletBalance: cappedRefund, walletVersion: 1 } },
+          { returnDocument: 'after' }
+        ).lean()) as any;
+        if (!updatedCust) throw new Error('CUSTOMER_NOT_FOUND');
+        walletCredited = true;
+        balanceAfter = Number(updatedCust.walletBalance || 0);
+        balanceBefore = balanceAfter - cappedRefund;
+      } else if (order.payment_method === 'CREDIT_LEDGER') {
+        ledgerDecrementedAmount = await decrementUnpaidLedgerFloorZero(order.customer_id, cappedRefund);
+      }
+
+      await OrderModel.updateOne(
+        { _id: order.id },
+        {
+          $set: {
+            refundedUsd: cappedRefund,
+            refundedAt: now,
+            refundTxId: txId,
+            refundStatus: 'REFUNDED',
+            updatedAt: now,
+          },
+        }
+      );
+      await this.syncWalletIntegrityFromDb(order.customer_id);
+
+      if (balanceBefore !== null && balanceAfter !== null) {
+        await this.recordWalletAuditLog({
+          customerId: order.customer_id,
+          orderId: order.id,
+          orderCode: order.order_code,
+          txId,
+          referenceKey: `order_refund:${order.id}:partial:${txId}`,
+          eventType: 'ORDER_REFUND',
+          direction: 'CREDIT',
+          amountMinor: cappedRefund,
+          balanceBefore,
+          balanceAfter,
+          reason: `Partial refund (${order.payment_method})`,
+          actorId,
+          createdAt: now,
+        });
+      }
+    } catch (applyErr) {
+      if (walletCredited) {
+        await CustomerModel.updateOne(
+          { _id: order.customer_id },
+          { $inc: { walletBalance: -cappedRefund, walletVersion: 1 } }
+        ).catch(() => {});
+        await this.syncWalletIntegrityFromDb(order.customer_id).catch(() => {});
+      } else if (ledgerDecrementedAmount > 0) {
+        await CustomerModel.updateOne(
+          { _id: order.customer_id },
+          { $inc: { unpaidLedgerBalance: ledgerDecrementedAmount, walletVersion: 1 } }
+        ).catch(() => {});
+        await this.syncWalletIntegrityFromDb(order.customer_id).catch(() => {});
+      }
+      // Compensating rollback so a retry is never blocked by the unique key with zero balance credited
+      await WalletTransactionModel.deleteOne({ _id: txId }).catch(() => {});
+      await OrderModel.updateOne(
+        { _id: order.id, refundStatus: { $ne: 'REFUNDED' } },
+        { $set: { refundStatus: 'NEEDS_MANUAL_CHECK', updatedAt: new Date().toISOString() } }
+      ).catch(() => {});
+      throw applyErr;
     }
-    await OrderModel.updateOne(
-      { _id: order.id },
-      { $set: { refundedUsd: cappedRefund, updatedAt: now } }
-    );
-    await this.syncWalletIntegrityFromDb(order.customer_id);
   },
 
   async listOrdersForExport() {
@@ -3093,16 +4426,20 @@ export const store = {
     providerOrderId: string;
     rawStatus: string;
     deliveryEnc: string | null;
+    payloadHash?: string | null;
+    eventTimestamp?: string | null;
     now: string;
   }): Promise<{ duplicate: boolean }> {
     if (!input.eventId) {
       throw new Error('MISSING_EVENT_ID');
     }
-    // Atomic deduplication: insert eventId first; if duplicate key, abort immediately
+    // Atomic DB deduplication: insert eventId with unique _id lock first; duplicate key aborts immediately
     try {
       await WebhookEventModel.create({
         _id: input.eventId,
         provider: 'RAGNER',
+        payloadHash: input.payloadHash || null,
+        eventTimestamp: input.eventTimestamp || null,
         processedAt: input.now,
       });
     } catch (err) {
@@ -3121,27 +4458,34 @@ export const store = {
         ],
       }).lean()) as any;
       if (order) {
-        // Do not let stale webhooks regress already-terminal orders
-        if (order.orderStatus === 'COMPLETED' || order.orderStatus === 'CANCELLED') {
-          return { duplicate: false };
-        }
         const nextStatus =
           input.rawStatus === 'COMPLETED'
             ? 'COMPLETED'
-            : input.rawStatus === 'FAILED' || input.rawStatus === 'CANCELED'
+            : input.rawStatus === 'FAILED' || input.rawStatus === 'CANCELED' || input.rawStatus === 'CANCELLED'
               ? 'CANCELLED'
               : order.orderStatus;
 
+        // Monotonic state machine guard: never let stale webhooks regress terminal orders
+        if (
+          order.orderStatus === 'COMPLETED' ||
+          order.orderStatus === 'CANCELLED' ||
+          !canTransitionOrderState(order.orderStatus, nextStatus)
+        ) {
+          return { duplicate: false };
+        }
+
         if (nextStatus === 'CANCELLED') {
           await OrderModel.updateOne(
-            { _id: order._id },
+            { _id: order._id, orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] } },
             { $set: { providerStatus: input.rawStatus || null, updatedAt: input.now } }
           );
           await this.updateOrderStatusAtomic(
             order._id,
             'CANCELLED',
             `Cancelled by supplier webhook (${input.rawStatus})`,
-            'RAGNER_WEBHOOK'
+            'RAGNER_WEBHOOK',
+            undefined,
+            { source: 'provider', reason: `Ragner webhook reported status: ${input.rawStatus}` }
           );
         } else {
           const setObj: any = {
@@ -3151,7 +4495,10 @@ export const store = {
           };
           if (nextStatus === 'COMPLETED') setObj.dispatchState = 'COMPLETED';
           if (input.deliveryEnc) setObj.deliveryCodesEnc = input.deliveryEnc;
-          await OrderModel.updateOne({ _id: order._id }, { $set: setObj });
+          await OrderModel.updateOne(
+            { _id: order._id, orderStatus: { $nin: ['COMPLETED', 'CANCELLED'] } },
+            { $set: setObj }
+          );
           if (nextStatus === 'COMPLETED') {
             await this.ensureOrderReceiptMeta(order._id, order.packageId, input.now);
           }
@@ -4145,6 +5492,115 @@ export const store = {
     return { ok: true, deviceId: device.deviceId, userId: device.userId };
   },
 
+  async bindFirstDeviceForSelfServe(input: {
+    userId: string;
+    deviceId: string;
+    deviceLabel: string;
+  }): Promise<{ id: string; deviceId: string; tokenVersion: number; status: 'ACTIVE' }> {
+    const nowIso = new Date().toISOString();
+    const existing = (await RegisteredDeviceModel.findOne({
+      userId: input.userId,
+      deviceId: input.deviceId,
+    }).lean()) as any;
+    if (existing) {
+      const updated = (await RegisteredDeviceModel.findOneAndUpdate(
+        { _id: existing._id },
+        {
+          $set: {
+            status: 'ACTIVE',
+            deviceLabel: input.deviceLabel || 'Primary Browser Device',
+            lastSeenAt: nowIso,
+            revokedAt: null,
+            revokedBy: null,
+            revokeReason: null,
+            updatedAt: nowIso,
+          },
+          $inc: { tokenVersion: 1 },
+        },
+        { returnDocument: 'after' }
+      ).lean()) as any;
+      return {
+        id: String(updated._id),
+        deviceId: String(updated.deviceId),
+        tokenVersion: Number(updated.tokenVersion || 1),
+        status: 'ACTIVE',
+      };
+    }
+
+    const created = await RegisteredDeviceModel.create({
+      _id: uuidv4(),
+      userId: input.userId,
+      deviceId: input.deviceId,
+      deviceLabel: input.deviceLabel || 'Primary Browser Device',
+      inviteCodeId: null,
+      status: 'ACTIVE',
+      tokenVersion: 1,
+      lastSeenAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    await this.logDeviceAudit({
+      action: 'SELF_SERVE_FIRST_DEVICE_BOUND',
+      userId: input.userId,
+      deviceId: input.deviceId,
+      inviteCodeId: null,
+      reason: input.deviceLabel || 'Self-serve signup auto-bind',
+    });
+
+    return {
+      id: String(created._id),
+      deviceId: String(created.deviceId),
+      tokenVersion: Number(created.tokenVersion || 1),
+      status: 'ACTIVE',
+    };
+  },
+
+  async revokeAllDevicesForUser(input: {
+    userId: string;
+    adminId: string;
+    reason: string;
+  }): Promise<{ revokedCount: number; deviceIds: string[] }> {
+    const nowIso = new Date().toISOString();
+    const active = (await RegisteredDeviceModel.find({
+      userId: input.userId,
+      status: 'ACTIVE',
+    })
+      .select({ _id: 1, deviceId: 1 })
+      .lean()) as Array<{ _id: string; deviceId: string }>;
+
+    if (active.length === 0) {
+      return { revokedCount: 0, deviceIds: [] };
+    }
+
+    const ids = active.map((d) => d._id);
+    const deviceIds = active.map((d) => String(d.deviceId));
+    await RegisteredDeviceModel.updateMany(
+      { _id: { $in: ids } },
+      {
+        $set: {
+          status: 'REVOKED',
+          revokedAt: nowIso,
+          revokedBy: input.adminId,
+          revokeReason: input.reason || 'Admin device reset',
+          updatedAt: nowIso,
+        },
+        $inc: { tokenVersion: 1 },
+      }
+    );
+
+    await this.logDeviceAudit({
+      action: 'USER_DEVICES_RESET_BY_ADMIN',
+      userId: input.userId,
+      adminId: input.adminId,
+      deviceId: null,
+      inviteCodeId: null,
+      reason: `${input.reason || 'Admin device reset'} (${active.length} device(s))`,
+    });
+
+    return { revokedCount: active.length, deviceIds };
+  },
+
   async listDeviceAuditLogs(limit = 100) {
     const safeLimit = Math.min(Math.max(limit, 1), 200);
     const rows = (await DeviceAuditLogModel.find({}).sort({ createdAt: -1 }).limit(safeLimit).lean()) as any[];
@@ -4474,11 +5930,16 @@ export const store = {
     ]);
     if (!pkgSnap) throw new Error('PACKAGE_NOT_FOUND');
 
-    const costUsd = costMap.get(input.packageId)?.costUsd || 0;
+    const costInfo = costMap.get(input.packageId);
+    const costUsd = costInfo?.costUsd || 0;
+    const effectiveRate = await getEffectiveProviderUsdRate(
+      costInfo?.supplier,
+      pricing.usdToPkrRate
+    );
     const profitSnap = computeOrderProfitSnapshot({
       unitPriceMinorUnits: input.unitPriceMinorUnits,
       costUsd,
-      usdToPkrRate: pricing.usdToPkrRate,
+      usdToPkrRate: effectiveRate,
     });
 
     const orderStatus = getInitialOrderStatusForApprovedPayment(input.routingTarget);
@@ -4513,19 +5974,6 @@ export const store = {
       createdAt: input.now,
       updatedAt: input.now,
     });
-
-    if (input.skipWalletDeduction) {
-      const credited = await this.creditCashLedgerIdempotent({
-        idempotencyKey: `direct_order:${input.orderId}`,
-        eventType: 'DIRECT_ORDER_IN',
-        amountPkr: profitSnap.salePricePkr,
-        note: `Direct order ${input.orderCode}${input.directCustomerNote ? ` (${input.directCustomerNote})` : ''}`,
-        actorId: input.adminId,
-      }).catch(() => false);
-      if (credited) {
-        await OrderModel.updateOne({ _id: input.orderId }, { $set: { cashLedgerCredited: true } });
-      }
-    }
 
     const [hydrated] = await this._hydrateMongoOrders([doc.toObject()]);
     return hydrated;
@@ -4684,380 +6132,6 @@ export const store = {
       perPack,
       generatedAt: nowDate.toISOString(),
     };
-  },
-
-  // -------------------------------------------------------------------------
-  // NET WORTH STATE & IDEMPOTENT CASH LEDGER
-  // -------------------------------------------------------------------------
-  async getNetWorthState() {
-    const existing = (await NetWorthStateModel.findById('default').lean()) as any;
-    if (existing) {
-      return {
-        binanceUsdt: round2(Number(existing.binanceUsdt) || 0),
-        cashLedgerPkr: round2(Number(existing.cashLedgerPkr) || 0),
-        otherPkr: round2(Number(existing.otherPkr) || 0),
-        baselineSetAt: existing.baselineSetAt || null,
-        updatedBy: String(existing.updatedBy || 'SYSTEM'),
-        updatedAt: String(existing.updatedAt || new Date().toISOString()),
-      };
-    }
-    const now = new Date().toISOString();
-    await NetWorthStateModel.updateOne(
-      { _id: 'default' },
-      {
-        $setOnInsert: {
-          _id: 'default',
-          binanceUsdt: 0,
-          cashLedgerPkr: 0,
-          otherPkr: 0,
-          baselineSetAt: null,
-          updatedBy: 'SYSTEM',
-          updatedAt: now,
-        },
-      },
-      { upsert: true }
-    );
-    return {
-      binanceUsdt: 0,
-      cashLedgerPkr: 0,
-      otherPkr: 0,
-      baselineSetAt: null,
-      updatedBy: 'SYSTEM',
-      updatedAt: now,
-    };
-  },
-
-  async _createNetWorthSnapshot(input: {
-    eventType:
-      | 'BASELINE'
-      | 'USDT_CONVERSION'
-      | 'CASH_ADJUSTMENT'
-      | 'DEPOSIT_IN'
-      | 'ORDER_PAYMENT_IN'
-      | 'DIRECT_ORDER_IN'
-      | 'REFUND_OUT';
-    idempotencyKey?: string;
-    binanceUsdt: number;
-    cashLedgerPkr: number;
-    otherPkr: number;
-    usdToPkrRate: number;
-    effectiveRate?: number | null;
-    deltaPkr: number;
-    pkrAmount?: number | null;
-    usdtAmount?: number | null;
-    note?: string;
-    actorId: string;
-    now: string;
-  }) {
-    const binancePkr = round2(input.binanceUsdt * input.usdToPkrRate);
-    const totalPkr = round2(binancePkr + input.cashLedgerPkr + input.otherPkr);
-    const totalUsdtEquivalent = input.usdToPkrRate > 0 ? round2(totalPkr / input.usdToPkrRate) : 0;
-    const doc: Record<string, unknown> = {
-      _id: uuidv4(),
-      eventType: input.eventType,
-      binanceUsdt: round2(input.binanceUsdt),
-      cashLedgerPkr: round2(input.cashLedgerPkr),
-      otherPkr: round2(input.otherPkr),
-      usdToPkrRate: round2(input.usdToPkrRate),
-      binancePkr,
-      totalPkr,
-      totalUsdtEquivalent,
-      effectiveRate: input.effectiveRate ? round2(input.effectiveRate) : null,
-      deltaPkr: round2(input.deltaPkr),
-      pkrAmount: input.pkrAmount !== undefined && input.pkrAmount !== null ? round2(input.pkrAmount) : null,
-      usdtAmount: input.usdtAmount !== undefined && input.usdtAmount !== null ? round2(input.usdtAmount) : null,
-      note: String(input.note || '').slice(0, 240),
-      actorId: input.actorId,
-      createdAt: input.now,
-    };
-    if (input.idempotencyKey) {
-      doc.idempotencyKey = input.idempotencyKey;
-    }
-    await NetWorthSnapshotModel.create(doc);
-  },
-
-  async getNetWorthSummary(apiBalanceInput?: {
-    totalUsdt: number;
-    available: boolean;
-    breakdown: { ragner: number | null; th: number | null; gorib: number | null };
-  }) {
-    const [state, pricing, snapshots] = await Promise.all([
-      this.getNetWorthState(),
-      this.getPricingSettings(),
-      NetWorthSnapshotModel.find().sort({ createdAt: -1 }).limit(15).lean(),
-    ]);
-    const apiUsdtBalance = round2(apiBalanceInput ? apiBalanceInput.totalUsdt : state.binanceUsdt);
-    const apiBalanceAvailable = Boolean(apiBalanceInput?.available);
-    const apiBalanceBreakdown = apiBalanceInput?.breakdown || {
-      ragner: null,
-      th: null,
-      gorib: null,
-    };
-    const apiUsdtPkr = round2(apiUsdtBalance * pricing.usdToPkrRate);
-    const totalPkr = round2(apiUsdtPkr + state.cashLedgerPkr);
-    const totalUsdtEquivalent = pricing.usdToPkrRate > 0 ? round2(totalPkr / pricing.usdToPkrRate) : 0;
-    const lastSnap = (snapshots as any[])[0] || null;
-    const prevSnap = (snapshots as any[])[1] || null;
-    const deltaFromLastSnapshotPkr = lastSnap
-      ? round2(totalPkr - (prevSnap ? Number(prevSnap.totalPkr || 0) : Number(lastSnap.totalPkr || 0)))
-      : 0;
-    return {
-      apiUsdtBalance,
-      apiUsdtPkr,
-      apiBalanceAvailable,
-      apiBalanceBreakdown,
-      binanceUsdt: apiUsdtBalance,
-      cashLedgerPkr: state.cashLedgerPkr,
-      otherPkr: state.otherPkr,
-      usdToPkrRate: pricing.usdToPkrRate,
-      binancePkr: apiUsdtPkr,
-      totalPkr,
-      totalUsdtEquivalent,
-      deltaFromLastSnapshotPkr,
-      baselineSetAt: state.baselineSetAt,
-      updatedAt: state.updatedAt,
-      recentSnapshots: (snapshots as any[]).map((s) => ({
-        id: String(s._id),
-        eventType: s.eventType,
-        binanceUsdt: round2(Number(s.binanceUsdt || 0)),
-        cashLedgerPkr: round2(Number(s.cashLedgerPkr || 0)),
-        otherPkr: round2(Number(s.otherPkr || 0)),
-        usdToPkrRate: round2(Number(s.usdToPkrRate || 0)),
-        binancePkr: round2(Number(s.binancePkr || 0)),
-        totalPkr: round2(Number(s.totalPkr || 0)),
-        totalUsdtEquivalent: round2(Number(s.totalUsdtEquivalent || 0)),
-        effectiveRate: typeof s.effectiveRate === 'number' ? round2(s.effectiveRate) : null,
-        deltaPkr: round2(Number(s.deltaPkr || 0)),
-        pkrAmount: typeof s.pkrAmount === 'number' ? round2(s.pkrAmount) : null,
-        usdtAmount: typeof s.usdtAmount === 'number' ? round2(s.usdtAmount) : null,
-        note: String(s.note || ''),
-        actorId: String(s.actorId || 'SYSTEM'),
-        createdAt: String(s.createdAt || ''),
-      })),
-    };
-  },
-
-  async setNetWorthBaseline(
-    input: { binanceUsdt: number; cashLedgerPkr: number; otherPkr?: number; note?: string },
-    adminId: string
-  ) {
-    const [prev, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
-    const now = new Date().toISOString();
-    const binanceUsdt = round2(Math.max(0, input.binanceUsdt));
-    const cashLedgerPkr = round2(Math.max(0, input.cashLedgerPkr));
-    const otherPkr = round2(Math.max(0, input.otherPkr ?? 0));
-    const prevTotal = round2(prev.binanceUsdt * pricing.usdToPkrRate + prev.cashLedgerPkr + prev.otherPkr);
-    const nextTotal = round2(binanceUsdt * pricing.usdToPkrRate + cashLedgerPkr + otherPkr);
-
-    await NetWorthStateModel.updateOne(
-      { _id: 'default' },
-      {
-        $set: {
-          binanceUsdt,
-          cashLedgerPkr,
-          otherPkr,
-          baselineSetAt: now,
-          updatedBy: adminId,
-          updatedAt: now,
-        },
-      },
-      { upsert: true }
-    );
-    await this._createNetWorthSnapshot({
-      eventType: 'BASELINE',
-      binanceUsdt,
-      cashLedgerPkr,
-      otherPkr,
-      usdToPkrRate: pricing.usdToPkrRate,
-      deltaPkr: round2(nextTotal - prevTotal),
-      note: input.note || 'Baseline set',
-      actorId: adminId,
-      now,
-    });
-    return {
-      previous: prev,
-      summary: await this.getNetWorthSummary(),
-    };
-  },
-
-  async convertCashToUsdt(
-    input: { pkrSpent: number; usdtBought: number; note?: string; allowOverride?: boolean },
-    adminId: string
-  ) {
-    const pkrSpent = round2(input.pkrSpent);
-    const usdtBought = round2(input.usdtBought);
-    if (pkrSpent <= 0 || usdtBought <= 0) throw new Error('INVALID_AMOUNT');
-    const pricing = await this.getPricingSettings();
-    const now = new Date().toISOString();
-    await this.getNetWorthState();
-
-    const filter: Record<string, unknown> = { _id: 'default' };
-    if (!input.allowOverride) {
-      filter.cashLedgerPkr = { $gte: pkrSpent };
-    }
-    const updated = (await NetWorthStateModel.findOneAndUpdate(
-      filter,
-      {
-        $inc: { cashLedgerPkr: -pkrSpent, binanceUsdt: usdtBought },
-        $set: { updatedBy: adminId, updatedAt: now },
-      },
-      { returnDocument: 'after' }
-    ).lean()) as any;
-    if (!updated) throw new Error('INSUFFICIENT_CASH_LEDGER');
-
-    const safeCash = round2(Number(updated.cashLedgerPkr || 0));
-    const safeUsdt = round2(Number(updated.binanceUsdt || 0));
-    const safeOther = round2(Number(updated.otherPkr || 0));
-    await NetWorthStateModel.updateOne(
-      { _id: 'default' },
-      { $set: { cashLedgerPkr: safeCash, binanceUsdt: safeUsdt } }
-    );
-
-    const effectiveRate = round2(pkrSpent / usdtBought);
-    const deltaPkr = round2(usdtBought * pricing.usdToPkrRate - pkrSpent);
-    await this._createNetWorthSnapshot({
-      eventType: 'USDT_CONVERSION',
-      binanceUsdt: safeUsdt,
-      cashLedgerPkr: safeCash,
-      otherPkr: safeOther,
-      usdToPkrRate: pricing.usdToPkrRate,
-      effectiveRate,
-      deltaPkr,
-      pkrAmount: pkrSpent,
-      usdtAmount: usdtBought,
-      note: input.note || `Converted Rs. ${pkrSpent} to ${usdtBought} USDT @ ${effectiveRate}`,
-      actorId: adminId,
-      now,
-    });
-    return {
-      effectiveRate,
-      pkrSpent,
-      usdtBought,
-      summary: await this.getNetWorthSummary(),
-    };
-  },
-
-  async adjustCashLedger(
-    input: { direction: 'ADD' | 'SUBTRACT'; amountPkr: number; note: string; allowOverride?: boolean },
-    adminId: string
-  ) {
-    const amountPkr = round2(input.amountPkr);
-    if (amountPkr <= 0) throw new Error('INVALID_AMOUNT');
-    const pricing = await this.getPricingSettings();
-    const now = new Date().toISOString();
-    await this.getNetWorthState();
-
-    const delta = input.direction === 'ADD' ? amountPkr : -amountPkr;
-    const filter: Record<string, unknown> = { _id: 'default' };
-    if (input.direction === 'SUBTRACT' && !input.allowOverride) {
-      filter.cashLedgerPkr = { $gte: amountPkr };
-    }
-    const updated = (await NetWorthStateModel.findOneAndUpdate(
-      filter,
-      {
-        $inc: { cashLedgerPkr: delta },
-        $set: { updatedBy: adminId, updatedAt: now },
-      },
-      { returnDocument: 'after' }
-    ).lean()) as any;
-    if (!updated) throw new Error('INSUFFICIENT_CASH_LEDGER');
-
-    const safeCash = round2(Number(updated.cashLedgerPkr || 0));
-    const safeUsdt = round2(Number(updated.binanceUsdt || 0));
-    const safeOther = round2(Number(updated.otherPkr || 0));
-    await NetWorthStateModel.updateOne({ _id: 'default' }, { $set: { cashLedgerPkr: safeCash } });
-
-    await this._createNetWorthSnapshot({
-      eventType: 'CASH_ADJUSTMENT',
-      binanceUsdt: safeUsdt,
-      cashLedgerPkr: safeCash,
-      otherPkr: safeOther,
-      usdToPkrRate: pricing.usdToPkrRate,
-      deltaPkr: delta,
-      pkrAmount: amountPkr,
-      note: input.note,
-      actorId: adminId,
-      now,
-    });
-    return {
-      direction: input.direction,
-      amountPkr,
-      summary: await this.getNetWorthSummary(),
-    };
-  },
-
-  async creditCashLedgerIdempotent(input: {
-    idempotencyKey: string;
-    eventType: 'DEPOSIT_IN' | 'ORDER_PAYMENT_IN' | 'DIRECT_ORDER_IN';
-    amountPkr: number;
-    note: string;
-    actorId: string;
-  }): Promise<boolean> {
-    const amountPkr = round2(input.amountPkr);
-    if (amountPkr <= 0) return false;
-    const [state, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
-    const now = new Date().toISOString();
-    try {
-      await this._createNetWorthSnapshot({
-        eventType: input.eventType,
-        idempotencyKey: input.idempotencyKey,
-        binanceUsdt: state.binanceUsdt,
-        cashLedgerPkr: round2(state.cashLedgerPkr + amountPkr),
-        otherPkr: state.otherPkr,
-        usdToPkrRate: pricing.usdToPkrRate,
-        deltaPkr: amountPkr,
-        pkrAmount: amountPkr,
-        note: input.note,
-        actorId: input.actorId,
-        now,
-      });
-    } catch (err) {
-      if (isUniqueConstraintError(err)) return false;
-      throw err;
-    }
-    await NetWorthStateModel.updateOne(
-      { _id: 'default' },
-      { $inc: { cashLedgerPkr: amountPkr }, $set: { updatedBy: input.actorId, updatedAt: now } },
-      { upsert: true }
-    );
-    return true;
-  },
-
-  async debitCashLedgerIdempotent(input: {
-    idempotencyKey: string;
-    eventType: 'REFUND_OUT';
-    amountPkr: number;
-    note: string;
-    actorId: string;
-  }): Promise<boolean> {
-    const amountPkr = round2(input.amountPkr);
-    if (amountPkr <= 0) return false;
-    const [state, pricing] = await Promise.all([this.getNetWorthState(), this.getPricingSettings()]);
-    const now = new Date().toISOString();
-    try {
-      await this._createNetWorthSnapshot({
-        eventType: input.eventType,
-        idempotencyKey: input.idempotencyKey,
-        binanceUsdt: state.binanceUsdt,
-        cashLedgerPkr: round2(state.cashLedgerPkr - amountPkr),
-        otherPkr: state.otherPkr,
-        usdToPkrRate: pricing.usdToPkrRate,
-        deltaPkr: -amountPkr,
-        pkrAmount: amountPkr,
-        note: input.note,
-        actorId: input.actorId,
-        now,
-      });
-    } catch (err) {
-      if (isUniqueConstraintError(err)) return false;
-      throw err;
-    }
-    await NetWorthStateModel.updateOne(
-      { _id: 'default' },
-      { $inc: { cashLedgerPkr: -amountPkr }, $set: { updatedBy: input.actorId, updatedAt: now } },
-      { upsert: true }
-    );
-    return true;
   },
 
   async getAdminNavCounts() {
